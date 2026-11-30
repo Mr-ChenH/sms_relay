@@ -17,8 +17,7 @@ const (
 )
 
 type Client struct {
-	defaultBaseURL string
-	http           *http.Client
+	http *http.Client
 }
 
 type Message struct {
@@ -50,12 +49,29 @@ type Result struct {
 	Message    string `json:"message"`
 }
 
-func NewClient(defaultBaseURL string) *Client {
-	return &Client{defaultBaseURL: normalizeBaseURL(defaultBaseURL), http: &http.Client{}}
-}
-
-func (c *Client) Notify(ctx context.Context, msg Message) Result {
-	return c.NotifyAt(ctx, c.defaultBaseURL, defaultRequestTimeout, msg)
+func NewClient() *Client {
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	return &Client{
+		http: &http.Client{
+			Transport: transport,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 3 {
+					return http.ErrUseLastResponse
+				}
+				if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+					req.Header.Del("Authorization")
+				}
+				return nil
+			},
+		},
+	}
 }
 
 func (c *Client) NotifyAt(ctx context.Context, baseURL string, timeout time.Duration, msg Message) Result {

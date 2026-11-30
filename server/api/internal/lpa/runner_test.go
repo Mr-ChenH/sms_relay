@@ -49,12 +49,17 @@ func TestTaskProgress(t *testing.T) {
 	}
 }
 
-func TestPlatformSupportError(t *testing.T) {
-	if err := platformSupportError("linux"); err != nil {
-		t.Fatalf("linux should be supported: %v", err)
+func TestHTTPBackendForOS(t *testing.T) {
+	t.Setenv("LPAC_HTTP", "")
+	if got := httpBackendForOS("linux"); got != "curl" {
+		t.Fatalf("linux http backend = %q, want curl", got)
 	}
-	if err := platformSupportError("windows"); err == nil || err.Error() != windowsUnsupportedError {
-		t.Fatalf("windows error = %v", err)
+	if got := httpBackendForOS("windows"); got != "winhttp" {
+		t.Fatalf("windows http backend = %q, want winhttp", got)
+	}
+	t.Setenv("LPAC_HTTP", "custom")
+	if got := httpBackendForOS("windows"); got != "custom" {
+		t.Fatalf("override http backend = %q, want custom", got)
 	}
 }
 

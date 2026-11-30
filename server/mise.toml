@@ -1,14 +1,13 @@
 min_version = "2024.11.0"
 
 [tools]
-go = "1.25.0"
+go = "1.26"
 node = "20"
 
 [env]
 _.path = ["./web/node_modules/.bin"]
 SMS_HUB_API_ADDR = ":8080"
 SMS_HUB_DB_PATH = "../data/smshub.db"
-APPRISE_BASE_URL = "http://localhost:8000"
 
 [tasks.install]
 description = "Install API and web dependencies"
@@ -35,7 +34,7 @@ description = "Run the API and web development servers"
 depends = ["dev:api", "dev:web"]
 
 [tasks."dev:api"]
-description = "Run the Go API and embedded MQTT broker"
+description = "Run the Go API and USB serial bridge manager"
 dir = "api"
 run = "go run ./cmd/smshub"
 

@@ -1,0 +1,205 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted } from 'vue'
+import type { CommandResult, Device, DeviceCommand, Page } from '../types'
+import { formatDeviceOption, formatTime, sortDevices, statusClass } from '../utils/ui'
+import AppIcon from './AppIcon.vue'
+
+const props = defineProps<{
+  open: boolean
+  devices: Device[]
+  commands: DeviceCommand[]
+  sendResult: CommandResult | null
+  submitting?: boolean
+}>()
+
+const sendForm = defineModel<{ deviceId: string; phone: string; body: string }>('sendForm', { required: true })
+
+const emit = defineEmits<{
+  close: []
+  createSendTask: []
+  navigate: [page: Page, deviceId?: string]
+}>()
+
+const sortedDevices = computed(() => sortDevices(props.devices))
+const selectedDevice = computed(() => props.devices.find((device) => device.id === sendForm.value.deviceId))
+const messageLength = computed(() => Array.from(sendForm.value.body).length)
+const isUcs2 = computed(() => /[^\x00-\x7F]/.test(sendForm.value.body))
+const estimatedSegments = computed(() => {
+  if (messageLength.value === 0) return 0
+  const singleLimit = isUcs2.value ? 70 : 160
+  const multipartLimit = isUcs2.value ? 67 : 153
+  return messageLength.value <= singleLimit ? 1 : Math.ceil(messageLength.value / multipartLimit)
+})
+const normalizedPhone = computed(() => sendForm.value.phone.trim())
+const canSubmit = computed(() =>
+  Boolean(!props.submitting && selectedDevice.value && normalizedPhone.value && sendForm.value.body.trim())
+)
+
+const resultStatusLabel = computed(() => {
+  if (!props.sendResult) return ''
+  const labels: Record<string, string> = {
+    pending: '等待串口调度',
+    claimed: '正在通过串口发送',
+    running: '正在发送',
+    succeeded: '发送成功',
+    failed: '发送失败',
+    timed_out: '发送超时'
+  }
+  return labels[props.sendResult.status] || props.sendResult.status
+})
+
+const recentSendCommands = computed(() =>
+  props.commands
+    .filter((cmd) => cmd.type === 'send_sms' && (!sendForm.value.deviceId || cmd.deviceId === sendForm.value.deviceId))
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .slice(0, 5)
+)
+
+function refillFromHistory(cmd: DeviceCommand) {
+  const phone = String(cmd.payload?.phone || '')
+  const body = String(cmd.payload?.body || '')
+  if (phone) sendForm.value.phone = phone
+  if (body) sendForm.value.body = body
+}
+
+function jumpAndClose(target: Page, deviceId?: string) {
+  emit('close')
+  emit('navigate', target, deviceId)
+}
+
+function onKeyDown(ev: KeyboardEvent) {
+  if (props.open && ev.key === 'Escape') {
+    emit('close')
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeyDown))
+onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown))
+</script>
+
+<template>
+  <Transition name="drawer-fade">
+    <div v-if="open" class="drawer-backdrop" role="dialog" aria-modal="true" aria-label="发送短信" @click.self="emit('close')">
+      <aside class="drawer-panel">
+        <header class="drawer-head">
+          <div>
+            <b>撰写外发短信</b>
+            <small>纯 Go PDU 编码 · 自动匹配三层 SMSC 短信中心</small>
+          </div>
+          <button class="icon-btn" type="button" aria-label="关闭抽屉" @click="emit('close')">
+            <AppIcon name="close" :size="18" />
+          </button>
+        </header>
+
+        <form class="drawer-body" @submit.prevent="emit('createSendTask')">
+          <div class="send-field-group">
+            <label for="drawer-send-device">发送模组插槽</label>
+            <select id="drawer-send-device" v-model="sendForm.deviceId" class="field" required>
+              <option value="" disabled>请选择发送终端</option>
+              <option v-for="device in sortedDevices" :key="device.id" :value="device.id">
+                {{ formatDeviceOption(device) }}
+              </option>
+            </select>
+          </div>
+
+          <div v-if="selectedDevice" class="compose-slot-card">
+            <div class="compose-slot-top">
+              <span :class="['status', statusClass(selectedDevice.status)]">
+                {{ selectedDevice.status === 'online' ? '● 在线可立即发信' : '○ 离线（提交后排队待上线发送）' }}
+              </span>
+              <div class="compose-slot-links">
+                <button class="link-btn" type="button" @click="jumpAndClose('esim-profiles', selectedDevice.id)">改 SMSC</button>
+                <span>·</span>
+                <button class="link-btn" type="button" @click="jumpAndClose('esim', selectedDevice.id)">切卡</button>
+              </div>
+            </div>
+            <div class="compose-slot-meta mono">
+              <span>本机 {{ selectedDevice.phoneNumber || '未设号码' }}</span>
+              <span>SMSC {{ selectedDevice.smsc || '自动按 IMSI 兜底' }}</span>
+            </div>
+          </div>
+
+          <div class="send-field-group">
+            <label for="drawer-send-phone">接收方号码</label>
+            <input
+              id="drawer-send-phone"
+              v-model="sendForm.phone"
+              class="field mono"
+              type="tel"
+              inputmode="tel"
+              autocomplete="off"
+              placeholder="如 +18289199111、+447900000000 或 10086"
+              required
+            />
+            <small>海外漫游请携带国际区号（如 <code>+1</code> / <code>+44</code> / <code>+86</code>）。</small>
+          </div>
+
+          <div class="send-field-group">
+            <div class="send-field-label">
+              <label for="drawer-send-body">短信正文</label>
+              <span class="send-step">
+                {{ messageLength }} 字 · {{ estimatedSegments }} 条 · {{ isUcs2 ? 'UCS-2 (70字/条)' : 'GSM-7 (160字/条)' }}
+              </span>
+            </div>
+            <div class="tools-at-presets">
+              <button class="pill-btn" type="button" @click="sendForm.body = 'Keepalive ping'">Keepalive ping</button>
+              <button class="pill-btn" type="button" @click="sendForm.body = '保号短信'">保号短信</button>
+              <button class="pill-btn" type="button" @click="sendForm.body = 'CXLL'">CXLL</button>
+              <button v-if="sendForm.body" class="pill-btn" type="button" @click="sendForm.body = ''">清空</button>
+            </div>
+            <textarea
+              id="drawer-send-body"
+              v-model="sendForm.body"
+              placeholder="输入短信内容（Ctrl/Cmd + Enter 快速发送）..."
+              required
+              @keydown.ctrl.enter.prevent="canSubmit && emit('createSendTask')"
+              @keydown.meta.enter.prevent="canSubmit && emit('createSendTask')"
+            ></textarea>
+          </div>
+
+          <div v-if="sendResult" :class="['compose-result-box', `is-${statusClass(sendResult.status)}`]">
+            <div class="compose-result-head">
+              <b>{{ resultStatusLabel }}</b>
+              <span class="mono">{{ sendResult.commandId }}</span>
+            </div>
+            <p class="mono">{{ sendResult.message || '已提交队列，等待串口调度...' }}</p>
+          </div>
+
+          <div class="drawer-submit-row">
+            <button class="btn" type="button" @click="emit('close')">收起</button>
+            <button class="btn primary" type="submit" :disabled="!canSubmit">
+              <AppIcon name="send" :size="15" />
+              <span>{{ submitting ? '正在提交...' : '立即发送短信' }}</span>
+            </button>
+          </div>
+
+          <section class="compose-history-section">
+            <div class="compose-history-head">
+              <b>当前插槽最近外发</b>
+              <button class="link-btn" type="button" @click="jumpAndClose('tools', sendForm.deviceId)">查看指令队列 →</button>
+            </div>
+            <div v-if="recentSendCommands.length > 0" class="compose-history-list">
+              <div v-for="cmd in recentSendCommands" :key="cmd.id" class="compose-history-item">
+                <div class="send-history-top">
+                  <b class="mono">{{ cmd.payload?.phone || '-' }}</b>
+                  <span :class="['status', statusClass(cmd.status)]">
+                    {{ cmd.status === 'succeeded' ? '发送成功' : cmd.status === 'failed' ? '发送失败' : '排队/发送中' }}
+                  </span>
+                </div>
+                <p class="truncate">{{ cmd.payload?.body || '-' }}</p>
+                <small v-if="cmd.result" class="mono muted">{{ cmd.result }}</small>
+                <div class="send-history-foot">
+                  <time>{{ formatTime(cmd.createdAt) }}</time>
+                  <button class="link-btn" type="button" @click="refillFromHistory(cmd)">重填内容</button>
+                </div>
+              </div>
+            </div>
+            <small v-else class="muted">
+              当前插槽暂无历史外发记录；若插槽处于离线态，提交的任务将安全暂存并在模组上线后自动发送。
+            </small>
+          </section>
+        </form>
+      </aside>
+    </div>
+  </Transition>
+</template>

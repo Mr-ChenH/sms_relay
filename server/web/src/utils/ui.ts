@@ -1,30 +1,249 @@
-import type { Page } from '../types'
+import type { Device, Page } from '../types'
+
+const shortDateTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false
+})
+
+const hmsFormatter = new Intl.DateTimeFormat('zh-CN', {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false
+})
+
+const fullDateTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false
+})
+
+const monthDaySecFormatter = new Intl.DateTimeFormat('zh-CN', {
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false
+})
 
 export function formatTime(value: string) {
-  return new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(value))
+  if (!value) return '-'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return shortDateTimeFormatter.format(date)
 }
 
 export function formatLogTime(value: string) {
-  return new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(new Date(value))
+  if (!value) return '-'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return hmsFormatter.format(date)
+}
+
+export function formatFullTime(value: string) {
+  if (!value) return '-'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return fullDateTimeFormatter.format(date)
+}
+
+export function formatShortSecTime(value: string) {
+  if (!value) return '-'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return monthDaySecFormatter.format(date)
+}
+
+export function sortDevices(devices: Device[]): Device[] {
+  return [...devices].sort((a, b) => {
+    const aOnline = a.status === 'online' ? 1 : 0
+    const bOnline = b.status === 'online' ? 1 : 0
+    if (aOnline !== bOnline) return bOnline - aOnline
+
+    const aSlot = a.slot || a.serialPort ? 1 : 0
+    const bSlot = b.slot || b.serialPort ? 1 : 0
+    if (aSlot !== bSlot) return bSlot - aSlot
+
+    const aSeen = new Date(a.lastSeenAt || 0).getTime() || 0
+    const bSeen = new Date(b.lastSeenAt || 0).getTime() || 0
+    return bSeen - aSeen
+  })
+}
+
+export function formatDeviceOption(device: Device): string {
+  const online = device.status === 'online'
+  const dot = online ? '●' : '○'
+  const label = shortDeviceName(device.name, 18)
+  const port = device.serialPort ? `${device.serialPort}${device.slot ? `#${device.slot}` : ''}` : ''
+  const identity = device.phoneNumber || device.operator || port || device.deviceId
+  const stateSuffix = online ? (port && identity !== port ? ` · ${port}` : '') : ' · 离线'
+  return `${dot} ${label} (${identity}${stateSuffix})`
+}
+
+export function displayDeviceName(name: string): string {
+  if (!name || name === '-') return '未命名终端'
+  const c3Match = /^c3-[0-9a-f]{6}([0-9a-f]{6})-(.+)$/i.exec(name.trim())
+  if (c3Match) {
+    const suffix = c3Match[2].replace(/^slot(\d+)$/i, '插槽$1')
+    return `C3-${c3Match[1].toUpperCase()} · ${suffix}`
+  }
+  const espMatch = /^esp32-[0-9a-f]{6}([0-9a-f]{6})$/i.exec(name.trim())
+  if (espMatch) {
+    return `ESP32-${espMatch[1].toUpperCase()}`
+  }
+  return name
+}
+
+export function shortDeviceName(name: string, maxLen = 20): string {
+  const normalized = displayDeviceName(name)
+  if (normalized.length <= maxLen) return normalized
+  return `${normalized.slice(0, maxLen - 1)}…`
+}
+
+export async function copyText(value: string): Promise<boolean> {
+  if (!value) return false
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(value)
+      return true
+    } catch {
+      // Fall back to execCommand below
+    }
+  }
+  try {
+    const textarea = document.createElement('textarea')
+    textarea.value = value
+    textarea.setAttribute('readonly', '')
+    textarea.style.position = 'fixed'
+    textarea.style.top = '-9999px'
+    textarea.style.left = '-9999px'
+    textarea.style.opacity = '0'
+    document.body.appendChild(textarea)
+    textarea.focus()
+    textarea.select()
+    const copied = document.execCommand('copy')
+    document.body.removeChild(textarea)
+    return copied
+  } catch {
+    return false
+  }
+}
+
+export function sanitizeCsvCell(value: unknown): string {
+  let text = value == null ? '' : String(value)
+  if (/^[=+\-@\t\r]/.test(text)) {
+    text = `'${text}`
+  }
+  return `"${text.replaceAll('"', '""')}"`
 }
 
 export function statusClass(status: string) {
-  if (['online', 'success', 'enabled', 'succeeded'].includes(status)) return 'ok'
-  if (['retrying', 'running', 'pending', 'claimed'].includes(status)) return 'warn'
-  if (['offline', 'failed', 'timed_out'].includes(status)) return 'danger'
+  if (['online', 'success', 'enabled', 'succeeded', 'completed', 'registered', 'active'].includes(status)) return 'ok'
+  if (['retrying', 'running', 'pending', 'claimed', 'connecting', 'authenticating', 'reconnecting', 'ringing', 'dialing', 'early_media', 'action_required'].includes(status)) return 'warn'
+  if (['offline', 'failed', 'timed_out', 'error', 'missed'].includes(status)) return 'danger'
   return 'gray'
 }
 
-export const navItems: Array<{ page: Page; icon: string; label: string; section?: string }> = [
-  { page: 'overview', icon: '▣', label: '总览', section: '工作台' },
-  { page: 'devices', icon: '▤', label: '终端' },
-  { page: 'sms', icon: '✉', label: '历史短信' },
-  { page: 'send', icon: '↗', label: '发送短信' },
-  { page: 'routes', icon: '⌁', label: '消息分发', section: '管理' },
-  { page: 'esim', icon: '▥', label: 'eSIM' },
-  { page: 'esim-profiles', icon: '▦', label: 'Profile 管理' },
-  { page: 'esim-subscriptions', icon: '◴', label: '订阅保活' },
-  { page: 'tools', icon: '⌘', label: '诊断工具' },
-  { page: 'logs', icon: '≡', label: '日志' },
-  { page: 'audit', icon: '◎', label: '审计' }
+export function localizedDeliveryLabel(status: string, summary?: string): string {
+  if (summary && !/^[a-z_]+$/i.test(summary)) return summary
+  const labels: Record<string, string> = {
+    none: '仅本地入库',
+    pending: '推送队列中',
+    success: '已推送',
+    succeeded: '已推送',
+    retrying: '重试中',
+    failed: '推送失败'
+  }
+  return labels[status] || summary || status || '已入库'
+}
+
+const otpKeywordRe = /验证码|校验码|动态码|确认码|激活码|安全码|登录码|提取码|verification|activation|security\s*code|passcode|one-time|\botp\b|\bcode\b|\bpin\b/i
+
+export function extractVerificationCode(body: string, tag = ''): string {
+  if (!body) return ''
+  const hasKeyword = tag === '验证码' || otpKeywordRe.test(body)
+  if (!hasKeyword) return ''
+
+  const cleaned = body.replace(/https?:\/\/\S+/gi, ' ')
+  const matches = Array.from(cleaned.matchAll(/(?<![0-9A-Za-z-])(\d{4,8})(?![0-9A-Za-z])/g))
+  if (matches.length === 0) return ''
+
+  const kwMatch = otpKeywordRe.exec(cleaned)
+  const kwPos = kwMatch ? kwMatch.index : 0
+
+  const candidates = matches
+    .map((m) => ({ code: m[1], index: m.index ?? 0 }))
+    .filter((item) => {
+      if (item.code.length === 4) {
+        const n = Number(item.code)
+        if (n >= 2020 && n <= 2035 && matches.length > 1) return false
+      }
+      return true
+    })
+
+  const pool = candidates.length > 0 ? candidates : matches.map((m) => ({ code: m[1], index: m.index ?? 0 }))
+  pool.sort((a, b) => {
+    const aLenScore = a.code.length === 6 ? 0 : 1
+    const bLenScore = b.code.length === 6 ? 0 : 1
+    if (aLenScore !== bLenScore) return aLenScore - bLenScore
+    return Math.abs(a.index - kwPos) - Math.abs(b.index - kwPos)
+  })
+  return pool[0]?.code || ''
+}
+
+export const VALID_PAGES: Page[] = [
+  'overview',
+  'devices',
+  'dialer',
+  'sms',
+  'send',
+  'esim',
+  'esim-profiles',
+  'esim-subscriptions',
+  'routes',
+  'tools',
+  'logs',
+  'audit'
+]
+
+export function primaryNavPage(page: Page): Page {
+  if (page === 'send') return 'sms'
+  if (page === 'esim-profiles' || page === 'esim-subscriptions') return 'esim'
+  if (page === 'logs' || page === 'audit') return 'tools'
+  return page
+}
+
+export interface NavItemSpec {
+  page: Page
+  icon: string
+  label: string
+  shortLabel: string
+  group: string
+  section?: string
+}
+
+export const navItems: NavItemSpec[] = [
+  { page: 'overview', icon: 'dashboard', label: '运行总览', shortLabel: '总览', group: '核心工作台', section: '核心工作台' },
+  { page: 'sms', icon: 'inbox', label: '短信中心', shortLabel: '短信', group: '核心工作台' },
+  { page: 'dialer', icon: 'phone', label: '电话与 VoWiFi', shortLabel: '电话', group: '核心工作台' },
+  { page: 'esim', icon: 'sim', label: 'eSIM 与保号', shortLabel: 'eSIM', group: '核心工作台' },
+  { page: 'devices', icon: 'cpu', label: '终端与桥接', shortLabel: '终端', group: '核心工作台' },
+  { page: 'routes', icon: 'route', label: '消息分发', shortLabel: '分发', group: '系统与运维', section: '系统与运维' },
+  { page: 'tools', icon: 'terminal', label: '诊断与审计', shortLabel: '运维', group: '系统与运维' }
+]
+
+export const mobileBottomNavItems: NavItemSpec[] = [
+  navItems[0], // 总览
+  navItems[1], // 短信
+  navItems[2], // 电话
+  navItems[3], // eSIM
+  navItems[6]  // 运维
 ]

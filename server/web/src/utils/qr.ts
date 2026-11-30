@@ -1,6 +1,3 @@
-import { BrowserQRCodeReader } from '@zxing/browser'
-import { DecodeHintType } from '@zxing/library'
-
 const MAX_IMAGE_SIDE = 3200
 const MAX_IMAGE_PIXELS = 12_000_000
 
@@ -14,8 +11,8 @@ declare global {
   }
 }
 
-function fittedSize(width: number, height: number) {
-  const sideScale = Math.min(1, MAX_IMAGE_SIDE / Math.max(width, height))
+function fittedSize(width: number, height: number, maxSide = MAX_IMAGE_SIDE) {
+  const sideScale = Math.min(1, maxSide / Math.max(width, height))
   const pixelScale = Math.min(1, Math.sqrt(MAX_IMAGE_PIXELS / (width * height)))
   const scale = Math.min(sideScale, pixelScale)
   return {
@@ -24,8 +21,8 @@ function fittedSize(width: number, height: number) {
   }
 }
 
-function canvasFromSource(source: CanvasImageSource, width: number, height: number) {
-  const size = fittedSize(width, height)
+function canvasFromSource(source: CanvasImageSource, width: number, height: number, maxSide = MAX_IMAGE_SIDE) {
+  const size = fittedSize(width, height, maxSide)
   const canvas = document.createElement('canvas')
   canvas.width = size.width
   canvas.height = size.height
@@ -43,7 +40,7 @@ async function loadImage(file: File): Promise<{ source: CanvasImageSource; width
       const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' })
       return { source: bitmap, width: bitmap.width, height: bitmap.height, close: () => bitmap.close() }
     } catch {
-      // Some browser decoders reject formats that an HTML image can still display.
+      // Fallback to HTMLImageElement below
     }
   }
 
@@ -110,40 +107,52 @@ async function detectNative(source: CanvasImageSource) {
   }
 }
 
-function decodeZxing(reader: BrowserQRCodeReader, canvas: HTMLCanvasElement) {
-  try {
-    return reader.decodeFromCanvas(canvas).getText()
-  } catch {
-    return ''
-  }
-}
-
 export async function decodeQrFile(file: File) {
   const image = await loadImage(file)
 
   try {
-    const nativeResult = await detectNative(image.source)
-    if (nativeResult) return nativeResult
+    // Fast path 1: Zero-dependency native browser BarcodeDetector
+    const nativeDirect = await detectNative(image.source)
+    if (nativeDirect) return nativeDirect
 
-    const base = canvasFromSource(image.source, image.width, image.height)
-    const hints = new Map<DecodeHintType, unknown>([[DecodeHintType.TRY_HARDER, true]])
-    const reader = new BrowserQRCodeReader(hints)
-
-    for (const degrees of [0, 90, 180, 270]) {
-      const rotated = rotatedCanvas(base, degrees)
-      const nativeRotatedResult = await detectNative(rotated)
-      if (nativeRotatedResult) return nativeRotatedResult
-
-      const zxingResult = decodeZxing(reader, rotated)
-      if (zxingResult) return zxingResult
-
-      for (const inverted of [false, true]) {
-        const enhanced = enhancedCanvas(rotated, inverted)
-        const enhancedResult = decodeZxing(reader, enhanced)
-        if (enhancedResult) return enhancedResult
+    const fastBase = canvasFromSource(image.source, image.width, image.height, 1600)
+    if (window.BarcodeDetector) {
+      for (const degrees of [0, 90, 180, 270]) {
+        const rotated = rotatedCanvas(fastBase, degrees)
+        const hit = await detectNative(rotated)
+        if (hit) return hit
       }
+    }
 
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    // Fallback path 2: Lazy-load ZXing only when native detector misses or is unavailable
+    const [{ BrowserQRCodeReader }, { DecodeHintType }] = await Promise.all([
+      import('@zxing/browser'),
+      import('@zxing/library')
+    ])
+    const hints = new Map([[DecodeHintType.TRY_HARDER, true]])
+    const reader = new BrowserQRCodeReader(hints)
+    const decodeZxing = (canvas: HTMLCanvasElement) => {
+      try {
+        return reader.decodeFromCanvas(canvas).getText()
+      } catch {
+        return ''
+      }
+    }
+
+    for (const base of [fastBase, canvasFromSource(image.source, image.width, image.height, MAX_IMAGE_SIDE)]) {
+      for (const degrees of [0, 90, 180, 270]) {
+        const rotated = rotatedCanvas(base, degrees)
+        const zxingResult = decodeZxing(rotated)
+        if (zxingResult) return zxingResult
+
+        for (const inverted of [false, true]) {
+          const enhanced = enhancedCanvas(rotated, inverted)
+          const enhancedResult = decodeZxing(enhanced)
+          if (enhancedResult) return enhancedResult
+        }
+
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+      }
     }
     return ''
   } finally {

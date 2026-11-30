@@ -48,7 +48,7 @@ func TestCreateEsimTaskRejectsInvalidActivationCode(t *testing.T) {
 	}
 }
 
-func TestFindDeviceReturnsMQTTIdentifier(t *testing.T) {
+func TestFindDeviceReturnsTerminalIdentifier(t *testing.T) {
 	s := newEsimTaskTestStore(t)
 	s.devices = []model.Device{{ID: "dev-101", DeviceID: "esp32-abc"}}
 	device, ok := s.FindDevice("dev-101")

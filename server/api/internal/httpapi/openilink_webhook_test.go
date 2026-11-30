@@ -74,7 +74,7 @@ func TestOpenILinkWebhookDeduplicatesSendSMS(t *testing.T) {
 		}
 		if i == 0 {
 			// Simulate an API process restart, which clears the in-memory reply cache.
-			handler = New(s, notify.NewClient("")).Handler()
+			handler = New(s, notify.NewClient()).Handler()
 		}
 	}
 	commands := s.Commands()
@@ -196,7 +196,7 @@ func newOpenILinkWebhookTestServer(t *testing.T, capabilities []string) (*store.
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s, New(s, notify.NewClient("")).Handler()
+	return s, New(s, notify.NewClient()).Handler()
 }
 
 func openILinkCommandBody(t *testing.T, eventID, installationID, command string, args map[string]interface{}) []byte {

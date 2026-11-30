@@ -7,10 +7,20 @@ services:
     restart: unless-stopped
     environment:
       TZ: "${TZ:-Asia/Shanghai}"
+      SMS_HUB_SERIAL_PORTS: "${SMS_HUB_SERIAL_PORTS:-auto}"
       SMS_HUB_PUBLIC_BASE_URL: "${SMS_HUB_PUBLIC_BASE_URL:-}"
-      SMS_HUB_PUBLIC_MQTT_BROKER: "${SMS_HUB_PUBLIC_MQTT_BROKER:-}"
+      SMS_HUB_ADMIN_TOKEN: "${SMS_HUB_ADMIN_TOKEN:-}"
+      SMS_HUB_SERIAL_GID: "${SMS_HUB_SERIAL_GID:-}"
     ports:
       - "${SMS_HUB_HTTP_PORT:-8080}:8080"
-      - "1883:1883"
+    # 方式 A：固定直通单个或多个已插入的 ESP32-C3 USB 桥接串口：
+    # devices:
+    #   - /dev/ttyACM0:/dev/ttyACM0
+    # 方式 B：支持运行期 USB Hub 热插拔多块桥接器（Linux cgroup 字符设备白名单 166=ttyACM, 188=ttyUSB）：
+    # device_cgroup_rules:
+    #   - "c 166:* rmw"
+    #   - "c 188:* rmw"
+    # volumes:
+    #   - /dev:/dev
     volumes:
       - ./data:/data

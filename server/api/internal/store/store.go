@@ -3,16 +3,18 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"sms-forwarding/server/api/internal/model"
+	"sms-forwarding/server/api/internal/smsc"
 
 	_ "modernc.org/sqlite"
 )
@@ -34,12 +36,17 @@ type Store struct {
 	esimTasks         []model.EsimTask
 	esimSubscriptions []model.EsimSubscription
 	keepaliveRuns     []model.EsimKeepaliveRun
+	vowifiConfigs     []model.VoWiFiConfig
+	callRecords       []model.CallRecord
 	logs              []model.LogEntry
 	audit             []model.AuditLog
 	commands          []model.DeviceCommand
 	nextID            int
+	lastDeviceDBSync  map[string]time.Time
+	dirtyDevices      map[string]struct{}
 	onCommandCreated  func(model.DeviceCommand, model.Device)
 	onSMSStored       func(model.SMSMessage)
+	onEvent           func(eventType string, payload interface{})
 }
 
 type snapshot struct {
@@ -52,6 +59,8 @@ type snapshot struct {
 	EsimTasks         []model.EsimTask         `json:"esimTasks"`
 	EsimSubscriptions []model.EsimSubscription `json:"esimSubscriptions"`
 	KeepaliveRuns     []model.EsimKeepaliveRun `json:"keepaliveRuns"`
+	VoWiFiConfigs     []model.VoWiFiConfig     `json:"vowifiConfigs,omitempty"`
+	CallRecords       []model.CallRecord       `json:"callRecords,omitempty"`
 	Logs              []model.LogEntry         `json:"logs"`
 	Audit             []model.AuditLog         `json:"audit"`
 	Commands          []model.DeviceCommand    `json:"commands"`
@@ -59,16 +68,26 @@ type snapshot struct {
 }
 
 func NewSQLiteStore(path string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, err
 	}
-	store := &Store{db: db, nextID: 100}
-	if err := store.initSQLite(context.Background()); err != nil {
-		db.Close()
+	ctx := context.Background()
+	if err := configureSQLitePragmas(ctx, db, path); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	store := &Store{
+		db:               db,
+		nextID:           100,
+		lastDeviceDBSync: make(map[string]time.Time),
+		dirtyDevices:     make(map[string]struct{}),
+	}
+	if err := store.initRelationalSQLite(ctx); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 	return store, nil
@@ -78,30 +97,14 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
+	s.mu.Lock()
+	s.flushDirtyDevicesLocked()
+	s.dbSaveNextIDLocked()
+	s.mu.Unlock()
 	return s.db.Close()
 }
 
-func (s *Store) initSQLite(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS app_state (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL, updated_at TEXT NOT NULL)`); err != nil {
-		return err
-	}
-	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT data FROM app_state WHERE id = 1`).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.persistLocked()
-	}
-	if err != nil {
-		return err
-	}
-	var state snapshot
-	if err := json.Unmarshal([]byte(raw), &state); err != nil {
-		return err
-	}
-	s.devices = state.Devices
-	s.sms = state.SMS
-	s.appriseServices = state.AppriseServices
+func (s *Store) normalizeLoadedState() {
 	for i := range s.appriseServices {
 		s.appriseServices[i].Type = normalizeNotificationServiceType(s.appriseServices[i].Type)
 		s.appriseServices[i].NotifyTimeoutSeconds = normalizeNotifyTimeout(s.appriseServices[i].NotifyTimeoutSeconds)
@@ -116,16 +119,16 @@ func (s *Store) initSQLite(ctx context.Context) error {
 			s.appriseServices[i].OpenILinkCapabilities = nil
 		}
 	}
-	s.appriseTargets = state.AppriseTargets
-	s.rules = state.Rules
-	s.esimProfiles = state.EsimProfiles
-	s.esimTasks = state.EsimTasks
-	s.esimSubscriptions = state.EsimSubscriptions
-	s.keepaliveRuns = state.KeepaliveRuns
-	s.logs = state.Logs
-	s.audit = state.Audit
-	s.commands = state.Commands
-	s.nextID = state.NextID
+	nowBoot := time.Now()
+	for i := range s.callRecords {
+		st := s.callRecords[i].State
+		if st == "dialing" || st == "ringing" || st == "early_media" || st == "answering" || st == "active" {
+			s.callRecords[i].State = "ended"
+			s.callRecords[i].Cause = "服务端重启结束通话"
+			s.callRecords[i].EndedAt = &nowBoot
+			s.dbUpsertCallRecordLocked(s.callRecords[i])
+		}
+	}
 	for i := range s.esimTasks {
 		task := &s.esimTasks[i]
 		now := time.Now()
@@ -144,12 +147,12 @@ func (s *Store) initSQLite(ctx context.Context) error {
 			task.Progress = 0
 			task.UpdatedAt = now
 			task.History = append(task.History, model.EsimTaskEvent{Status: task.Status, Stage: task.Stage, Progress: task.Progress, CreatedAt: now})
+			s.dbUpsertEsimTaskLocked(*task)
 		}
 	}
 	if s.nextID < 100 {
 		s.nextID = 100
 	}
-	return nil
 }
 
 func (s *Store) SetCommandCreatedHook(hook func(model.DeviceCommand, model.Device)) {
@@ -164,17 +167,67 @@ func (s *Store) SetSMSStoredHook(hook func(model.SMSMessage)) {
 	s.onSMSStored = hook
 }
 
-func (s *Store) persistLocked() error {
-	if s.db == nil {
-		return nil
+func (s *Store) SetEventHook(hook func(eventType string, payload interface{})) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onEvent = hook
+}
+
+func (s *Store) emitEventLocked(eventType string, payload interface{}) {
+	if s.onEvent == nil {
+		return
 	}
-	state := snapshot{Devices: s.devices, SMS: s.sms, AppriseServices: s.appriseServices, AppriseTargets: s.appriseTargets, Rules: s.rules, EsimProfiles: s.esimProfiles, EsimTasks: s.esimTasks, EsimSubscriptions: s.esimSubscriptions, KeepaliveRuns: s.keepaliveRuns, Logs: s.logs, Audit: s.audit, Commands: s.commands, NextID: s.nextID}
-	raw, err := json.Marshal(state)
-	if err != nil {
-		return err
+	fn := s.onEvent
+	go fn(eventType, payload)
+}
+
+func (s *Store) appendAuditLocked(entry model.AuditLog) {
+	s.audit = append([]model.AuditLog{entry}, s.audit...)
+	s.dbUpsertAuditLocked(entry)
+	if len(s.audit) > maxRetainedAudit {
+		for _, old := range s.audit[maxRetainedAudit:] {
+			if s.db != nil {
+				_, _ = s.db.Exec(`DELETE FROM audit_logs WHERE id = ?`, old.ID)
+			}
+		}
+		s.audit = s.audit[:maxRetainedAudit]
 	}
-	_, err = s.db.Exec(`INSERT INTO app_state (id, data, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`, string(raw), time.Now().Format(time.RFC3339Nano))
-	return err
+}
+
+func (s *Store) appendLogLocked(entry model.LogEntry) {
+	s.logs = append([]model.LogEntry{entry}, s.logs...)
+	s.dbInsertLogLocked(entry)
+	if len(s.logs) > maxRetainedLogs {
+		for _, old := range s.logs[maxRetainedLogs:] {
+			if s.db != nil {
+				_, _ = s.db.Exec(`DELETE FROM device_logs WHERE id = ?`, old.ID)
+			}
+		}
+		s.logs = s.logs[:maxRetainedLogs]
+	}
+	s.emitEventLocked("log.appended", entry)
+}
+
+func (s *Store) appendCommandLocked(cmd model.DeviceCommand) {
+	s.commands = append(s.commands, cmd)
+	s.dbUpsertCommandLocked(cmd)
+	if len(s.commands) > maxRetainedCommands {
+		drop := len(s.commands) - maxRetainedCommands
+		kept := make([]model.DeviceCommand, 0, maxRetainedCommands)
+		removed := 0
+		for _, item := range s.commands {
+			if removed < drop && item.Status != "pending" && item.Status != "claimed" {
+				if s.db != nil {
+					_, _ = s.db.Exec(`DELETE FROM device_commands WHERE id = ?`, item.ID)
+				}
+				removed++
+				continue
+			}
+			kept = append(kept, item)
+		}
+		s.commands = kept
+	}
+	s.emitEventLocked("command.updated", cmd)
 }
 
 func (s *Store) Dashboard() model.Dashboard {
@@ -206,8 +259,46 @@ func (s *Store) Dashboard() model.Dashboard {
 			runningEsimTasks++
 		}
 	}
-	recentSMS := append([]model.SMSMessage{}, s.sms[:min(3, len(s.sms))]...)
+	recentSMS := append([]model.SMSMessage{}, s.sms[:min(6, len(s.sms))]...)
 	s.populateSMSRecipientsLocked(recentSMS)
+
+	alerts := make([]model.Alert, 0, 6)
+	for _, d := range s.devices {
+		if deviceStatusAt(d, now) == "offline" {
+			seen := "从未上线"
+			if !d.LastSeenAt.IsZero() {
+				seen = "最后在线 " + d.LastSeenAt.Format("01-02 15:04")
+			}
+			alerts = append(alerts, model.Alert{
+				Title:   fmt.Sprintf("终端离线 · %s", d.Name),
+				Message: fmt.Sprintf("%s（%s），若为旧版遗留记录可在终端页移除。", d.DeviceID, seen),
+				Time:    d.LastSeenAt.Format("01-02"),
+			})
+		}
+	}
+	for _, cmd := range s.commands {
+		if cmd.Status == "failed" && len(alerts) < 6 {
+			devName := cmd.DeviceID
+			if dev, ok := s.findDeviceLocked(cmd.DeviceID); ok {
+				devName = dev.Name
+			}
+			alerts = append(alerts, model.Alert{
+				Title:   fmt.Sprintf("命令失败 · %s (%s)", cmd.Type, devName),
+				Message: firstNonEmpty(strings.TrimSpace(cmd.Result), "执行失败"),
+				Time:    cmd.CreatedAt.Format("15:04"),
+			})
+		}
+	}
+	for _, p := range s.esimProfiles {
+		if p.PhoneNumberConflict != "" && len(alerts) < 6 {
+			alerts = append(alerts, model.Alert{
+				Title:   fmt.Sprintf("号码冲突 · %s", firstNonEmpty(p.Nickname, p.ProfileName, p.Provider, p.ICCID)),
+				Message: "检测到 CNUM 号码变更：" + p.PhoneNumberConflict,
+				Time:    p.LastSeenAt.Format("15:04"),
+			})
+		}
+	}
+
 	return model.Dashboard{
 		OnlineDevices:     online,
 		TotalDevices:      len(s.devices),
@@ -215,7 +306,7 @@ func (s *Store) Dashboard() model.Dashboard {
 		DeliveryFailures:  deliveryFailures,
 		RunningEsimTasks:  runningEsimTasks,
 		RecentSMS:         recentSMS,
-		Alerts:            []model.Alert{},
+		Alerts:            alerts,
 		EsimSubscriptions: append([]model.EsimSubscription{}, s.esimSubscriptions...),
 	}
 }
@@ -224,11 +315,70 @@ func (s *Store) Devices() []model.Device {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
-	changed := s.refreshDeviceStatusesLocked(now)
-	if changed {
-		defer s.persistLocked()
+	_ = s.refreshDeviceStatusesLocked(now)
+	out := append([]model.Device{}, s.devices...)
+	sort.SliceStable(out, func(i, j int) bool {
+		iOnline := out[i].Status == "online"
+		jOnline := out[j].Status == "online"
+		if iOnline != jOnline {
+			return iOnline
+		}
+		if out[i].BridgeID != out[j].BridgeID {
+			return out[i].BridgeID < out[j].BridgeID
+		}
+		return out[i].Slot < out[j].Slot
+	})
+	return out
+}
+
+func (s *Store) DeleteDevice(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	s.refreshDeviceStatusesLocked(now)
+	targetIdx := -1
+	for i := range s.devices {
+		if s.devices[i].ID == id || s.devices[i].DeviceID == id {
+			targetIdx = i
+			break
+		}
 	}
-	return append([]model.Device{}, s.devices...)
+	if targetIdx < 0 {
+		return wrapStoreErr(ErrNotFound, "device not found")
+	}
+	dev := s.devices[targetIdx]
+	if dev.Status == "online" {
+		return wrapStoreErr(ErrConflict, "在线终端不可删除，请先拔除对应 USB 桥接器")
+	}
+
+	s.devices = append(s.devices[:targetIdx], s.devices[targetIdx+1:]...)
+
+	s.esimProfiles = slices.DeleteFunc(s.esimProfiles, func(p model.EsimProfile) bool { return p.DeviceID == dev.ID })
+	s.esimSubscriptions = slices.DeleteFunc(s.esimSubscriptions, func(sub model.EsimSubscription) bool { return sub.DeviceID == dev.ID })
+	s.vowifiConfigs = slices.DeleteFunc(s.vowifiConfigs, func(c model.VoWiFiConfig) bool { return c.DeviceID == dev.ID })
+	s.commands = slices.DeleteFunc(s.commands, func(c model.DeviceCommand) bool { return c.DeviceID == dev.ID })
+	s.esimTasks = slices.DeleteFunc(s.esimTasks, func(t model.EsimTask) bool { return t.DeviceID == dev.ID })
+	s.keepaliveRuns = slices.DeleteFunc(s.keepaliveRuns, func(r model.EsimKeepaliveRun) bool { return r.DeviceID == dev.ID })
+	s.logs = slices.DeleteFunc(s.logs, func(l model.LogEntry) bool { return l.DeviceID == dev.ID })
+
+	if s.dirtyDevices != nil {
+		delete(s.dirtyDevices, dev.ID)
+	}
+	s.dbDeleteDeviceCascadeLocked(dev.ID)
+
+	s.appendAuditLocked(model.AuditLog{
+		ID:               s.nextIDStringLocked("audit"),
+		Actor:            "admin",
+		DeviceName:       dev.Name,
+		Action:           "delete_device",
+		ParameterSummary: dev.DeviceID,
+		Result:           "success",
+		CreatedAt:        now,
+	})
+	s.dbSaveNextIDLocked()
+	s.emitEventLocked("device.deleted", map[string]string{"id": dev.ID, "deviceId": dev.DeviceID})
+	return nil
 }
 
 func (s *Store) FindDevice(id string) (model.Device, bool) {
@@ -238,18 +388,49 @@ func (s *Store) FindDevice(id string) (model.Device, bool) {
 }
 
 func (s *Store) SMS(query string, page, pageSize int) model.SMSList {
+	return s.SMSFiltered(query, "", "", page, pageSize)
+}
+
+func (s *Store) SMSFiltered(query, deviceID, category string, page, pageSize int) model.SMSList {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	items := append([]model.SMSMessage{}, s.sms...)
 	s.populateSMSRecipientsLocked(items)
-	if query != "" {
+
+	q := strings.ToLower(strings.TrimSpace(query))
+	devFilter := strings.TrimSpace(deviceID)
+	catFilter := strings.TrimSpace(category)
+	if q != "" || devFilter != "" || catFilter != "" {
 		filtered := make([]model.SMSMessage, 0, len(items))
-		q := strings.ToLower(query)
 		for _, item := range items {
-			if strings.Contains(strings.ToLower(item.Body), q) || strings.Contains(strings.ToLower(item.Sender), q) || strings.Contains(strings.ToLower(item.Recipient), q) || strings.Contains(strings.ToLower(item.ID), q) {
-				filtered = append(filtered, item)
+			if devFilter != "" && devFilter != "all" && item.DeviceID != devFilter {
+				continue
 			}
+			switch catFilter {
+			case "verification":
+				if item.Tag != "验证码" {
+					continue
+				}
+			case "failed":
+				if item.DeliveryStatus != "failed" && item.DeliveryStatus != "retrying" {
+					continue
+				}
+			case "other":
+				if item.Tag == "验证码" {
+					continue
+				}
+			}
+			if q != "" {
+				if !strings.Contains(strings.ToLower(item.Body), q) &&
+					!strings.Contains(strings.ToLower(item.Sender), q) &&
+					!strings.Contains(strings.ToLower(item.Recipient), q) &&
+					!strings.Contains(strings.ToLower(item.DeviceName), q) &&
+					!strings.Contains(strings.ToLower(item.ID), q) {
+					continue
+				}
+			}
+			filtered = append(filtered, item)
 		}
 		items = filtered
 	}
@@ -274,6 +455,50 @@ func (s *Store) SMS(query string, page, pageSize int) model.SMSList {
 	return model.SMSList{Items: items[start:end], Total: len(items), Page: page, PageSize: pageSize, TotalAll: len(s.sms), EarliestAt: earliest}
 }
 
+func (s *Store) DeleteSMS(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	targetID := strings.TrimSpace(id)
+	for i, item := range s.sms {
+		if item.ID == targetID {
+			s.sms = append(s.sms[:i], s.sms[i+1:]...)
+			s.dbDeleteSMSLocked(item.ID)
+			s.appendAuditLocked(model.AuditLog{
+				ID:               s.nextIDStringLocked("audit"),
+				Actor:            "admin",
+				DeviceName:       item.DeviceName,
+				Action:           "delete_sms",
+				ParameterSummary: fmt.Sprintf("%s / from %s", item.ID, item.Sender),
+				Result:           "success",
+				CreatedAt:        time.Now(),
+			})
+			s.dbSaveNextIDLocked()
+			s.emitEventLocked("sms.deleted", map[string]string{"id": item.ID})
+			return nil
+		}
+	}
+	return wrapStoreErr(ErrNotFound, "sms not found")
+}
+
+func (s *Store) UpdateSMSDeliveryStatus(id, status, summary string) (model.SMSMessage, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	targetID := strings.TrimSpace(id)
+	for i := range s.sms {
+		if s.sms[i].ID == targetID {
+			s.sms[i].DeliveryStatus = status
+			s.sms[i].DeliverySummary = summary
+			updated := s.sms[i]
+			s.dbUpsertSMSLocked(updated)
+			s.emitEventLocked("sms.updated", updated)
+			return updated, true
+		}
+	}
+	return model.SMSMessage{}, false
+}
+
 func (s *Store) populateSMSRecipientsLocked(items []model.SMSMessage) {
 	for i := range items {
 		if items[i].Recipient != "" {
@@ -294,23 +519,22 @@ func (s *Store) AppriseServices() []model.AppriseService {
 func (s *Store) CreateAppriseService(req model.CreateAppriseServiceRequest) (model.AppriseService, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	name := strings.TrimSpace(req.Name)
 	baseURL := normalizeBaseURL(req.BaseURL)
 	if name == "" {
-		return model.AppriseService{}, errors.New("name is required")
+		return model.AppriseService{}, wrapStoreErr(ErrValidation, "name is required")
 	}
 	if baseURL == "" {
-		return model.AppriseService{}, errors.New("baseUrl is required")
+		return model.AppriseService{}, wrapStoreErr(ErrValidation, "baseUrl is required")
 	}
 	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
-		return model.AppriseService{}, errors.New("baseUrl must start with http:// or https://")
+		return model.AppriseService{}, wrapStoreErr(ErrValidation, "baseUrl must start with http:// or https://")
 	}
 	serviceType := normalizeNotificationServiceType(req.Type)
 	inboundEnabled, webhookSecret, installationIDs, capabilities, err := normalizeOpenILinkSettings(serviceType, req)
 	if err != nil {
-		return model.AppriseService{}, err
+		return model.AppriseService{}, wrapStoreErr(ErrValidation, err.Error())
 	}
 	service := model.AppriseService{
 		ID: s.nextIDStringLocked("apprise-service"), Type: serviceType, Name: name, BaseURL: baseURL,
@@ -320,33 +544,38 @@ func (s *Store) CreateAppriseService(req model.CreateAppriseServiceRequest) (mod
 		LastStatus: "not_tested", LastMessage: "配置已保存，尚未测试连接", UpdatedAt: time.Now(),
 	}
 	s.appriseServices = append(s.appriseServices, service)
-	s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "create_apprise_service", ParameterSummary: service.Name + " / " + service.BaseURL, Result: "success", CreatedAt: time.Now()}}, s.audit...)
+	s.dbUpsertAppriseServiceLocked(service)
+	s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "create_apprise_service", ParameterSummary: service.Name + " / " + service.BaseURL, Result: "success", CreatedAt: time.Now()})
+	s.dbSaveNextIDLocked()
 	return service, nil
 }
 
 func (s *Store) UpdateAppriseService(id string, req model.UpdateAppriseServiceRequest) (model.AppriseService, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	name := strings.TrimSpace(req.Name)
 	baseURL := normalizeBaseURL(req.BaseURL)
 	if name == "" {
-		return model.AppriseService{}, errors.New("name is required")
+		return model.AppriseService{}, wrapStoreErr(ErrValidation, "name is required")
 	}
 	if baseURL == "" {
-		return model.AppriseService{}, errors.New("baseUrl is required")
+		return model.AppriseService{}, wrapStoreErr(ErrValidation, "baseUrl is required")
 	}
 	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
-		return model.AppriseService{}, errors.New("baseUrl must start with http:// or https://")
+		return model.AppriseService{}, wrapStoreErr(ErrValidation, "baseUrl must start with http:// or https://")
 	}
 	serviceType := normalizeNotificationServiceType(req.Type)
-	inboundEnabled, webhookSecret, installationIDs, capabilities, err := normalizeOpenILinkSettings(serviceType, req)
-	if err != nil {
-		return model.AppriseService{}, err
-	}
 	for i := range s.appriseServices {
 		if s.appriseServices[i].ID == id {
+			// Preserve existing webhook secret if caller omitted/masked it during edit
+			if serviceType == "openilink" && strings.TrimSpace(req.OpenILinkWebhookSecret) == "" && s.appriseServices[i].OpenILinkWebhookSecret != "" {
+				req.OpenILinkWebhookSecret = s.appriseServices[i].OpenILinkWebhookSecret
+			}
+			inboundEnabled, webhookSecret, installationIDs, capabilities, err := normalizeOpenILinkSettings(serviceType, req)
+			if err != nil {
+				return model.AppriseService{}, wrapStoreErr(ErrValidation, err.Error())
+			}
 			s.appriseServices[i].Type = serviceType
 			s.appriseServices[i].Name = name
 			s.appriseServices[i].BaseURL = baseURL
@@ -359,35 +588,39 @@ func (s *Store) UpdateAppriseService(id string, req model.UpdateAppriseServiceRe
 			s.appriseServices[i].LastStatus = "not_tested"
 			s.appriseServices[i].LastMessage = "配置已保存，尚未测试连接"
 			s.appriseServices[i].UpdatedAt = time.Now()
+			s.dbUpsertAppriseServiceLocked(s.appriseServices[i])
 			for j := range s.appriseTargets {
 				if s.appriseTargets[j].ServiceID == id {
 					s.appriseTargets[j].ServiceName = name
+					s.dbUpsertAppriseTargetLocked(s.appriseTargets[j])
 				}
 			}
-			s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "update_apprise_service", ParameterSummary: name + " / " + baseURL, Result: "success", CreatedAt: time.Now()}}, s.audit...)
+			s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "update_apprise_service", ParameterSummary: name + " / " + baseURL, Result: "success", CreatedAt: time.Now()})
+			s.dbSaveNextIDLocked()
 			return s.appriseServices[i], nil
 		}
 	}
-	return model.AppriseService{}, errors.New("apprise service not found")
+	return model.AppriseService{}, wrapStoreErr(ErrNotFound, "apprise service not found")
 }
 
 func (s *Store) DeleteAppriseService(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 	for _, target := range s.appriseTargets {
 		if target.ServiceID == id {
-			return errors.New("apprise service is used by targets")
+			return wrapStoreErr(ErrConflict, "apprise service is used by targets")
 		}
 	}
 	for i, service := range s.appriseServices {
 		if service.ID == id {
 			s.appriseServices = append(s.appriseServices[:i], s.appriseServices[i+1:]...)
-			s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "delete_apprise_service", ParameterSummary: service.Name, Result: "success", CreatedAt: time.Now()}}, s.audit...)
+			s.dbDeleteAppriseServiceLocked(id)
+			s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "delete_apprise_service", ParameterSummary: service.Name, Result: "success", CreatedAt: time.Now()})
+			s.dbSaveNextIDLocked()
 			return nil
 		}
 	}
-	return errors.New("apprise service not found")
+	return wrapStoreErr(ErrNotFound, "apprise service not found")
 }
 
 func (s *Store) FindAppriseService(id string) (model.AppriseService, bool) {
@@ -399,25 +632,16 @@ func (s *Store) FindAppriseService(id string) (model.AppriseService, bool) {
 func (s *Store) UpdateAppriseServiceStatus(id, status, message string) (model.AppriseService, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 	for i := range s.appriseServices {
 		if s.appriseServices[i].ID == id {
 			s.appriseServices[i].LastStatus = status
 			s.appriseServices[i].LastMessage = message
 			s.appriseServices[i].UpdatedAt = time.Now()
+			s.dbUpsertAppriseServiceLocked(s.appriseServices[i])
 			return s.appriseServices[i], true
 		}
 	}
 	return model.AppriseService{}, false
-}
-
-func (s *Store) DefaultAppriseService() (model.AppriseService, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.appriseServices) == 0 {
-		return model.AppriseService{}, false
-	}
-	return s.appriseServices[0], true
 }
 
 func (s *Store) AppriseTargets() []model.AppriseTarget {
@@ -429,15 +653,14 @@ func (s *Store) AppriseTargets() []model.AppriseTarget {
 func (s *Store) CreateAppriseTarget(req model.CreateAppriseTargetRequest) (model.AppriseTarget, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	name := strings.TrimSpace(req.Name)
 	configKey := strings.TrimSpace(req.ConfigKey)
 	if name == "" {
-		return model.AppriseTarget{}, errors.New("name is required")
+		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "name is required")
 	}
 	if configKey == "" {
-		return model.AppriseTarget{}, errors.New("configKey is required")
+		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "configKey is required")
 	}
 
 	serviceID := strings.TrimSpace(req.ServiceID)
@@ -446,10 +669,10 @@ func (s *Store) CreateAppriseTarget(req model.CreateAppriseTargetRequest) (model
 	}
 	service, ok := s.findAppriseServiceLocked(serviceID)
 	if !ok {
-		return model.AppriseTarget{}, errors.New("apprise service is required")
+		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "apprise service is required")
 	}
 	if service.Type == "openilink" && strings.EqualFold(configKey, "default") {
-		return model.AppriseTarget{}, errors.New("OpeniLink App Token is required; default is not a valid token")
+		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "OpeniLink App Token is required; default is not a valid token")
 	}
 	tags := normalizeTags(req.Tags)
 	target := model.AppriseTarget{
@@ -467,32 +690,36 @@ func (s *Store) CreateAppriseTarget(req model.CreateAppriseTargetRequest) (model
 		Description:   notificationTargetDescription(service, configKey, strings.TrimSpace(req.Recipient), tags),
 	}
 	s.appriseTargets = append(s.appriseTargets, target)
-	s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "create_apprise_target", ParameterSummary: target.Name, Result: "success", CreatedAt: time.Now()}}, s.audit...)
+	s.dbUpsertAppriseTargetLocked(target)
+	s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "create_apprise_target", ParameterSummary: target.Name, Result: "success", CreatedAt: time.Now()})
+	s.dbSaveNextIDLocked()
 	return target, nil
 }
 
 func (s *Store) UpdateAppriseTarget(targetID string, req model.CreateAppriseTargetRequest) (model.AppriseTarget, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	name := strings.TrimSpace(req.Name)
 	configKey := strings.TrimSpace(req.ConfigKey)
 	if name == "" {
-		return model.AppriseTarget{}, errors.New("name is required")
-	}
-	if configKey == "" {
-		return model.AppriseTarget{}, errors.New("configKey is required")
+		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "name is required")
 	}
 	service, ok := s.findAppriseServiceLocked(strings.TrimSpace(req.ServiceID))
 	if !ok {
-		return model.AppriseTarget{}, errors.New("apprise service is required")
-	}
-	if service.Type == "openilink" && strings.EqualFold(configKey, "default") {
-		return model.AppriseTarget{}, errors.New("OpeniLink App Token is required; default is not a valid token")
+		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "apprise service is required")
 	}
 	for i := range s.appriseTargets {
 		if s.appriseTargets[i].ID == targetID {
+			if configKey == "" || strings.Contains(configKey, "***") {
+				configKey = s.appriseTargets[i].ConfigKey
+			}
+			if configKey == "" {
+				return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "configKey is required")
+			}
+			if service.Type == "openilink" && strings.EqualFold(configKey, "default") {
+				return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "OpeniLink App Token is required; default is not a valid token")
+			}
 			tags := normalizeTags(req.Tags)
 			s.appriseTargets[i].ServiceID = service.ID
 			s.appriseTargets[i].ServiceName = service.Name
@@ -504,47 +731,38 @@ func (s *Store) UpdateAppriseTarget(targetID string, req model.CreateAppriseTarg
 			s.appriseTargets[i].TitleTemplate = firstNonEmpty(req.TitleTemplate, "短信来自 {{sender}}")
 			s.appriseTargets[i].BodyTemplate = firstNonEmpty(req.BodyTemplate, "{{body}}\n\n终端: {{device}}\n时间: {{timestamp}}")
 			s.appriseTargets[i].Description = notificationTargetDescription(service, configKey, strings.TrimSpace(req.Recipient), tags)
-			s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "update_apprise_target", ParameterSummary: name, Result: "success", CreatedAt: time.Now()}}, s.audit...)
+			s.dbUpsertAppriseTargetLocked(s.appriseTargets[i])
+			s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "update_apprise_target", ParameterSummary: name, Result: "success", CreatedAt: time.Now()})
+			s.dbSaveNextIDLocked()
 			return s.appriseTargets[i], nil
 		}
 	}
-	return model.AppriseTarget{}, errors.New("apprise target not found")
+	return model.AppriseTarget{}, wrapStoreErr(ErrNotFound, "apprise target not found")
 }
 
 func (s *Store) DeleteAppriseTarget(targetID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 	for i, target := range s.appriseTargets {
 		if target.ID == targetID {
 			s.appriseTargets = append(s.appriseTargets[:i], s.appriseTargets[i+1:]...)
-			s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "delete_apprise_target", ParameterSummary: target.Name, Result: "success", CreatedAt: time.Now()}}, s.audit...)
+			s.dbDeleteAppriseTargetLocked(targetID)
+			s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "delete_apprise_target", ParameterSummary: target.Name, Result: "success", CreatedAt: time.Now()})
+			s.dbSaveNextIDLocked()
 			return nil
 		}
 	}
-	return errors.New("apprise target not found")
-}
-
-func (s *Store) EnabledAppriseTargets() []model.AppriseTarget {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	targets := make([]model.AppriseTarget, 0, len(s.appriseTargets))
-	for _, target := range s.appriseTargets {
-		if target.Enabled {
-			targets = append(targets, target)
-		}
-	}
-	return targets
+	return wrapStoreErr(ErrNotFound, "apprise target not found")
 }
 
 func (s *Store) UpdateAppriseTargetStatus(targetID, status, description string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 	for i := range s.appriseTargets {
 		if s.appriseTargets[i].ID == targetID {
 			s.appriseTargets[i].LastStatus = status
 			s.appriseTargets[i].Description = description
+			s.dbUpsertAppriseTargetLocked(s.appriseTargets[i])
 			return
 		}
 	}
@@ -594,41 +812,43 @@ func (s *Store) Rules() []model.RoutingRule {
 func (s *Store) CreateRoutingRule(req model.CreateRoutingRuleRequest) (model.RoutingRule, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		return model.RoutingRule{}, errors.New("name is required")
+		return model.RoutingRule{}, wrapStoreErr(ErrValidation, "name is required")
 	}
 	rule, err := s.routingRuleFromRequestLocked("", name, req)
 	if err != nil {
-		return model.RoutingRule{}, err
+		return model.RoutingRule{}, wrapStoreErr(ErrValidation, err.Error())
 	}
 	rule.ID = s.nextIDStringLocked("rule")
 	s.rules = append(s.rules, rule)
-	s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "create_routing_rule", ParameterSummary: rule.Name, Result: "success", CreatedAt: time.Now()}}, s.audit...)
+	s.dbUpsertRuleLocked(rule)
+	s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "create_routing_rule", ParameterSummary: rule.Name, Result: "success", CreatedAt: time.Now()})
+	s.dbSaveNextIDLocked()
 	return rule, nil
 }
 
 func (s *Store) UpdateRoutingRule(id string, req model.UpdateRoutingRuleRequest) (model.RoutingRule, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		return model.RoutingRule{}, errors.New("name is required")
+		return model.RoutingRule{}, wrapStoreErr(ErrValidation, "name is required")
 	}
 	for i := range s.rules {
 		if s.rules[i].ID == id {
 			rule, err := s.routingRuleFromRequestLocked(id, name, req)
 			if err != nil {
-				return model.RoutingRule{}, err
+				return model.RoutingRule{}, wrapStoreErr(ErrValidation, err.Error())
 			}
 			s.rules[i] = rule
-			s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "update_routing_rule", ParameterSummary: name, Result: "success", CreatedAt: time.Now()}}, s.audit...)
+			s.dbUpsertRuleLocked(rule)
+			s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "update_routing_rule", ParameterSummary: name, Result: "success", CreatedAt: time.Now()})
+			s.dbSaveNextIDLocked()
 			return s.rules[i], nil
 		}
 	}
-	return model.RoutingRule{}, errors.New("routing rule not found")
+	return model.RoutingRule{}, wrapStoreErr(ErrNotFound, "routing rule not found")
 }
 
 func (s *Store) routingRuleFromRequestLocked(id, name string, req model.CreateRoutingRuleRequest) (model.RoutingRule, error) {
@@ -675,7 +895,10 @@ func cleanStrings(values []string) []string {
 func (s *Store) RoutedAppriseTargets(sms model.SMSMessage) []model.AppriseTarget {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.routedAppriseTargetsLocked(sms)
+}
 
+func (s *Store) routedAppriseTargetsLocked(sms model.SMSMessage) []model.AppriseTarget {
 	enabledTargets := make(map[string]model.AppriseTarget)
 	for _, target := range s.appriseTargets {
 		if target.Enabled {
@@ -729,22 +952,13 @@ func routingRuleMatches(rule model.RoutingRule, sms model.SMSMessage) bool {
 			return false
 		}
 	}
-	if len(rule.DeviceIDs) > 0 && !containsString(rule.DeviceIDs, sms.DeviceID) {
+	if len(rule.DeviceIDs) > 0 && !slices.Contains(rule.DeviceIDs, sms.DeviceID) {
 		return false
 	}
 	if len(rule.Tags) > 0 && !containsFold(rule.Tags, sms.Tag) {
 		return false
 	}
 	return true
-}
-
-func containsString(values []string, wanted string) bool {
-	for _, value := range values {
-		if value == wanted {
-			return true
-		}
-	}
-	return false
 }
 
 func containsFold(values []string, wanted string) bool {
@@ -759,15 +973,16 @@ func containsFold(values []string, wanted string) bool {
 func (s *Store) DeleteRoutingRule(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 	for i, rule := range s.rules {
 		if rule.ID == id {
 			s.rules = append(s.rules[:i], s.rules[i+1:]...)
-			s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "delete_routing_rule", ParameterSummary: rule.Name, Result: "success", CreatedAt: time.Now()}}, s.audit...)
+			s.dbDeleteRuleLocked(id)
+			s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "delete_routing_rule", ParameterSummary: rule.Name, Result: "success", CreatedAt: time.Now()})
+			s.dbSaveNextIDLocked()
 			return nil
 		}
 	}
-	return errors.New("routing rule not found")
+	return wrapStoreErr(ErrNotFound, "routing rule not found")
 }
 
 func (s *Store) EsimProfiles() []model.EsimProfile {
@@ -779,7 +994,15 @@ func (s *Store) EsimProfiles() []model.EsimProfile {
 func (s *Store) UpdateEsimProfile(id string, req model.UpdateEsimProfileRequest) (model.EsimProfile, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
+
+	cleanedSMSC := ""
+	if strings.TrimSpace(req.SMSC) != "" {
+		var err error
+		cleanedSMSC, err = smsc.CleanPhone(req.SMSC)
+		if err != nil {
+			return model.EsimProfile{}, wrapStoreErr(ErrValidation, fmt.Sprintf("invalid SMSC number: %v", err))
+		}
+	}
 
 	for i := range s.esimProfiles {
 		if s.esimProfiles[i].ID != id {
@@ -788,32 +1011,63 @@ func (s *Store) UpdateEsimProfile(id string, req model.UpdateEsimProfileRequest)
 		profile := &s.esimProfiles[i]
 		profile.Country = strings.TrimSpace(req.Country)
 		profile.PhoneNumber = strings.TrimSpace(req.PhoneNumber)
+		profile.SMSC = cleanedSMSC
 		profile.PhoneNumberSource = "manual"
 		if device, found := s.findDeviceLocked(profile.DeviceID); found {
 			s.updateDetectedProfilePhoneLocked(device, profile.DetectedPhoneNumber)
 			s.applyProfilePhoneNumberLocked(&device)
 			s.upsertDeviceLocked(device)
+			s.dbUpsertDeviceLocked(device)
 		}
+		s.dbUpsertEsimProfileLocked(*profile)
 		for j := range s.esimSubscriptions {
 			if s.esimSubscriptions[j].ProfileID == profile.ID {
 				s.esimSubscriptions[j].Country = profile.Country
 				s.esimSubscriptions[j].UpdatedAt = time.Now()
+				s.dbUpsertSubscriptionLocked(s.esimSubscriptions[j])
 			}
 		}
-		s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: profile.DeviceID, Action: "update_esim_profile", ParameterSummary: profile.ICCID, Result: "success", CreatedAt: time.Now()}}, s.audit...)
+		s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: profile.DeviceID, Action: "update_esim_profile", ParameterSummary: profile.ICCID, Result: "success", CreatedAt: time.Now()})
+		s.dbSaveNextIDLocked()
+		s.emitEventLocked("esim.profiles_updated", *profile)
 		return *profile, nil
 	}
-	return model.EsimProfile{}, errors.New("esim profile not found")
+	return model.EsimProfile{}, wrapStoreErr(ErrNotFound, "esim profile not found")
+}
+
+func (s *Store) ActiveProfileSMSC(deviceID, iccid string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	device, ok := s.findDeviceLocked(deviceID)
+	if !ok {
+		return ""
+	}
+	if strings.TrimSpace(iccid) != "" {
+		device.ICCID = iccid
+	}
+	return s.activeProfileSMSCLocked(device)
+}
+
+func (s *Store) activeProfileSMSCLocked(device model.Device) string {
+	targetICCID := normalizeICCID(device.ICCID)
+	if targetICCID == "" {
+		return ""
+	}
+	for _, profile := range s.esimProfiles {
+		if profile.DeviceID == device.ID && profile.Available && normalizeICCID(profile.ICCID) == targetICCID {
+			return strings.TrimSpace(profile.SMSC)
+		}
+	}
+	return ""
 }
 
 func (s *Store) ReplaceTerminalEsimProfiles(req model.TerminalEsimProfilesRequest) ([]model.EsimProfile, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	device, ok := s.findDeviceLocked(req.DeviceID)
 	if !ok {
-		return nil, errors.New("device not found")
+		return nil, wrapStoreErr(ErrNotFound, "device not found")
 	}
 	now := time.Now()
 	seen := make(map[string]bool)
@@ -842,9 +1096,6 @@ func (s *Store) ReplaceTerminalEsimProfiles(req model.TerminalEsimProfilesReques
 		profile.AID = aid
 		profile.Nickname = strings.TrimSpace(item.Nickname)
 		profile.Provider = strings.TrimSpace(item.Provider)
-		if country := strings.TrimSpace(item.Country); country != "" {
-			profile.Country = country
-		}
 		profile.ProfileName = strings.TrimSpace(item.ProfileName)
 		profile.State = normalizeProfileState(item.State)
 		profile.Available = true
@@ -869,9 +1120,13 @@ func (s *Store) ReplaceTerminalEsimProfiles(req model.TerminalEsimProfilesReques
 	s.updateEnabledProfileLocked(device)
 	if s.applyProfilePhoneNumberLocked(&device) {
 		s.upsertDeviceLocked(device)
+		s.dbUpsertDeviceLocked(device)
 	}
 	profiles = profiles[:0]
 	for _, profile := range s.esimProfiles {
+		if profile.DeviceID == device.ID {
+			s.dbUpsertEsimProfileLocked(profile)
+		}
 		if profile.DeviceID == device.ID && seen[profile.ID] {
 			profiles = append(profiles, profile)
 		}
@@ -888,7 +1143,7 @@ func (s *Store) ReplaceTerminalEsimProfiles(req model.TerminalEsimProfilesReques
 			if owner, found := s.findDeviceLocked(profile.DeviceID); found {
 				sub.DeviceName = owner.Name
 			}
-			s.logs = append([]model.LogEntry{{ID: s.nextIDStringLocked("log"), DeviceID: profile.DeviceID, DeviceName: sub.DeviceName, Level: "info", Message: fmt.Sprintf("eSIM profile moved from %s to %s", oldDevice, profile.DeviceID), CreatedAt: now}}, s.logs...)
+			s.appendLogLocked(model.LogEntry{ID: s.nextIDStringLocked("log"), DeviceID: profile.DeviceID, DeviceName: sub.DeviceName, Level: "info", Message: fmt.Sprintf("eSIM profile moved from %s to %s", oldDevice, profile.DeviceID), CreatedAt: now})
 		}
 		if !profile.Available {
 			sub.Status = "profile_missing"
@@ -897,8 +1152,11 @@ func (s *Store) ReplaceTerminalEsimProfiles(req model.TerminalEsimProfilesReques
 		}
 		sub.Country = profile.Country
 		sub.UpdatedAt = now
+		s.dbUpsertSubscriptionLocked(*sub)
 	}
-	s.logs = append([]model.LogEntry{{ID: s.nextIDStringLocked("log"), DeviceID: device.ID, DeviceName: device.Name, Level: "info", Message: fmt.Sprintf("eSIM profiles uploaded count=%d", len(profiles)), CreatedAt: now}}, s.logs...)
+	s.appendLogLocked(model.LogEntry{ID: s.nextIDStringLocked("log"), DeviceID: device.ID, DeviceName: device.Name, Level: "info", Message: fmt.Sprintf("eSIM profiles uploaded count=%d", len(profiles)), CreatedAt: now})
+	s.dbSaveNextIDLocked()
+	s.emitEventLocked("esim.profiles_updated", map[string]string{"deviceId": device.ID})
 	return append([]model.EsimProfile{}, profiles...), nil
 }
 
@@ -911,22 +1169,21 @@ func (s *Store) EsimTasks() []model.EsimTask {
 func (s *Store) CreateEsimTask(req model.CreateEsimTaskRequest) (model.EsimTask, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	device, ok := s.findDeviceLocked(req.DeviceID)
 	if !ok {
-		return model.EsimTask{}, errors.New("device not found")
+		return model.EsimTask{}, wrapStoreErr(ErrNotFound, "device not found")
 	}
 	if deviceStatusAt(device, time.Now()) != "online" {
-		return model.EsimTask{}, errors.New("terminal is offline")
+		return model.EsimTask{}, wrapStoreErr(ErrConflict, "terminal is offline")
 	}
 	activationCode := strings.TrimSpace(req.ActivationCode)
 	if !strings.HasPrefix(strings.ToUpper(activationCode), "LPA:1$") {
-		return model.EsimTask{}, errors.New("activationCode must use the LPA:1$ format")
+		return model.EsimTask{}, wrapStoreErr(ErrValidation, "activationCode must use the LPA:1$ format")
 	}
 	for _, existing := range s.esimTasks {
 		if existing.DeviceID == device.ID && (existing.Status == "pending" || existing.Status == "running") {
-			return model.EsimTask{}, errors.New("another eSIM download is already running on this terminal")
+			return model.EsimTask{}, wrapStoreErr(ErrConflict, "another eSIM download is already running on this terminal")
 		}
 	}
 	auditID := s.nextIDStringLocked("audit")
@@ -938,18 +1195,28 @@ func (s *Store) CreateEsimTask(req model.CreateEsimTaskRequest) (model.EsimTask,
 		History: []model.EsimTaskEvent{{Status: "pending", Stage: initialStage, Progress: 0, CreatedAt: now}},
 	}
 	s.esimTasks = append([]model.EsimTask{task}, s.esimTasks...)
-	s.audit = append([]model.AuditLog{{
+	s.dbUpsertEsimTaskLocked(task)
+	if len(s.esimTasks) > maxRetainedEsimTasks {
+		for _, old := range s.esimTasks[maxRetainedEsimTasks:] {
+			if s.db != nil {
+				_, _ = s.db.Exec(`DELETE FROM esim_tasks WHERE id = ?`, old.ID)
+			}
+		}
+		s.esimTasks = s.esimTasks[:maxRetainedEsimTasks]
+	}
+	s.appendAuditLocked(model.AuditLog{
 		ID: auditID, Actor: "admin", DeviceName: device.Name,
 		Action: "esim_download_profile", ParameterSummary: maskActivationCode(activationCode),
 		Result: "pending", CreatedAt: now,
-	}}, s.audit...)
+	})
+	s.dbSaveNextIDLocked()
+	s.emitEventLocked("esim.task_updated", task)
 	return task, nil
 }
 
 func (s *Store) UpdateEsimTask(id, status, stage string, progress int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	if progress < 0 {
 		progress = 0
@@ -970,15 +1237,18 @@ func (s *Store) UpdateEsimTask(id, status, stage string, progress int) error {
 		if len(task.History) == 0 || task.History[len(task.History)-1].Status != status || task.History[len(task.History)-1].Stage != stage || task.History[len(task.History)-1].Progress != progress {
 			task.History = append(task.History, model.EsimTaskEvent{Status: status, Stage: stage, Progress: progress, CreatedAt: now})
 		}
+		s.dbUpsertEsimTaskLocked(*task)
 		for j := range s.audit {
 			if s.audit[j].ID == s.esimTasks[i].AuditID {
 				s.audit[j].Result = status
+				s.dbUpsertAuditLocked(s.audit[j])
 				break
 			}
 		}
+		s.emitEventLocked("esim.task_updated", *task)
 		return nil
 	}
-	return errors.New("eSIM task not found")
+	return wrapStoreErr(ErrNotFound, "eSIM task not found")
 }
 
 func (s *Store) EsimSubscriptions() []model.EsimSubscription {
@@ -990,15 +1260,14 @@ func (s *Store) EsimSubscriptions() []model.EsimSubscription {
 func (s *Store) CreateEsimSubscription(req model.CreateEsimSubscriptionRequest) (model.EsimSubscription, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	profile, ok := s.findEsimProfileLocked(req.ProfileID)
 	if !ok {
-		return model.EsimSubscription{}, errors.New("esim profile not found")
+		return model.EsimSubscription{}, wrapStoreErr(ErrNotFound, "esim profile not found")
 	}
 	for _, sub := range s.esimSubscriptions {
 		if sub.ProfileID == profile.ID {
-			return model.EsimSubscription{}, errors.New("subscription already exists for profile")
+			return model.EsimSubscription{}, wrapStoreErr(ErrConflict, "subscription already exists for profile")
 		}
 	}
 	device, _ := s.findDeviceLocked(profile.DeviceID)
@@ -1011,7 +1280,7 @@ func (s *Store) CreateEsimSubscription(req model.CreateEsimSubscriptionRequest) 
 	}
 	targetIDs, err := s.validateSubscriptionTargetsLocked(req.TargetIDs)
 	if err != nil {
-		return model.EsimSubscription{}, err
+		return model.EsimSubscription{}, wrapStoreErr(ErrValidation, err.Error())
 	}
 	sub := model.EsimSubscription{
 		ID:               s.nextIDStringLocked("sub"),
@@ -1035,20 +1304,21 @@ func (s *Store) CreateEsimSubscription(req model.CreateEsimSubscriptionRequest) 
 		UpdatedAt:        now,
 	}
 	s.esimSubscriptions = append(s.esimSubscriptions, sub)
-	s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: sub.DeviceName, Action: "create_esim_subscription", ParameterSummary: sub.ProfileName, Result: "success", CreatedAt: now}}, s.audit...)
+	s.dbUpsertSubscriptionLocked(sub)
+	s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: sub.DeviceName, Action: "create_esim_subscription", ParameterSummary: sub.ProfileName, Result: "success", CreatedAt: now})
+	s.dbSaveNextIDLocked()
 	return sub, nil
 }
 
 func (s *Store) UpdateEsimSubscription(id string, req model.UpdateEsimSubscriptionRequest) (model.EsimSubscription, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	for i := range s.esimSubscriptions {
 		if s.esimSubscriptions[i].ID == id {
 			targetIDs, err := s.validateSubscriptionTargetsLocked(req.TargetIDs)
 			if err != nil {
-				return model.EsimSubscription{}, err
+				return model.EsimSubscription{}, wrapStoreErr(ErrValidation, err.Error())
 			}
 			now := time.Now()
 			sub := &s.esimSubscriptions[i]
@@ -1072,27 +1342,30 @@ func (s *Store) UpdateEsimSubscription(id string, req model.UpdateEsimSubscripti
 			}
 			sub.Note = strings.TrimSpace(req.Note)
 			sub.UpdatedAt = now
-			s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: sub.DeviceName, Action: "update_esim_subscription", ParameterSummary: sub.ProfileName, Result: "success", CreatedAt: now}}, s.audit...)
+			s.dbUpsertSubscriptionLocked(*sub)
+			s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: sub.DeviceName, Action: "update_esim_subscription", ParameterSummary: sub.ProfileName, Result: "success", CreatedAt: now})
+			s.dbSaveNextIDLocked()
 			return *sub, nil
 		}
 	}
-	return model.EsimSubscription{}, errors.New("subscription not found")
+	return model.EsimSubscription{}, wrapStoreErr(ErrNotFound, "subscription not found")
 }
 
 func (s *Store) DeleteEsimSubscription(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	for i, sub := range s.esimSubscriptions {
 		if sub.ID != id {
 			continue
 		}
 		s.esimSubscriptions = append(s.esimSubscriptions[:i], s.esimSubscriptions[i+1:]...)
-		s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: sub.DeviceName, Action: "delete_esim_subscription", ParameterSummary: sub.ProfileName, Result: "success", CreatedAt: time.Now()}}, s.audit...)
+		s.dbDeleteSubscriptionLocked(id)
+		s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: sub.DeviceName, Action: "delete_esim_subscription", ParameterSummary: sub.ProfileName, Result: "success", CreatedAt: time.Now()})
+		s.dbSaveNextIDLocked()
 		return nil
 	}
-	return errors.New("subscription not found")
+	return wrapStoreErr(ErrNotFound, "subscription not found")
 }
 
 func (s *Store) SubscriptionAppriseTargets(targetIDs []string) []model.AppriseTarget {
@@ -1142,7 +1415,6 @@ func (s *Store) validateSubscriptionTargetsLocked(values []string) ([]string, er
 func (s *Store) StartKeepaliveRun(sub model.EsimSubscription) (model.EsimKeepaliveRun, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	for _, run := range s.keepaliveRuns {
 		if run.SubscriptionID == sub.ID && run.Stage != "completed" && run.Stage != "failed" {
@@ -1151,14 +1423,18 @@ func (s *Store) StartKeepaliveRun(sub model.EsimSubscription) (model.EsimKeepali
 	}
 	device, ok := s.findDeviceLocked(sub.DeviceID)
 	if !ok {
-		return model.EsimKeepaliveRun{}, errors.New("device not found")
+		return model.EsimKeepaliveRun{}, wrapStoreErr(ErrNotFound, "device not found")
 	}
 	if strings.TrimSpace(sub.ICCID) == "" {
-		return model.EsimKeepaliveRun{}, errors.New("target profile ICCID is required")
+		return model.EsimKeepaliveRun{}, wrapStoreErr(ErrValidation, "target profile ICCID is required")
 	}
 	now := time.Now()
+	keepaliveType := sub.Type
+	if keepaliveType != "data_keepalive" {
+		keepaliveType = "sms_keepalive"
+	}
 	run := model.EsimKeepaliveRun{
-		ID: s.nextIDStringLocked("keepalive"), SubscriptionID: sub.ID, DeviceID: sub.DeviceID,
+		ID: s.nextIDStringLocked("keepalive"), SubscriptionID: sub.ID, KeepaliveType: keepaliveType, DeviceID: sub.DeviceID,
 		TargetProfileID: sub.ProfileID, TargetICCID: sub.ICCID, OriginalICCID: strings.TrimSpace(device.ICCID),
 		Phone: sub.KeepaliveNumber, Message: sub.KeepaliveMessage, TargetIDs: append([]string{}, sub.TargetIDs...),
 		Stage: "pending", CreatedAt: now, UpdatedAt: now,
@@ -1168,15 +1444,33 @@ func (s *Store) StartKeepaliveRun(sub model.EsimSubscription) (model.EsimKeepali
 		run.Error = "无法识别当前活跃 Profile，已拒绝自动切换"
 	}
 	s.keepaliveRuns = append(s.keepaliveRuns, run)
+	s.dbUpsertKeepaliveRunLocked(run)
+	if len(s.keepaliveRuns) > maxRetainedKeepaliveRuns {
+		drop := len(s.keepaliveRuns) - maxRetainedKeepaliveRuns
+		kept := make([]model.EsimKeepaliveRun, 0, maxRetainedKeepaliveRuns)
+		removed := 0
+		for _, item := range s.keepaliveRuns {
+			if removed < drop && (item.Stage == "completed" || item.Stage == "failed") && item.NotificationSent {
+				if s.db != nil {
+					_, _ = s.db.Exec(`DELETE FROM keepalive_runs WHERE id = ?`, item.ID)
+				}
+				removed++
+				continue
+			}
+			kept = append(kept, item)
+		}
+		s.keepaliveRuns = kept
+	}
+	s.dbSaveNextIDLocked()
 	return run, nil
 }
 
 func (s *Store) AdvanceKeepaliveRuns() []model.EsimKeepaliveRun {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	completed := make([]model.EsimKeepaliveRun, 0)
+	idChanged := false
 	for i := range s.keepaliveRuns {
 		run := &s.keepaliveRuns[i]
 		if run.Stage == "completed" || run.Stage == "failed" {
@@ -1185,36 +1479,69 @@ func (s *Store) AdvanceKeepaliveRuns() []model.EsimKeepaliveRun {
 			}
 			continue
 		}
+		now := time.Now()
 		device, ok := s.findDeviceLocked(run.DeviceID)
 		if !ok {
 			run.Stage, run.Error = "failed", "终端不存在"
+			run.UpdatedAt = now
+			s.dbUpsertKeepaliveRunLocked(*run)
 			completed = append(completed, *run)
 			continue
 		}
-		now := time.Now()
+		// Guard against wedged runs when a modem disconnects mid-switch
+		if !run.CreatedAt.IsZero() && now.Sub(run.CreatedAt) > keepaliveOverallTimeout {
+			run.Stage = "failed"
+			if run.Error == "" {
+				run.Error = "保活任务执行超时"
+			}
+			run.UpdatedAt = now
+			s.dbUpsertKeepaliveRunLocked(*run)
+			completed = append(completed, *run)
+			continue
+		}
+
+		prevStage := run.Stage
+		prevCmd := run.CommandID
+		prevErr := run.Error
 		switch run.Stage {
 		case "pending":
-			if run.OriginalICCID == run.TargetICCID {
+			if normalizeICCID(run.OriginalICCID) == normalizeICCID(run.TargetICCID) {
 				run.Stage = "ready_to_send"
 			} else {
 				cmd := s.createKeepaliveCommandLocked(device, "esim_enable_profile", map[string]interface{}{"iccid": run.TargetICCID, "keepaliveRunId": run.ID})
 				run.CommandID, run.Stage = cmd.ID, "switching_to_target"
+				idChanged = true
 			}
 		case "switching_to_target":
 			cmd, found := s.findCommandLocked(run.CommandID)
 			if found && commandFailed(cmd.Status) {
 				run.Error = "切换到保活 Profile 失败：" + cmd.Result
-				if device.ICCID != "" && device.ICCID != run.OriginalICCID {
+				if device.ICCID != "" && normalizeICCID(device.ICCID) != normalizeICCID(run.OriginalICCID) {
 					run.CommandID, run.Stage = "", "ready_to_restore"
 				} else {
 					run.Stage = "failed"
 				}
-			} else if device.ICCID == run.TargetICCID && found && commandSucceeded(cmd.Status) {
+			} else if normalizeICCID(device.ICCID) == normalizeICCID(run.TargetICCID) && found && commandSucceeded(cmd.Status) {
 				run.CommandID, run.Stage = "", "ready_to_send"
 			}
 		case "ready_to_send":
-			cmd := s.createKeepaliveCommandLocked(device, "send_sms", map[string]interface{}{"phone": run.Phone, "body": run.Message, "keepaliveRunId": run.ID})
+			var cmd model.DeviceCommand
+			if run.KeepaliveType == "data_keepalive" {
+				payload := map[string]interface{}{
+					"host":           firstNonEmpty(run.Phone, "1.1.1.1"),
+					"mode":           firstNonEmpty(run.Message, "60KB"),
+					"keepaliveRunId": run.ID,
+				}
+				cmd = s.createKeepaliveCommandLocked(device, "data_keepalive", payload)
+			} else {
+				payload := map[string]interface{}{"phone": run.Phone, "body": run.Message, "keepaliveRunId": run.ID}
+				if profile, found := s.findEsimProfileLocked(run.TargetProfileID); found && strings.TrimSpace(profile.SMSC) != "" {
+					payload["smsc"] = strings.TrimSpace(profile.SMSC)
+				}
+				cmd = s.createKeepaliveCommandLocked(device, "send_sms", payload)
+			}
 			run.CommandID, run.Stage = cmd.ID, "sending_sms"
+			idChanged = true
 		case "sending_sms":
 			cmd, found := s.findCommandLocked(run.CommandID)
 			if !found || (!commandSucceeded(cmd.Status) && !commandFailed(cmd.Status)) {
@@ -1222,9 +1549,13 @@ func (s *Store) AdvanceKeepaliveRuns() []model.EsimKeepaliveRun {
 			}
 			run.SMSResult = cmd.Result
 			if commandFailed(cmd.Status) {
-				run.Error = "保活短信发送失败：" + cmd.Result
+				if run.KeepaliveType == "data_keepalive" {
+					run.Error = "蜂窝流量 Ping 保活失败：" + cmd.Result
+				} else {
+					run.Error = "保活短信发送失败：" + cmd.Result
+				}
 			}
-			if run.OriginalICCID != run.TargetICCID {
+			if normalizeICCID(run.OriginalICCID) != normalizeICCID(run.TargetICCID) {
 				run.CommandID, run.Stage = "", "ready_to_restore"
 			} else if run.Error == "" {
 				run.Stage = "completed"
@@ -1234,6 +1565,7 @@ func (s *Store) AdvanceKeepaliveRuns() []model.EsimKeepaliveRun {
 		case "ready_to_restore":
 			cmd := s.createKeepaliveCommandLocked(device, "esim_enable_profile", map[string]interface{}{"iccid": run.OriginalICCID, "keepaliveRunId": run.ID})
 			run.CommandID, run.Stage = cmd.ID, "restoring_profile"
+			idChanged = true
 		case "restoring_profile":
 			cmd, found := s.findCommandLocked(run.CommandID)
 			if found && commandFailed(cmd.Status) {
@@ -1243,7 +1575,7 @@ func (s *Store) AdvanceKeepaliveRuns() []model.EsimKeepaliveRun {
 					prefix = run.Error + "；"
 				}
 				run.Error = prefix + "切回原 Profile 失败：" + cmd.Result
-			} else if device.ICCID == run.OriginalICCID && found && commandSucceeded(cmd.Status) {
+			} else if normalizeICCID(device.ICCID) == normalizeICCID(run.OriginalICCID) && found && commandSucceeded(cmd.Status) {
 				if run.Error == "" {
 					run.Stage = "completed"
 				} else {
@@ -1251,10 +1583,16 @@ func (s *Store) AdvanceKeepaliveRuns() []model.EsimKeepaliveRun {
 				}
 			}
 		}
-		run.UpdatedAt = now
+		if run.Stage != prevStage || run.CommandID != prevCmd || run.Error != prevErr {
+			run.UpdatedAt = now
+			s.dbUpsertKeepaliveRunLocked(*run)
+		}
 		if run.Stage == "completed" || run.Stage == "failed" {
 			completed = append(completed, *run)
 		}
+	}
+	if idChanged {
+		s.dbSaveNextIDLocked()
 	}
 	return completed
 }
@@ -1262,10 +1600,10 @@ func (s *Store) AdvanceKeepaliveRuns() []model.EsimKeepaliveRun {
 func (s *Store) MarkKeepaliveRunNotified(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 	for i := range s.keepaliveRuns {
 		if s.keepaliveRuns[i].ID == id {
 			s.keepaliveRuns[i].NotificationSent = true
+			s.dbUpsertKeepaliveRunLocked(s.keepaliveRuns[i])
 			return
 		}
 	}
@@ -1273,8 +1611,8 @@ func (s *Store) MarkKeepaliveRunNotified(id string) {
 
 func (s *Store) createKeepaliveCommandLocked(device model.Device, commandType string, payload map[string]interface{}) model.DeviceCommand {
 	cmd := model.DeviceCommand{ID: s.nextIDStringLocked("cmd"), DeviceID: device.ID, Type: commandType, Payload: payload, Status: "pending", CreatedAt: time.Now()}
-	s.commands = append(s.commands, cmd)
-	s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), CommandID: cmd.ID, Actor: "subscription", DeviceName: device.Name, Action: commandType, ParameterSummary: summarizePayload(payload), Result: "pending", CreatedAt: time.Now()}}, s.audit...)
+	s.appendCommandLocked(cmd)
+	s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), CommandID: cmd.ID, Actor: "subscription", DeviceName: device.Name, Action: commandType, ParameterSummary: summarizePayload(payload), Result: "pending", CreatedAt: time.Now()})
 	s.notifyCommandCreatedLocked(cmd, device)
 	return cmd
 }
@@ -1314,9 +1652,7 @@ func (s *Store) ClaimDueEsimSubscriptions(now time.Time) []model.EsimSubscriptio
 		sub.NextRunAt = nextSubscriptionRun(sub.NextRunAt, sub.IntervalDays, now)
 		sub.Status = "notifying"
 		sub.UpdatedAt = now
-	}
-	if len(due) > 0 {
-		_ = s.persistLocked()
+		s.dbUpsertSubscriptionLocked(*sub)
 	}
 	return due
 }
@@ -1334,7 +1670,7 @@ func (s *Store) CompleteEsimSubscriptionReminder(id string, sent bool) {
 			s.esimSubscriptions[i].Status = "notify_failed"
 		}
 		s.esimSubscriptions[i].UpdatedAt = time.Now()
-		_ = s.persistLocked()
+		s.dbUpsertSubscriptionLocked(s.esimSubscriptions[i])
 		return
 	}
 }
@@ -1353,10 +1689,6 @@ func nextSubscriptionRun(current time.Time, intervalDays int, now time.Time) tim
 		next = next.Add(interval)
 	}
 	return next
-}
-
-func (s *Store) Logs() []model.LogEntry {
-	return s.LogsByDevice("")
 }
 
 func (s *Store) LogsByDevice(deviceID string) []model.LogEntry {
@@ -1383,7 +1715,10 @@ func (s *Store) ClearLogs() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.logs = nil
-	_ = s.persistLocked()
+	if s.db != nil {
+		_, _ = s.db.Exec(`DELETE FROM device_logs`)
+	}
+	s.emitEventLocked("log.cleared", nil)
 }
 
 func (s *Store) Audit() []model.AuditLog {
@@ -1426,6 +1761,7 @@ func (s *Store) updateCommandAuditLocked(commandID, status string) {
 	for i := range s.audit {
 		if s.audit[i].CommandID == commandID {
 			s.audit[i].Result = status
+			s.dbUpsertAuditLocked(s.audit[i])
 			return
 		}
 	}
@@ -1446,6 +1782,7 @@ func (s *Store) updateCommandAuditLocked(commandID, status string) {
 		}
 		s.audit[i].CommandID = commandID
 		s.audit[i].Result = status
+		s.dbUpsertAuditLocked(s.audit[i])
 		return
 	}
 }
@@ -1456,21 +1793,7 @@ func (s *Store) Commands() []model.DeviceCommand {
 	if s.commands == nil {
 		return []model.DeviceCommand{}
 	}
-	rows := append([]model.DeviceCommand{}, s.commands...)
-	for i := range rows {
-		if rows[i].Type != "firmware_update" || rows[i].Payload == nil {
-			continue
-		}
-		payload := make(map[string]interface{}, len(rows[i].Payload))
-		for key, value := range rows[i].Payload {
-			payload[key] = value
-		}
-		if _, ok := payload["url"]; ok {
-			payload["url"] = "[signed firmware URL]"
-		}
-		rows[i].Payload = payload
-	}
-	return rows
+	return append([]model.DeviceCommand{}, s.commands...)
 }
 
 func (s *Store) CreateDeviceCommand(req model.CreateDeviceCommandRequest) (model.DeviceCommand, error) {
@@ -1484,7 +1807,6 @@ func (s *Store) CreateDeviceCommandFromSource(req model.CreateDeviceCommandReque
 func (s *Store) createDeviceCommand(req model.CreateDeviceCommandRequest, sourceEventID string) (model.DeviceCommand, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	if sourceEventID != "" {
 		for _, command := range s.commands {
@@ -1495,23 +1817,24 @@ func (s *Store) createDeviceCommand(req model.CreateDeviceCommandRequest, source
 	}
 	device, ok := s.findDeviceLocked(req.DeviceID)
 	if !ok {
-		return model.DeviceCommand{}, errors.New("device not found")
+		return model.DeviceCommand{}, wrapStoreErr(ErrNotFound, "device not found")
 	}
 	cmdType := strings.TrimSpace(req.Type)
 	if cmdType == "" {
-		return model.DeviceCommand{}, errors.New("type is required")
+		return model.DeviceCommand{}, wrapStoreErr(ErrValidation, "type is required")
 	}
 	payload := req.Payload
 	if payload == nil {
 		payload = map[string]interface{}{}
 	}
 	cmd := model.DeviceCommand{ID: s.nextIDStringLocked("cmd"), SourceEventID: sourceEventID, DeviceID: device.ID, Type: cmdType, Payload: payload, Status: "pending", CreatedAt: time.Now()}
-	s.commands = append(s.commands, cmd)
+	s.appendCommandLocked(cmd)
 	actor := "admin"
 	if sourceEventID != "" {
 		actor = "openilink"
 	}
-	s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), CommandID: cmd.ID, Actor: actor, DeviceName: device.Name, Action: cmdType, ParameterSummary: summarizePayload(payload), Result: "pending", CreatedAt: time.Now()}}, s.audit...)
+	s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), CommandID: cmd.ID, Actor: actor, DeviceName: device.Name, Action: cmdType, ParameterSummary: summarizePayload(payload), Result: "pending", CreatedAt: time.Now()})
+	s.dbSaveNextIDLocked()
 	s.notifyCommandCreatedLocked(cmd, device)
 	return cmd, nil
 }
@@ -1527,7 +1850,6 @@ func (s *Store) CreateSendSMSTaskFromSource(req model.SendSMSRequest, sourceEven
 func (s *Store) createSendSMSTask(req model.SendSMSRequest, sourceEventID string) (model.CommandResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	if sourceEventID != "" {
 		for _, command := range s.commands {
@@ -1538,23 +1860,31 @@ func (s *Store) createSendSMSTask(req model.SendSMSRequest, sourceEventID string
 	}
 	device, ok := s.findDeviceLocked(req.DeviceID)
 	if !ok {
-		return model.CommandResult{}, errors.New("device not found")
+		return model.CommandResult{}, wrapStoreErr(ErrNotFound, "device not found")
+	}
+	if strings.TrimSpace(req.Phone) == "" || strings.TrimSpace(req.Body) == "" {
+		return model.CommandResult{}, wrapStoreErr(ErrValidation, "phone and body are required")
+	}
+	payload := map[string]interface{}{"phone": req.Phone, "body": req.Body}
+	if profileSMSC := s.activeProfileSMSCLocked(device); profileSMSC != "" {
+		payload["smsc"] = profileSMSC
 	}
 	cmd := model.DeviceCommand{
 		ID:            s.nextIDStringLocked("cmd"),
 		SourceEventID: sourceEventID,
 		DeviceID:      device.ID,
 		Type:          "send_sms",
-		Payload:       map[string]interface{}{"phone": req.Phone, "body": req.Body},
+		Payload:       payload,
 		Status:        "pending",
 		CreatedAt:     time.Now(),
 	}
-	s.commands = append(s.commands, cmd)
+	s.appendCommandLocked(cmd)
 	actor := "admin"
 	if sourceEventID != "" {
 		actor = "openilink"
 	}
-	s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), CommandID: cmd.ID, Actor: actor, DeviceName: device.Name, Action: "send_sms", ParameterSummary: maskPhone(req.Phone), Result: "pending", CreatedAt: time.Now()}}, s.audit...)
+	s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), CommandID: cmd.ID, Actor: actor, DeviceName: device.Name, Action: "send_sms", ParameterSummary: maskPhone(req.Phone), Result: "pending", CreatedAt: time.Now()})
+	s.dbSaveNextIDLocked()
 	s.notifyCommandCreatedLocked(cmd, device)
 	return model.CommandResult{CommandID: cmd.ID, Status: cmd.Status, Message: "发送短信任务已创建，等待终端领取"}, nil
 }
@@ -1562,11 +1892,10 @@ func (s *Store) createSendSMSTask(req model.SendSMSRequest, sourceEventID string
 func (s *Store) UpdateDevice(id string, req model.UpdateDeviceRequest) (model.Device, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
-		return model.Device{}, errors.New("name is required")
+		return model.Device{}, wrapStoreErr(ErrValidation, "name is required")
 	}
 	for i := range s.devices {
 		if s.devices[i].ID != id && s.devices[i].DeviceID != id {
@@ -1574,40 +1903,46 @@ func (s *Store) UpdateDevice(id string, req model.UpdateDeviceRequest) (model.De
 		}
 		oldName := s.devices[i].Name
 		s.devices[i].Name = name
+		s.dbUpsertDeviceLocked(s.devices[i])
 		for j := range s.sms {
 			if s.sms[j].DeviceID == s.devices[i].ID {
 				s.sms[j].DeviceName = name
+				s.dbUpsertSMSLocked(s.sms[j])
 			}
 		}
 		for j := range s.logs {
 			if s.logs[j].DeviceID == s.devices[i].ID {
 				s.logs[j].DeviceName = name
+				s.dbInsertLogLocked(s.logs[j])
 			}
 		}
 		for j := range s.esimSubscriptions {
 			if s.esimSubscriptions[j].DeviceID == s.devices[i].ID {
 				s.esimSubscriptions[j].DeviceName = name
 				s.esimSubscriptions[j].UpdatedAt = time.Now()
+				s.dbUpsertSubscriptionLocked(s.esimSubscriptions[j])
 			}
 		}
 		for j := range s.audit {
 			if s.audit[j].DeviceName == oldName {
 				s.audit[j].DeviceName = name
+				s.dbUpsertAuditLocked(s.audit[j])
 			}
 		}
-		s.audit = append([]model.AuditLog{{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: name, Action: "update_device_name", ParameterSummary: oldName + " -> " + name, Result: "success", CreatedAt: time.Now()}}, s.audit...)
+		s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: name, Action: "update_device_name", ParameterSummary: oldName + " -> " + name, Result: "success", CreatedAt: time.Now()})
+		s.dbSaveNextIDLocked()
+		s.emitEventLocked("device.updated", s.devices[i])
 		return s.devices[i], nil
 	}
-	return model.Device{}, errors.New("device not found")
+	return model.Device{}, wrapStoreErr(ErrNotFound, "device not found")
 }
 
 func (s *Store) RegisterTerminal(req model.TerminalRegisterRequest) (model.Device, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	if strings.TrimSpace(req.DeviceID) == "" {
-		return model.Device{}, errors.New("deviceId is required")
+		return model.Device{}, wrapStoreErr(ErrValidation, "deviceId is required")
 	}
 	now := time.Now()
 	if device, ok := s.findDeviceLocked(req.DeviceID); ok {
@@ -1616,33 +1951,48 @@ func (s *Store) RegisterTerminal(req model.TerminalRegisterRequest) (model.Devic
 		device.LastSeenAt = now
 		device.FirmwareVersion = firstNonEmpty(req.FirmwareVersion, device.FirmwareVersion)
 		device.HardwareModel = firstNonEmpty(req.HardwareModel, device.HardwareModel)
-		device.IP = firstNonEmpty(strings.TrimSpace(req.IP), device.IP)
+		device.SerialPort = firstNonEmpty(strings.TrimSpace(req.SerialPort), device.SerialPort)
+		device.BridgeID = firstNonEmpty(strings.TrimSpace(req.BridgeID), device.BridgeID)
+		if req.Slot > 0 {
+			device.Slot = req.Slot
+		}
 		if device.Name == "" || device.Name == device.DeviceID {
 			device.Name = firstNonEmpty(req.Name, device.DeviceID)
 		}
 		s.upsertDeviceLocked(device)
+		s.dbUpsertDeviceLocked(device)
 		if wasOffline {
 			s.appendDeviceStatusLogLocked(device, "online", now)
 		}
 		s.retryStaleCommandsLocked(device, now)
 		s.notifyPendingCommandsLocked(device)
+		s.dbSaveNextIDLocked()
+		s.emitEventLocked("device.updated", device)
 		return device, nil
 	}
 	name := firstNonEmpty(req.Name, req.DeviceID)
-	device := model.Device{ID: s.nextIDStringLocked("dev"), DeviceID: req.DeviceID, Name: name, Status: "online", FirmwareVersion: req.FirmwareVersion, HardwareModel: req.HardwareModel, IP: strings.TrimSpace(req.IP), LastSeenAt: now}
+	device := model.Device{
+		ID: s.nextIDStringLocked("dev"), DeviceID: req.DeviceID, Name: name, Status: "online",
+		FirmwareVersion: req.FirmwareVersion, HardwareModel: req.HardwareModel,
+		SerialPort: strings.TrimSpace(req.SerialPort), BridgeID: strings.TrimSpace(req.BridgeID), Slot: req.Slot,
+		LastSeenAt: now,
+	}
 	s.devices = append(s.devices, device)
+	s.dbUpsertDeviceLocked(device)
+	s.dbSaveNextIDLocked()
 	s.notifyPendingCommandsLocked(device)
+	s.emitEventLocked("device.updated", device)
 	return device, nil
 }
 
 func (s *Store) Heartbeat(req model.TerminalHeartbeatRequest) (model.Device, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	now := time.Now()
-	device, ok := s.findDeviceLocked(req.DeviceID)
-	wasOffline := !ok || device.Status != "online" || deviceStatusAt(device, now) == "offline"
+	prev, ok := s.findDeviceLocked(req.DeviceID)
+	wasOffline := !ok || prev.Status != "online" || deviceStatusAt(prev, now) == "offline"
+	device := prev
 	if !ok {
 		device = model.Device{ID: s.nextIDStringLocked("dev"), DeviceID: req.DeviceID, Name: req.DeviceID}
 	}
@@ -1650,19 +2000,34 @@ func (s *Store) Heartbeat(req model.TerminalHeartbeatRequest) (model.Device, err
 	device.LastSeenAt = now
 	device.FirmwareVersion = firstNonEmpty(req.FirmwareVersion, device.FirmwareVersion)
 	device.HardwareModel = firstNonEmpty(req.HardwareModel, device.HardwareModel)
-	newICCID := strings.TrimSpace(req.ICCID)
-	if newICCID != "" && newICCID != device.ICCID {
-		// A new profile invalidates the old operator and phone number. The terminal
-		// may need several network-registration cycles before CNUM is available.
-		device.ICCID = newICCID
-		device.Operator = strings.TrimSpace(req.Operator)
-		device.PhoneNumber = strings.TrimSpace(req.PhoneNumber)
+	device.SerialPort = firstNonEmpty(strings.TrimSpace(req.SerialPort), device.SerialPort)
+	device.BridgeID = firstNonEmpty(strings.TrimSpace(req.BridgeID), device.BridgeID)
+	if req.Slot > 0 {
+		device.Slot = req.Slot
+	}
+	device.IMEI = firstNonEmpty(strings.TrimSpace(req.IMEI), device.IMEI)
+	if req.ClearSIMIdentity {
+		device.ICCID = ""
+		device.IMSI = ""
+		device.SMSC = ""
+		device.Operator = ""
+		device.PhoneNumber = ""
 	} else {
-		// Terminal startup can temporarily omit identity fields. Keep known values
-		// unless the heartbeat explicitly belongs to a newly detected ICCID.
-		device.ICCID = firstNonEmpty(newICCID, device.ICCID)
-		device.Operator = firstNonEmpty(strings.TrimSpace(req.Operator), device.Operator)
-		device.PhoneNumber = firstNonEmpty(strings.TrimSpace(req.PhoneNumber), device.PhoneNumber)
+		newICCID := strings.TrimSpace(req.ICCID)
+		if newICCID != "" && newICCID != device.ICCID {
+			// A new profile invalidates the old operator and phone number.
+			device.ICCID = newICCID
+			device.IMSI = strings.TrimSpace(req.IMSI)
+			device.SMSC = strings.TrimSpace(req.SMSC)
+			device.Operator = strings.TrimSpace(req.Operator)
+			device.PhoneNumber = strings.TrimSpace(req.PhoneNumber)
+		} else {
+			device.ICCID = firstNonEmpty(newICCID, device.ICCID)
+			device.IMSI = firstNonEmpty(strings.TrimSpace(req.IMSI), device.IMSI)
+			device.SMSC = firstNonEmpty(strings.TrimSpace(req.SMSC), device.SMSC)
+			device.Operator = firstNonEmpty(strings.TrimSpace(req.Operator), device.Operator)
+			device.PhoneNumber = firstNonEmpty(strings.TrimSpace(req.PhoneNumber), device.PhoneNumber)
+		}
 	}
 	device.EID = firstNonEmpty(req.EID, device.EID)
 	device.EsimProfileVersion = firstNonEmpty(req.EsimProfileVersion, device.EsimProfileVersion)
@@ -1680,58 +2045,69 @@ func (s *Store) Heartbeat(req model.TerminalHeartbeatRequest) (model.Device, err
 	if req.EsimFreeVolatileMemory > 0 {
 		device.EsimFreeVolatileMemory = req.EsimFreeVolatileMemory
 	}
-	device.IP = firstNonEmpty(strings.TrimSpace(req.IP), device.IP)
-	device.RSSI = req.RSSI
 	device.CellularRSSI = req.CellularRSSI
 	device.CellularCSQ = req.CellularCSQ
 	device.FreeHeapKB = req.FreeHeapKB
 	device.Uptime = firstNonEmpty(req.Uptime, device.Uptime)
-	s.updateDetectedProfilePhoneLocked(device, req.DetectedPhoneNumber)
+
+	profilePhoneChanged := s.updateDetectedProfilePhoneLocked(device, req.DetectedPhoneNumber)
 	s.applyProfilePhoneNumberLocked(&device)
 	s.upsertDeviceLocked(device)
 	if wasOffline {
 		s.appendDeviceStatusLogLocked(device, "online", now)
 	}
-	s.updateEnabledProfileLocked(device)
-	s.reconcileProfileCommandsLocked(device, now)
-	s.retryStaleCommandsLocked(device, now)
+	profileStateChanged := s.updateEnabledProfileLocked(device)
+	if profilePhoneChanged || profileStateChanged {
+		for _, p := range s.esimProfiles {
+			if p.DeviceID == device.ID {
+				s.dbUpsertEsimProfileLocked(p)
+			}
+		}
+	}
+	reconciled := s.reconcileProfileCommandsLocked(device, now)
+	retried := s.retryStaleCommandsLocked(device, now)
 	s.notifyPendingCommandsLocked(device)
+
+	durableChanged := !ok || wasOffline || profilePhoneChanged || profileStateChanged || reconciled || retried ||
+		prev.ICCID != device.ICCID || prev.IMSI != device.IMSI || prev.SMSC != device.SMSC ||
+		prev.Operator != device.Operator || prev.PhoneNumber != device.PhoneNumber ||
+		prev.IMEI != device.IMEI || prev.EID != device.EID || prev.SerialPort != device.SerialPort ||
+		prev.FirmwareVersion != device.FirmwareVersion || prev.HardwareModel != device.HardwareModel
+
+	lastSync := time.Time{}
+	if s.lastDeviceDBSync != nil {
+		lastSync = s.lastDeviceDBSync[device.ID]
+	}
+	if durableChanged || lastSync.IsZero() || now.Sub(lastSync) >= heartbeatDBSyncInterval {
+		s.dbUpsertDeviceLocked(device)
+		if !ok || wasOffline {
+			s.dbSaveNextIDLocked()
+		}
+	} else if s.db != nil {
+		if s.dirtyDevices == nil {
+			s.dirtyDevices = make(map[string]struct{})
+		}
+		s.dirtyDevices[device.ID] = struct{}{}
+	}
+	s.emitEventLocked("device.updated", device)
 	return device, nil
-}
-
-func (s *Store) MarkTerminalOnline(deviceID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	defer s.persistLocked()
-
-	now := time.Now()
-	device, ok := s.findDeviceLocked(deviceID)
-	if !ok {
-		device = model.Device{ID: s.nextIDStringLocked("dev"), DeviceID: deviceID, Name: deviceID}
-	}
-	wasOffline := device.Status != "online" || deviceStatusAt(device, now) == "offline"
-	device.Status = "online"
-	device.LastSeenAt = now
-	s.upsertDeviceLocked(device)
-	if wasOffline {
-		s.appendDeviceStatusLogLocked(device, "online", now)
-	}
-	return nil
 }
 
 func (s *Store) MarkTerminalOffline(deviceID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	device, ok := s.findDeviceLocked(deviceID)
 	if !ok {
-		return errors.New("device not found")
+		return wrapStoreErr(ErrNotFound, "device not found")
 	}
 	if device.Status != "offline" {
 		device.Status = "offline"
 		s.upsertDeviceLocked(device)
+		s.dbUpsertDeviceLocked(device)
 		s.appendDeviceStatusLogLocked(device, "offline", time.Now())
+		s.dbSaveNextIDLocked()
+		s.emitEventLocked("device.updated", device)
 	}
 	return nil
 }
@@ -1739,11 +2115,10 @@ func (s *Store) MarkTerminalOffline(deviceID string) error {
 func (s *Store) StoreTerminalSMS(req model.TerminalSMSRequest) (model.SMSMessage, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	device, ok := s.findDeviceLocked(req.DeviceID)
 	if !ok {
-		return model.SMSMessage{}, false, errors.New("device not found")
+		return model.SMSMessage{}, false, wrapStoreErr(ErrNotFound, "device not found")
 	}
 	for _, item := range s.sms {
 		if item.DeviceID == device.ID && item.TerminalMessageID == req.TerminalMessageID && req.TerminalMessageID != "" {
@@ -1754,27 +2129,53 @@ func (s *Store) StoreTerminalSMS(req model.TerminalSMSRequest) (model.SMSMessage
 	if timestamp.IsZero() {
 		timestamp = time.Now()
 	}
-	message := model.SMSMessage{ID: s.nextIDStringLocked("sms"), TerminalMessageID: req.TerminalMessageID, DeviceID: device.ID, DeviceName: device.Name, Sender: req.Sender, Recipient: firstNonEmpty(strings.TrimSpace(req.Recipient), device.PhoneNumber), Body: req.Body, Timestamp: timestamp, Tag: classifySMS(req.Sender, req.Body), DeliveryStatus: "success", DeliverySummary: "已入库", ConcatInfo: firstNonEmpty(req.ConcatInfo, "1/1")}
-	s.sms = append([]model.SMSMessage{message}, s.sms...)
-	s.logs = append([]model.LogEntry{{ID: s.nextIDStringLocked("log"), DeviceID: device.ID, DeviceName: device.Name, Level: "info", Message: fmt.Sprintf("SMS uploaded sender=%s len=%d", req.Sender, len([]rune(req.Body))), CreatedAt: time.Now()}}, s.logs...)
-	if inserted := true; inserted {
-		s.notifySMSStoredLocked(message)
+	message := model.SMSMessage{
+		ID:                s.nextIDStringLocked("sms"),
+		TerminalMessageID: req.TerminalMessageID,
+		DeviceID:          device.ID,
+		DeviceName:        device.Name,
+		Sender:            req.Sender,
+		Recipient:         firstNonEmpty(strings.TrimSpace(req.Recipient), device.PhoneNumber),
+		Body:              req.Body,
+		Timestamp:         timestamp,
+		Tag:               classifySMS(req.Sender, req.Body),
+		DeliveryStatus:    "success",
+		DeliverySummary:   "已入库",
+		ConcatInfo:        firstNonEmpty(req.ConcatInfo, "1/1"),
 	}
+	if s.onSMSStored != nil && len(s.routedAppriseTargetsLocked(message)) > 0 {
+		message.DeliveryStatus = "retrying"
+		message.DeliverySummary = "正在转发通知..."
+	}
+	s.sms = append([]model.SMSMessage{message}, s.sms...)
+	s.dbUpsertSMSLocked(message)
+	if len(s.sms) > maxRetainedSMS {
+		for _, old := range s.sms[maxRetainedSMS:] {
+			s.dbDeleteSMSLocked(old.ID)
+		}
+		s.sms = s.sms[:maxRetainedSMS]
+	}
+	s.appendLogLocked(model.LogEntry{ID: s.nextIDStringLocked("log"), DeviceID: device.ID, DeviceName: device.Name, Level: "info", Message: fmt.Sprintf("SMS uploaded sender=%s len=%d", req.Sender, len([]rune(req.Body))), CreatedAt: time.Now()})
+	s.dbSaveNextIDLocked()
+	s.emitEventLocked("sms.created", message)
+	s.notifySMSStoredLocked(message)
 	return message, true, nil
 }
 
 func (s *Store) StoreTerminalLogs(req model.TerminalLogRequest) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	device, ok := s.findDeviceLocked(req.DeviceID)
 	if !ok {
-		return errors.New("device not found")
+		return wrapStoreErr(ErrNotFound, "device not found")
 	}
 	for _, item := range req.Logs {
 		level := firstNonEmpty(item.Level, "info")
-		s.logs = append([]model.LogEntry{{ID: s.nextIDStringLocked("log"), DeviceID: device.ID, DeviceName: device.Name, Level: level, Message: item.Message, CreatedAt: time.Now()}}, s.logs...)
+		s.appendLogLocked(model.LogEntry{ID: s.nextIDStringLocked("log"), DeviceID: device.ID, DeviceName: device.Name, Level: level, Message: item.Message, CreatedAt: time.Now()})
+	}
+	if len(req.Logs) > 0 {
+		s.dbSaveNextIDLocked()
 	}
 	return nil
 }
@@ -1782,11 +2183,10 @@ func (s *Store) StoreTerminalLogs(req model.TerminalLogRequest) error {
 func (s *Store) UpdateCommandStatus(commandID string, req model.TerminalCommandResultRequest) (model.DeviceCommand, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	device, ok := s.findDeviceLocked(req.DeviceID)
 	if !ok {
-		return model.DeviceCommand{}, errors.New("device not found")
+		return model.DeviceCommand{}, wrapStoreErr(ErrNotFound, "device not found")
 	}
 	now := time.Now()
 	for i := range s.commands {
@@ -1795,21 +2195,22 @@ func (s *Store) UpdateCommandStatus(commandID string, req model.TerminalCommandR
 			if s.commands[i].Status == "claimed" && s.commands[i].ClaimedAt == nil {
 				s.commands[i].ClaimedAt = &now
 			}
+			s.dbUpsertCommandLocked(s.commands[i])
 			s.updateCommandAuditLocked(commandID, s.commands[i].Status)
+			s.emitEventLocked("command.updated", s.commands[i])
 			return s.commands[i], nil
 		}
 	}
-	return model.DeviceCommand{}, errors.New("command not found")
+	return model.DeviceCommand{}, wrapStoreErr(ErrNotFound, "command not found")
 }
 
 func (s *Store) CompleteCommand(commandID string, req model.TerminalCommandResultRequest) (model.DeviceCommand, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defer s.persistLocked()
 
 	device, ok := s.findDeviceLocked(req.DeviceID)
 	if !ok {
-		return model.DeviceCommand{}, errors.New("device not found")
+		return model.DeviceCommand{}, wrapStoreErr(ErrNotFound, "device not found")
 	}
 	now := time.Now()
 	for i := range s.commands {
@@ -1817,11 +2218,13 @@ func (s *Store) CompleteCommand(commandID string, req model.TerminalCommandResul
 			s.commands[i].Status = firstNonEmpty(req.Status, "succeeded")
 			s.commands[i].Result = req.Result
 			s.commands[i].CompletedAt = &now
+			s.dbUpsertCommandLocked(s.commands[i])
 			s.updateCommandAuditLocked(commandID, s.commands[i].Status)
+			s.emitEventLocked("command.updated", s.commands[i])
 			return s.commands[i], nil
 		}
 	}
-	return model.DeviceCommand{}, errors.New("command not found")
+	return model.DeviceCommand{}, wrapStoreErr(ErrNotFound, "command not found")
 }
 
 func (s *Store) notifyCommandCreatedLocked(command model.DeviceCommand, device model.Device) {
@@ -1967,7 +2370,9 @@ func (s *Store) reconcileProfileCommandsLocked(device model.Device, now time.Tim
 			cmd.Status = "succeeded"
 			cmd.Result = "profile enabled and verified by heartbeat"
 			cmd.CompletedAt = &now
+			s.dbUpsertCommandLocked(*cmd)
 			s.updateCommandAuditLocked(cmd.ID, cmd.Status)
+			s.emitEventLocked("command.updated", *cmd)
 			changed = true
 		}
 	}
@@ -1993,6 +2398,7 @@ func (s *Store) retryStaleCommandsLocked(device model.Device, now time.Time) boo
 			cmd.Status = "pending"
 			cmd.ClaimedAt = nil
 			cmd.Result = ""
+			s.dbUpsertCommandLocked(*cmd)
 			changed = true
 		}
 	}
@@ -2013,9 +2419,14 @@ func (s *Store) refreshDeviceStatusesLocked(now time.Time) bool {
 		current := deviceStatusAt(s.devices[i], now)
 		if s.devices[i].Status != current {
 			s.devices[i].Status = current
+			s.dbUpsertDeviceLocked(s.devices[i])
 			s.appendDeviceStatusLogLocked(s.devices[i], current, now)
+			s.emitEventLocked("device.updated", s.devices[i])
 			changed = true
 		}
+	}
+	if changed {
+		s.dbSaveNextIDLocked()
 	}
 	return changed
 }
@@ -2030,22 +2441,10 @@ func (s *Store) appendDeviceStatusLogLocked(device model.Device, status string, 
 			message += fmt.Sprintf("; last heartbeat %s ago", now.Sub(device.LastSeenAt).Round(time.Second))
 		}
 	}
-	if device.IP != "" {
-		message += "; ip=" + device.IP
+	if device.SerialPort != "" {
+		message += "; port=" + device.SerialPort
 	}
-	if device.RSSI < 0 {
-		message += fmt.Sprintf("; wifi=%d dBm", device.RSSI)
-	}
-	s.logs = append([]model.LogEntry{{ID: s.nextIDStringLocked("log"), DeviceID: device.ID, DeviceName: firstNonEmpty(device.Name, device.DeviceID), Level: level, Message: message, CreatedAt: now}}, s.logs...)
-}
-
-func devicesWithCurrentStatus(devices []model.Device, now time.Time) []model.Device {
-	out := make([]model.Device, len(devices))
-	for i, device := range devices {
-		device.Status = deviceStatusAt(device, now)
-		out[i] = device
-	}
-	return out
+	s.appendLogLocked(model.LogEntry{ID: s.nextIDStringLocked("log"), DeviceID: device.ID, DeviceName: firstNonEmpty(device.Name, device.DeviceID), Level: level, Message: message, CreatedAt: now})
 }
 
 func deviceStatusAt(device model.Device, now time.Time) string {
@@ -2117,6 +2516,8 @@ func normalizeSubscriptionType(value string) string {
 	switch strings.TrimSpace(value) {
 	case "sms_keepalive":
 		return "sms_keepalive"
+	case "data_keepalive":
+		return "data_keepalive"
 	default:
 		return "recharge"
 	}
@@ -2277,13 +2678,39 @@ func maskActivationCode(code string) string {
 }
 
 func summarizePayload(payload map[string]interface{}) string {
-	parts := make([]string, 0, len(payload))
-	for key, value := range payload {
-		if key == "url" && strings.Contains(fmt.Sprint(value), "token=") {
-			parts = append(parts, "url=[signed firmware URL]")
+	if len(payload) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(payload))
+	for k := range payload {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		lower := strings.ToLower(key)
+		if strings.Contains(lower, "secret") ||
+			strings.Contains(lower, "token") ||
+			strings.Contains(lower, "password") ||
+			strings.Contains(lower, "confirmation") ||
+			strings.Contains(lower, "activation") ||
+			lower == "configkey" {
+			parts = append(parts, key+"=***")
 			continue
 		}
-		parts = append(parts, fmt.Sprintf("%s=%v", key, value))
+		if lower == "phone" {
+			if ph, ok := payload[key].(string); ok {
+				parts = append(parts, key+"="+maskPhone(ph))
+				continue
+			}
+		}
+		if lower == "body" {
+			if b, ok := payload[key].(string); ok {
+				parts = append(parts, fmt.Sprintf("bodyLen=%d", len([]rune(b))))
+				continue
+			}
+		}
+		parts = append(parts, fmt.Sprintf("%s=%v", key, payload[key]))
 	}
 	return strings.Join(parts, ", ")
 }
@@ -2293,4 +2720,175 @@ func maskPhone(phone string) string {
 		return "***"
 	}
 	return phone[:3] + "****" + phone[len(phone)-3:]
+}
+
+func (s *Store) VoWiFiConfigs() []model.VoWiFiConfig {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]model.VoWiFiConfig{}, s.vowifiConfigs...)
+}
+
+func (s *Store) FindVoWiFiConfig(deviceID string) (model.VoWiFiConfig, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dev, ok := s.findDeviceLocked(deviceID)
+	targetID := strings.TrimSpace(deviceID)
+	if ok {
+		targetID = dev.ID
+	}
+	for _, cfg := range s.vowifiConfigs {
+		if cfg.DeviceID == targetID || cfg.DeviceID == deviceID {
+			return cfg, true
+		}
+	}
+	return model.VoWiFiConfig{DeviceID: targetID}, false
+}
+
+func (s *Store) UpsertVoWiFiConfig(req model.VoWiFiConfig) (model.VoWiFiConfig, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	dev, ok := s.findDeviceLocked(req.DeviceID)
+	if !ok {
+		return model.VoWiFiConfig{}, wrapStoreErr(ErrNotFound, "device not found")
+	}
+	req.DeviceID = dev.ID
+	req.IMEI = strings.TrimSpace(req.IMEI)
+	req.EPDG = strings.TrimSpace(req.EPDG)
+	req.ProxyURL = strings.TrimSpace(req.ProxyURL)
+	if req.IKEPort != 500 && req.IKEPort != 4500 {
+		req.IKEPort = 0
+	}
+	req.Transport = strings.ToLower(strings.TrimSpace(req.Transport))
+	req.HomeDomain = strings.TrimSpace(req.HomeDomain)
+	req.PrivateIdentity = strings.TrimSpace(req.PrivateIdentity)
+	req.PublicIdentity = strings.TrimSpace(req.PublicIdentity)
+	req.UserAgent = strings.TrimSpace(req.UserAgent)
+	req.GeolocationCountry = strings.ToUpper(strings.TrimSpace(req.GeolocationCountry))
+	req.UpdatedAt = time.Now()
+
+	foundIdx := -1
+	for i := range s.vowifiConfigs {
+		if s.vowifiConfigs[i].DeviceID == dev.ID {
+			foundIdx = i
+			break
+		}
+	}
+	if foundIdx >= 0 {
+		s.vowifiConfigs[foundIdx] = req
+	} else {
+		s.vowifiConfigs = append(s.vowifiConfigs, req)
+	}
+	s.dbUpsertVoWiFiConfigLocked(req)
+	s.appendAuditLocked(model.AuditLog{
+		ID:               s.nextIDStringLocked("audit"),
+		Actor:            "admin",
+		DeviceName:       dev.Name,
+		Action:           "update_vowifi_config",
+		ParameterSummary: fmt.Sprintf("enabled=%t epdg=%s", req.Enabled, firstNonEmpty(req.EPDG, "auto")),
+		Result:           "success",
+		CreatedAt:        req.UpdatedAt,
+	})
+	s.dbSaveNextIDLocked()
+	return req, nil
+}
+
+func (s *Store) UpdateDeviceVoWiFiRuntime(deviceID, status, summary string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dev, ok := s.findDeviceLocked(deviceID)
+	if !ok {
+		return
+	}
+	if dev.VoWiFiStatus == status && dev.VoWiFiSummary == summary {
+		return
+	}
+	dev.VoWiFiStatus = status
+	dev.VoWiFiSummary = summary
+	s.upsertDeviceLocked(dev)
+	if s.db != nil {
+		if s.dirtyDevices == nil {
+			s.dirtyDevices = make(map[string]struct{})
+		}
+		s.dirtyDevices[dev.ID] = struct{}{}
+	}
+	s.emitEventLocked("device.updated", dev)
+}
+
+func (s *Store) CallRecords(deviceID string) []model.CallRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	filter := strings.TrimSpace(deviceID)
+	if filter == "" || filter == "all" {
+		return append([]model.CallRecord{}, s.callRecords...)
+	}
+	var matchDevID string
+	if dev, ok := s.findDeviceLocked(filter); ok {
+		matchDevID = dev.ID
+	}
+	out := make([]model.CallRecord, 0, len(s.callRecords))
+	for _, item := range s.callRecords {
+		if item.DeviceID == filter || (matchDevID != "" && item.DeviceID == matchDevID) {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func (s *Store) NextCallID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id := s.nextIDStringLocked("call")
+	s.dbSaveNextIDLocked()
+	return id
+}
+
+func (s *Store) SaveCallRecord(rec model.CallRecord) model.CallRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if dev, ok := s.findDeviceLocked(rec.DeviceID); ok {
+		rec.DeviceID = dev.ID
+		if rec.DeviceName == "" {
+			rec.DeviceName = dev.Name
+		}
+	}
+	if rec.ID == "" {
+		rec.ID = s.nextIDStringLocked("call")
+		s.dbSaveNextIDLocked()
+	}
+	for i := range s.callRecords {
+		if s.callRecords[i].ID == rec.ID {
+			s.callRecords[i] = rec
+			s.dbUpsertCallRecordLocked(rec)
+			s.emitEventLocked("call.updated", rec)
+			return rec
+		}
+	}
+	s.callRecords = append([]model.CallRecord{rec}, s.callRecords...)
+	s.dbUpsertCallRecordLocked(rec)
+	if len(s.callRecords) > maxRetainedCallRecords {
+		for _, old := range s.callRecords[maxRetainedCallRecords:] {
+			s.dbDeleteCallRecordLocked(old.ID)
+		}
+		s.callRecords = s.callRecords[:maxRetainedCallRecords]
+	}
+	s.emitEventLocked("call.updated", rec)
+	return rec
+}
+
+func (s *Store) DeleteCallRecord(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	target := strings.TrimSpace(id)
+	for i, item := range s.callRecords {
+		if item.ID == target {
+			s.callRecords = append(s.callRecords[:i], s.callRecords[i+1:]...)
+			s.dbDeleteCallRecordLocked(item.ID)
+			s.emitEventLocked("call.deleted", map[string]string{"id": item.ID})
+			return nil
+		}
+	}
+	return wrapStoreErr(ErrNotFound, "call record not found")
 }

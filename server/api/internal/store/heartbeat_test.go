@@ -30,8 +30,8 @@ func TestClearLogsPersistsEmptyLogList(t *testing.T) {
 	s.logs = []model.LogEntry{{ID: "log-1", Message: "test"}}
 
 	s.ClearLogs()
-	if logs := s.Logs(); len(logs) != 0 {
-		t.Fatalf("Logs() length = %d, want 0", len(logs))
+	if logs := s.LogsByDevice(""); len(logs) != 0 {
+		t.Fatalf("LogsByDevice() length = %d, want 0", len(logs))
 	}
 }
 
@@ -50,7 +50,7 @@ func TestDeviceStatusAllowsBriefHeartbeatGap(t *testing.T) {
 func TestDeviceStatusTransitionLogsOnce(t *testing.T) {
 	s := newEsimTaskTestStore(t)
 	now := time.Now()
-	s.devices = []model.Device{{ID: "dev-1", DeviceID: "esp32-test", Name: "Terminal", Status: "online", IP: "172.16.0.108", RSSI: -78, LastSeenAt: now.Add(-deviceOnlineTimeout - time.Second)}}
+	s.devices = []model.Device{{ID: "dev-1", DeviceID: "esp32-test", Name: "Terminal", Status: "online", SerialPort: "COM6", LastSeenAt: now.Add(-deviceOnlineTimeout - time.Second)}}
 
 	if devices := s.Devices(); devices[0].Status != "offline" {
 		t.Fatalf("device status = %q, want offline", devices[0].Status)
@@ -63,13 +63,13 @@ func TestDeviceStatusTransitionLogsOnce(t *testing.T) {
 		t.Fatalf("repeated status reads should not duplicate logs: %+v", s.logs)
 	}
 
-	if _, err := s.Heartbeat(model.TerminalHeartbeatRequest{DeviceID: "esp32-test", IP: "172.16.0.108", RSSI: -72}); err != nil {
+	if _, err := s.Heartbeat(model.TerminalHeartbeatRequest{DeviceID: "esp32-test", SerialPort: "COM6"}); err != nil {
 		t.Fatal(err)
 	}
 	if len(s.logs) != 2 || s.logs[0].Level != "info" || !strings.Contains(s.logs[0].Message, "terminal online") {
 		t.Fatalf("online transition log = %+v", s.logs)
 	}
-	if _, err := s.Heartbeat(model.TerminalHeartbeatRequest{DeviceID: "esp32-test", RSSI: -72}); err != nil {
+	if _, err := s.Heartbeat(model.TerminalHeartbeatRequest{DeviceID: "esp32-test"}); err != nil {
 		t.Fatal(err)
 	}
 	if len(s.logs) != 2 {

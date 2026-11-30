@@ -1,8 +1,18 @@
-export type Page = 'overview' | 'devices' | 'sms' | 'send' | 'routes' | 'esim' | 'esim-profiles' | 'esim-subscriptions' | 'tools' | 'logs' | 'audit'
+export type Page = 'overview' | 'devices' | 'dialer' | 'sms' | 'send' | 'routes' | 'esim' | 'esim-profiles' | 'esim-subscriptions' | 'tools' | 'logs' | 'audit'
 
 export interface PublicConfig {
   apiBaseUrl: string
-  mqttBroker: string
+  serialPorts?: string
+}
+
+export interface BridgeStatus {
+  port: string
+  bridgeId: string
+  firmware: string
+  slots: number
+  activeSlots: number
+  freeHeapKb: number
+  uptimeSec: number
 }
 
 export interface ApiResponse<T> {
@@ -16,23 +26,24 @@ export interface Device {
   deviceId: string
   name: string
   status: string
-  firmwareVersion: string
   hardwareModel: string
+  serialPort?: string
+  slot?: number
+  imei?: string
+  imsi?: string
+  smsc?: string
+  vowifiStatus?: string
   iccid: string
   eid: string
-  esimProfileVersion: string
   esimSvn: string
   esimFirmwareVersion: string
   esimGlobalPlatformVersion: string
   esimCategory: string
   esimSasAccreditationNumber: string
-  esimInstalledApplications: number
   esimFreeNvMemory: number
   esimFreeVolatileMemory: number
   operator: string
   phoneNumber: string
-  ip: string
-  rssi: number
   cellularRssi: number
   cellularCsq: number
   freeHeapKb: number
@@ -70,7 +81,7 @@ export interface Dashboard {
   deliveryFailures: number
   runningEsimTasks: number
   recentSms: SMSMessage[]
-  alerts: Array<{ time: string; title: string; message: string; level: string }>
+  alerts: Array<{ time: string; title: string; message: string }>
   esimSubscriptions: EsimSubscription[]
 }
 
@@ -83,11 +94,11 @@ export interface AppriseService {
   enabled: boolean
   openilinkInboundEnabled: boolean
   openilinkWebhookSecret: string
+  hasOpenilinkWebhookSecret?: boolean
   openilinkInstallationIds: string[]
   openilinkCapabilities: string[]
   lastStatus: string
   lastMessage: string
-  updatedAt: string
 }
 
 export interface CreateAppriseServiceRequest {
@@ -149,11 +160,8 @@ export interface CreateRoutingRuleRequest {
   enabled: boolean
 }
 
-export type UpdateRoutingRuleRequest = CreateRoutingRuleRequest
-
 export interface EsimCapabilities {
   profileDownload: boolean
-  platform: string
   reason: string
 }
 
@@ -166,16 +174,11 @@ export interface EsimProfile {
   provider: string
   country: string
   phoneNumber: string
+  smsc?: string
   detectedPhoneNumber: string
-  detectedPhoneCount: number
-  detectedPhoneFirstSeenAt?: string
-  detectedPhoneLastSeenAt?: string
-  phoneNumberSource: string
-  phoneNumberConflict: string
   profileName: string
   state: string
   available: boolean
-  missingSince?: string
   lastSeenAt: string
 }
 
@@ -213,7 +216,6 @@ export interface EsimTask {
 export interface CreateEsimTaskRequest {
   deviceId: string
   activationCode: string
-  smdpAddress: string
   confirmationCode: string
 }
 
@@ -226,7 +228,7 @@ export interface EsimSubscription {
   deviceName: string
   country: string
   enabled: boolean
-  type: 'recharge' | 'sms_keepalive'
+  type: 'recharge' | 'sms_keepalive' | 'data_keepalive'
   intervalDays: number
   startAt: string
   rechargeAmount: string
@@ -234,16 +236,14 @@ export interface EsimSubscription {
   keepaliveMessage: string
   targetIds: string[]
   nextRunAt: string
-  lastRunAt: string
   status: string
   note: string
-  updatedAt: string
 }
 
 export interface CreateEsimSubscriptionRequest {
   profileId: string
   enabled: boolean
-  type: 'recharge' | 'sms_keepalive'
+  type: 'recharge' | 'sms_keepalive' | 'data_keepalive'
   intervalDays: number
   startAt: string
   rechargeAmount: string
@@ -252,8 +252,6 @@ export interface CreateEsimSubscriptionRequest {
   targetIds: string[]
   note: string
 }
-
-export type UpdateEsimSubscriptionRequest = Omit<CreateEsimSubscriptionRequest, 'profileId'>
 
 export interface LogEntry {
   id: string
@@ -266,6 +264,7 @@ export interface LogEntry {
 
 export interface AuditLog {
   id: string
+  commandId?: string
   actor: string
   deviceName: string
   action: string
@@ -280,15 +279,6 @@ export interface CommandResult {
   message: string
 }
 
-export interface FirmwareImage {
-  hardwareModel: string
-  version: string
-  filename: string
-  size: number
-  sha256: string
-  uploadedAt: string
-}
-
 export interface DeviceCommand {
   id: string
   deviceId: string
@@ -297,7 +287,6 @@ export interface DeviceCommand {
   status: string
   result?: string
   createdAt: string
-  claimedAt?: string
   completedAt?: string
 }
 
@@ -305,4 +294,72 @@ export interface CreateDeviceCommandRequest {
   deviceId: string
   type: string
   payload: Record<string, unknown>
+}
+
+export interface VoWiFiConfig {
+  deviceId: string
+  enabled: boolean
+  autoSmsOverIms: boolean
+  imei?: string
+  epdg?: string
+  proxyUrl?: string
+  ikePort?: number
+  transport?: string
+  sipPort?: number
+  homeDomain?: string
+  privateIdentity?: string
+  publicIdentity?: string
+  userAgent?: string
+  geolocationCountry?: string
+}
+
+export interface VoWiFiStateSnapshot {
+  deviceId: string
+  status: string
+  active: boolean
+  imsi?: string
+  mccMnc?: string
+  imei?: string
+  epdg?: string
+  innerIp?: string
+  pcscfIp?: string
+  actionUrl?: string
+  lastError?: string
+}
+
+export interface VoWiFiOverview {
+  configs: VoWiFiConfig[]
+  states: VoWiFiStateSnapshot[]
+}
+
+export interface CallRecord {
+  id: string
+  deviceId: string
+  deviceName: string
+  channel: 'vowifi' | 'cellular' | string
+  direction: 'incoming' | 'outgoing' | string
+  remoteNumber: string
+  state: 'dialing' | 'ringing' | 'early_media' | 'answering' | 'active' | 'ending' | 'ended' | 'missed' | 'failed' | string
+  codec?: string
+  muted?: boolean
+  cause?: string
+  startedAt: string
+  durationSec: number
+}
+
+export interface USSDResponse {
+  channel: string
+  text: string
+  waitingReply: boolean
+}
+
+export interface AuthStatus {
+  authRequired: boolean
+  authenticated: boolean
+}
+
+export interface WsEventEnvelope<T = unknown> {
+  type: string
+  payload?: T
+  ts: string
 }

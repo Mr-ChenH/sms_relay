@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -15,29 +18,47 @@ import (
 	"sms-forwarding/server/api/internal/httpapi"
 	"sms-forwarding/server/api/internal/lpa"
 	"sms-forwarding/server/api/internal/mcpserver"
-	"sms-forwarding/server/api/internal/mqttbridge"
-	"sms-forwarding/server/api/internal/mqttserver"
+	"sms-forwarding/server/api/internal/modem"
 	"sms-forwarding/server/api/internal/notify"
 	"sms-forwarding/server/api/internal/store"
+	"sms-forwarding/server/api/internal/vowifi"
 )
 
+func runHealthcheck(addr string) int {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		port = "8080"
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get("http://127.0.0.1:" + port + "/api/health")
+	if err != nil {
+		return 1
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return 0
+	}
+	return 1
+}
+
 func main() {
+	healthcheck := flag.Bool("healthcheck", false, "probe local /api/health endpoint and exit")
+	flag.Parse()
+
+	addr := os.Getenv("SMS_HUB_API_ADDR")
+	if addr == "" {
+		addr = ":8080"
+	}
+	if *healthcheck {
+		os.Exit(runHealthcheck(addr))
+	}
+
 	timezone, err := configureTimezone()
 	if err != nil {
 		log.Fatal(err)
 	}
 	_, offset := time.Now().Zone()
 	log.Printf("server timezone=%s offset=%+03d:%02d", timezone, offset/3600, abs(offset%3600)/60)
-
-	addr := os.Getenv("SMS_HUB_API_ADDR")
-	if addr == "" {
-		addr = ":8080"
-	}
-
-	appriseBaseURL := os.Getenv("APPRISE_BASE_URL")
-	if appriseBaseURL == "" {
-		appriseBaseURL = "http://localhost:8000"
-	}
 
 	dbPath := os.Getenv("SMS_HUB_DB_PATH")
 	if dbPath == "" {
@@ -52,44 +73,37 @@ func main() {
 		}
 	}
 
-	mqttBroker := os.Getenv("SMS_HUB_MQTT_BROKER")
-	embeddedMQTT := os.Getenv("SMS_HUB_EMBEDDED_MQTT") != "false"
-	embeddedMQTTAddr := os.Getenv("SMS_HUB_MQTT_ADDR")
-	if embeddedMQTTAddr == "" {
-		embeddedMQTTAddr = ":1883"
+	serialPorts := strings.TrimSpace(os.Getenv("SMS_HUB_SERIAL_PORTS"))
+	if serialPorts == "" {
+		serialPorts = "auto"
 	}
-	if mqttBroker == "" && embeddedMQTT {
-		mqttBroker = "tcp://127.0.0.1:1883"
-	}
-	mqttClientID := os.Getenv("SMS_HUB_MQTT_CLIENT_ID")
-	mqttUsername := os.Getenv("SMS_HUB_MQTT_USERNAME")
-	mqttPassword := os.Getenv("SMS_HUB_MQTT_PASSWORD")
 
 	s, err := store.NewSQLiteStore(dbPath)
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer s.Close()
+	defer func() {
+		if closeErr := s.Close(); closeErr != nil {
+			log.Printf("sqlite close warning: %v", closeErr)
+		}
+	}()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if embeddedMQTT {
-		broker := mqttserver.New(embeddedMQTTAddr, s)
-		if err := broker.Start(ctx); err != nil {
-			log.Fatalf("embedded mqtt broker start failed: %v", err)
-		}
-	}
+	modemMgr := modem.NewManager(s, modem.Config{SerialPorts: serialPorts})
+	s.SetCommandCreatedHook(modemMgr.DispatchCommand)
+	lpaRunner := lpa.NewRunner(modemMgr, s)
+	vowifiMgr := vowifi.NewManager(s, modemMgr)
+	modemMgr.Start(ctx)
+	vowifiMgr.Start(ctx)
 
-	bridge := mqttbridge.New(s, mqttBroker, mqttClientID, mqttUsername, mqttPassword)
-	var lpaRunner *lpa.Runner
-	if bridge.Enabled() {
-		s.SetCommandCreatedHook(bridge.PublishCommand)
-		bridge.Start(ctx)
-		lpaRunner = lpa.NewRunner(bridge, s)
-	}
+	notifier := notify.NewClient()
+	api := httpapi.New(s, notifier, lpaRunner)
+	defer api.Close()
+	api.SetBridgeController(modemMgr)
+	api.SetVoWiFiController(vowifiMgr)
 
-	api := httpapi.New(s, notify.NewClient(appriseBaseURL), lpaRunner)
 	mcpAPI := mcpserver.New(s, mcpserver.Config{
 		Token:      os.Getenv("SMS_HUB_MCP_TOKEN"),
 		AllowWrite: os.Getenv("SMS_HUB_MCP_ALLOW_WRITE") == "true",
@@ -102,10 +116,39 @@ func main() {
 		rootHandler = mux
 		log.Printf("MCP enabled at /mcp (write=%t)", os.Getenv("SMS_HUB_MCP_ALLOW_WRITE") == "true")
 	}
-	go runSubscriptionReminders(ctx, s, notify.NewClient(appriseBaseURL))
-	log.Printf("sms hub api listening on %s, apprise=%s, db=%s, mqtt=%s", addr, appriseBaseURL, dbPath, mqttBroker)
-	if err := http.ListenAndServe(addr, rootHandler); err != nil {
-		log.Fatal(err)
+
+	go runSubscriptionReminders(ctx, s, notifier)
+
+	httpSrv := &http.Server{
+		Addr:              addr,
+		Handler:           rootHandler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Printf("sms hub api listening on %s, db=%s, serial_ports=%s", addr, dbPath, serialPorts)
+		if serveErr := httpSrv.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
+		}
+		close(errCh)
+	}()
+
+	select {
+	case serveErr := <-errCh:
+		if serveErr != nil {
+			log.Printf("http server error: %v", serveErr)
+			stop()
+		}
+	case <-ctx.Done():
+		log.Printf("shutdown signal received, stopping HTTP, VoWiFi, and USB bridges gracefully...")
+		api.Close()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		_ = httpSrv.Shutdown(shutdownCtx)
+		cancel()
+		// Allow modemMgr and vowifiMgr background loops (already canceled via ctx) to finish closing ports/tunnels
+		time.Sleep(250 * time.Millisecond)
 	}
 }
 
@@ -121,7 +164,7 @@ func runSubscriptionReminders(ctx context.Context, s *store.Store, notifier *not
 	defer ticker.Stop()
 	check := func() {
 		for _, sub := range s.ClaimDueEsimSubscriptions(time.Now()) {
-			if sub.Type == "sms_keepalive" {
+			if sub.Type == "sms_keepalive" || sub.Type == "data_keepalive" {
 				run, err := s.StartKeepaliveRun(sub)
 				if err != nil {
 					notifySubscription(ctx, s, notifier, sub.TargetIDs, "eSIM 保活失败", fmt.Sprintf("%s / %s 无法启动保活任务：%v", sub.DeviceName, sub.ProfileName, err))
@@ -144,9 +187,18 @@ func runSubscriptionReminders(ctx context.Context, s *store.Store, notifier *not
 		for _, run := range s.AdvanceKeepaliveRuns() {
 			success := run.Stage == "completed"
 			title := "eSIM 保活完成"
-			body := fmt.Sprintf("保活短信已发送到 %s，并已恢复原 Profile %s。结果：%s", run.Phone, run.OriginalICCID, run.SMSResult)
-			if run.OriginalICCID == run.TargetICCID {
-				body = fmt.Sprintf("保活短信已通过当前 Profile 发送到 %s。结果：%s", run.Phone, run.SMSResult)
+			var body string
+			if run.KeepaliveType == "data_keepalive" {
+				if run.OriginalICCID == run.TargetICCID {
+					body = fmt.Sprintf("已通过当前 Profile 完成蜂窝流量 Ping 保活。结果：%s", run.SMSResult)
+				} else {
+					body = fmt.Sprintf("已完成蜂窝流量 Ping 保活，并自动切回原 Profile %s。结果：%s", run.OriginalICCID, run.SMSResult)
+				}
+			} else {
+				body = fmt.Sprintf("保活短信已发送到 %s，并已恢复原 Profile %s。结果：%s", run.Phone, run.OriginalICCID, run.SMSResult)
+				if run.OriginalICCID == run.TargetICCID {
+					body = fmt.Sprintf("保活短信已通过当前 Profile 发送到 %s。结果：%s", run.Phone, run.SMSResult)
+				}
 			}
 			if !success {
 				title = "eSIM 保活失败"
@@ -177,7 +229,14 @@ func notifySubscription(ctx context.Context, s *store.Store, notifier *notify.Cl
 		if !ok || !service.Enabled {
 			continue
 		}
-		result := notifier.NotifyAt(ctx, service.BaseURL, time.Duration(service.NotifyTimeoutSeconds)*time.Second, notify.Message{Key: target.ConfigKey, Tag: strings.Join(target.Tags, ","), Title: title, Body: body, Type: "info"})
+		message := notify.Message{Key: target.ConfigKey, Recipient: target.Recipient, Tag: strings.Join(target.Tags, ","), Title: title, Body: body, Type: "info"}
+		timeout := time.Duration(service.NotifyTimeoutSeconds) * time.Second
+		var result notify.Result
+		if strings.EqualFold(service.Type, "openilink") {
+			result = notifier.NotifyOpenILinkAt(ctx, service.BaseURL, timeout, message)
+		} else {
+			result = notifier.NotifyAt(ctx, service.BaseURL, timeout, message)
+		}
 		notified = notified || result.OK
 		status := "failed"
 		if result.OK {

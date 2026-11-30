@@ -4,19 +4,26 @@ import vue from '@vitejs/plugin-vue'
 export default defineConfig({
   plugins: [vue()],
   cacheDir: 'node_modules/.vite',
-  optimizeDeps: {
-    include: [
-      '@schedule-x/vue',
-      '@schedule-x/calendar',
-      '@schedule-x/events-service',
-      'temporal-polyfill',
-      'temporal-polyfill/global'
-    ]
-  },
   server: {
     port: 5173,
     proxy: {
-      '/api': 'http://localhost:8080'
+      '/api': {
+        target: 'http://localhost:8080',
+        changeOrigin: true,
+        ws: true
+      }
+    }
+  },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const normalized = id.replaceAll('\\', '/')
+          if (normalized.includes('/node_modules/vue/') || normalized.includes('/node_modules/@vue/')) {
+            return 'vue'
+          }
+        }
+      }
     }
   }
 })

@@ -1,9 +1,8 @@
-code/wifi_config.h
-.pi*
-NUL
+build/
+.pi*/
+*.log
 *.exe
-docs/
-*.exe*
-server/tools/lpac/
+*.exe.*
+NUL
 /server/smshub
-.gitkeep
+server/tools/lpac/

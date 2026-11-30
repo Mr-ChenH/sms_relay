@@ -122,6 +122,55 @@ func TestKeepaliveRunRestoresAfterSMSFailure(t *testing.T) {
 	}
 }
 
+func TestDataKeepaliveRunSwitchesPingsAndRestores(t *testing.T) {
+	s := newKeepaliveTestStore("original")
+	sub := model.EsimSubscription{
+		ID:               "sub-data-1",
+		ProfileID:        "profile-1",
+		DeviceID:         "dev-1",
+		ICCID:            "target",
+		Type:             "data_keepalive",
+		KeepaliveNumber:  "1.1.1.1",
+		KeepaliveMessage: "60KB",
+		TargetIDs:        []string{"target-1"},
+	}
+	run, err := s.StartKeepaliveRun(sub)
+	if err != nil {
+		t.Fatalf("StartKeepaliveRun() error = %v", err)
+	}
+	if run.KeepaliveType != "data_keepalive" {
+		t.Fatalf("KeepaliveType = %q, want data_keepalive", run.KeepaliveType)
+	}
+
+	s.AdvanceKeepaliveRuns()
+	run = s.keepaliveRuns[0]
+	assertRunStage(t, s, run, "switching_to_target", "esim_enable_profile")
+	completeCommandForTest(s, run.CommandID, "succeeded", "switched")
+	s.devices[0].ICCID = "target"
+
+	s.AdvanceKeepaliveRuns()
+	s.AdvanceKeepaliveRuns()
+	run = s.keepaliveRuns[0]
+	assertRunStage(t, s, run, "sending_sms", "data_keepalive")
+	cmd, ok := s.findCommandLocked(run.CommandID)
+	if !ok || cmd.Payload["host"] != "1.1.1.1" || cmd.Payload["mode"] != "60KB" {
+		t.Fatalf("data_keepalive payload = %#v, want host=1.1.1.1 mode=60KB", cmd.Payload)
+	}
+	completeCommandForTest(s, run.CommandID, "succeeded", "蜂窝流量 Ping 成功 (target=1.1.1.1, ~61.6 KB)")
+
+	s.AdvanceKeepaliveRuns()
+	s.AdvanceKeepaliveRuns()
+	run = s.keepaliveRuns[0]
+	assertRunStage(t, s, run, "restoring_profile", "esim_enable_profile")
+	completeCommandForTest(s, run.CommandID, "succeeded", "restored")
+	s.devices[0].ICCID = "original"
+
+	completed := s.AdvanceKeepaliveRuns()
+	if len(completed) != 1 || completed[0].Stage != "completed" {
+		t.Fatalf("completed runs = %#v", completed)
+	}
+}
+
 func newKeepaliveTestStore(iccid string) *Store {
 	return &Store{devices: []model.Device{{ID: "dev-1", Name: "terminal", ICCID: iccid}}}
 }

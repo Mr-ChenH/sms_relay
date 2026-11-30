@@ -1,0 +1,231 @@
+<script setup lang="ts">
+import { computed, watch } from 'vue'
+import type { AppriseTarget, Device, EsimProfile, EsimSubscription } from '../types'
+import { formatDeviceOption, sortDevices } from '../utils/ui'
+import AppIcon from './AppIcon.vue'
+
+export interface SubscriptionFormState {
+  profileId: string
+  enabled: boolean
+  type: 'recharge' | 'sms_keepalive' | 'data_keepalive'
+  intervalDays: number
+  startAt: string
+  rechargeAmount: string
+  keepaliveNumber: string
+  keepaliveMessage: string
+  targetIds: string[]
+  note: string
+}
+
+const props = defineProps<{
+  open: boolean
+  editingId: string
+  deviceId: string
+  devices: Device[]
+  profiles: EsimProfile[]
+  subscriptions: EsimSubscription[]
+  channels: AppriseTarget[]
+  submitting?: boolean
+  errorMessage?: string
+}>()
+
+const form = defineModel<SubscriptionFormState>('form', { required: true })
+
+const emit = defineEmits<{
+  close: []
+  save: []
+  selectDevice: [deviceId: string]
+}>()
+
+const sortedDevices = computed(() => sortDevices(props.devices))
+const dialogDevice = computed(() => props.devices.find((d) => d.id === props.deviceId) ?? null)
+const dialogProfiles = computed(() => props.profiles.filter((p) => p.deviceId === props.deviceId))
+const availableProfiles = computed(() =>
+  dialogProfiles.value.filter((p) => !props.subscriptions.some((sub) => sub.profileId === p.id))
+)
+const selectableProfiles = computed(() => (props.editingId ? dialogProfiles.value : availableProfiles.value))
+const selectedProfile = computed(() => dialogProfiles.value.find((p) => p.id === form.value.profileId) ?? null)
+const enabledTargets = computed(() => props.channels.filter((item) => item.enabled))
+
+function profileOptionLabel(profile: EsimProfile) {
+  const name = profile.nickname || profile.profileName || profile.provider || '未命名 Profile'
+  const phone = profile.phoneNumber
+    ? ` · ${profile.phoneNumber}`
+    : profile.state === 'enabled' && dialogDevice.value?.phoneNumber
+      ? ` · ${dialogDevice.value.phoneNumber}`
+      : ''
+  const state = profile.state === 'enabled' ? '[启用中] ' : ''
+  return `${state}${name}${phone} (${profile.iccid.slice(-6)})`
+}
+
+function toggleTarget(targetId: string) {
+  const cur = new Set(form.value.targetIds)
+  if (cur.has(targetId)) cur.delete(targetId)
+  else cur.add(targetId)
+  form.value.targetIds = Array.from(cur)
+}
+
+watch(
+  () => form.value.type,
+  (nextType) => {
+    if (nextType === 'data_keepalive') {
+      if (!form.value.keepaliveNumber || form.value.keepaliveNumber.startsWith('+') || form.value.keepaliveNumber === '10086') {
+        form.value.keepaliveNumber = '1.1.1.1'
+      }
+      if (!['60KB', '15KB', '1KB'].includes(form.value.keepaliveMessage)) {
+        form.value.keepaliveMessage = '60KB'
+      }
+    } else if (nextType === 'sms_keepalive') {
+      if (form.value.keepaliveNumber === '1.1.1.1' || form.value.keepaliveNumber === '8.8.8.8') {
+        form.value.keepaliveNumber = '+18289199111'
+      }
+      if (['60KB', '15KB', '1KB'].includes(form.value.keepaliveMessage)) {
+        form.value.keepaliveMessage = 'Keepalive ping'
+      }
+    }
+  }
+)
+</script>
+
+<template>
+  <div v-if="open" class="modal-backdrop" @click.self="emit('close')">
+    <form class="card modal structured-modal" @submit.prevent="emit('save')">
+      <div class="card-head modal-sticky-head">
+        <div>
+          <b>{{ editingId ? '编辑订阅保活策略' : '新增订阅保活策略' }}</b>
+          <small>周期触发充值提醒或自动切卡发信保活</small>
+        </div>
+        <button class="icon-btn" type="button" aria-label="关闭" @click="emit('close')">
+          <AppIcon name="close" :size="16" />
+        </button>
+      </div>
+
+      <div class="modal-scroll-body">
+        <div v-if="errorMessage" class="alert danger">{{ errorMessage }}</div>
+
+        <div class="form-grid-2">
+          <div class="form-section">
+            <label>所属终端</label>
+            <select
+              class="field"
+              :value="deviceId"
+              :disabled="!!editingId"
+              required
+              @change="emit('selectDevice', ($event.target as HTMLSelectElement).value)"
+            >
+              <option v-for="device in sortedDevices" :key="device.id" :value="device.id">
+                {{ formatDeviceOption(device) }}
+              </option>
+            </select>
+          </div>
+
+          <div class="form-section">
+            <label>目标 Profile</label>
+            <select v-model="form.profileId" class="field" :disabled="!!editingId" required>
+              <option v-if="selectableProfiles.length === 0" value="" disabled>该终端无未配置保号的 Profile</option>
+              <option v-for="profile in selectableProfiles" :key="profile.id" :value="profile.id">
+                {{ profileOptionLabel(profile) }}
+              </option>
+            </select>
+          </div>
+        </div>
+
+        <div v-if="selectedProfile" class="subscription-profile-summary">
+          <div><span>运营商</span><b>{{ selectedProfile.provider || '-' }}</b></div>
+          <div><span>本机号码</span><b class="mono">{{ selectedProfile.phoneNumber || selectedProfile.detectedPhoneNumber || '待设置' }}</b></div>
+          <div style="grid-column: 1 / -1"><span>ICCID</span><b class="mono">{{ selectedProfile.iccid }}</b></div>
+        </div>
+
+        <div class="form-grid-3">
+          <div class="form-section">
+            <label>策略类型</label>
+            <select v-model="form.type" class="field">
+              <option value="data_keepalive">流量 Ping 保活（极省推荐）</option>
+              <option value="sms_keepalive">自动短信保活</option>
+              <option value="recharge">充值提醒</option>
+            </select>
+          </div>
+          <div class="form-section">
+            <label>执行周期（天）</label>
+            <input v-model.number="form.intervalDays" class="field" type="number" min="1" required />
+          </div>
+          <div class="form-section">
+            <label>起算时间</label>
+            <input v-model="form.startAt" class="field" type="datetime-local" required />
+          </div>
+        </div>
+
+        <div v-if="form.type === 'recharge'" class="form-section">
+          <label>充值金额 / 套餐说明</label>
+          <input v-model="form.rechargeAmount" class="field" placeholder="例如：10 GBP / 20 CNY" />
+        </div>
+        <div v-else-if="form.type === 'data_keepalive'" class="form-grid-2">
+          <div class="form-section">
+            <label>Ping 探测目标 IP / 域名</label>
+            <input v-model="form.keepaliveNumber" class="field mono" placeholder="1.1.1.1（不通时自动回退 8.8.8.8 / 223.5.5.5）" required />
+          </div>
+          <div class="form-section">
+            <label>定量流量档位（模组零后台防跑流）</label>
+            <select v-model="form.keepaliveMessage" class="field">
+              <option value="60KB">稳妥扣费档 (~60 KB · giffgaff 约扣 1p/£0.01)</option>
+              <option value="15KB">轻量探测档 (~15 KB · 按 1KB 起算运营商)</option>
+              <option value="1KB">极小单包档 (~1 KB · 2 次 256B Ping)</option>
+            </select>
+          </div>
+        </div>
+        <div v-else class="form-grid-2">
+          <div class="form-section">
+            <label>保活接收号码（含国际区号）</label>
+            <input v-model="form.keepaliveNumber" class="field mono" placeholder="+18289199111 或 +4479..." required />
+          </div>
+          <div class="form-section">
+            <label>保活短信正文</label>
+            <input v-model="form.keepaliveMessage" class="field" placeholder="Keepalive ping" required />
+          </div>
+        </div>
+
+        <div class="form-section">
+          <label>结果通知渠道 Target（点选一个或多个）</label>
+          <div v-if="enabledTargets.length > 0" class="multi-check-grid">
+            <button
+              v-for="target in enabledTargets"
+              :key="target.id"
+              type="button"
+              :class="['check-chip', { selected: form.targetIds.includes(target.id) }]"
+              @click="toggleTarget(target.id)"
+            >
+              <span class="check-chip-box">
+                <AppIcon v-if="form.targetIds.includes(target.id)" name="check" :size="12" />
+              </span>
+              <span class="check-chip-label">{{ target.name }}</span>
+              <small>{{ target.serviceName }}</small>
+            </button>
+          </div>
+          <small v-else class="text-danger">
+            尚未启用任何通知渠道 Target，请先前往「消息分发」添加并启用至少一个渠道。
+          </small>
+        </div>
+
+        <div class="form-section">
+          <label>备注（选填）</label>
+          <input v-model="form.note" class="field" placeholder="例如：最低余额要求、保号规则说明等" />
+        </div>
+
+        <label class="checkbox-row">
+          <input v-model="form.enabled" type="checkbox" /> 立即启用该排期策略
+        </label>
+      </div>
+
+      <div class="modal-sticky-foot">
+        <button class="btn" type="button" @click="emit('close')">取消</button>
+        <button
+          class="btn primary"
+          type="submit"
+          :disabled="submitting || !form.profileId || form.targetIds.length === 0"
+        >
+          {{ submitting ? '保存中...' : (editingId ? '保存修改' : '保存策略') }}
+        </button>
+      </div>
+    </form>
+  </div>
+</template>

@@ -8,6 +8,17 @@ type APIResponse struct {
 	Error   string      `json:"error,omitempty"`
 }
 
+type BridgeStatus struct {
+	Port        string   `json:"port"`
+	BridgeID    string   `json:"bridgeId"`
+	Firmware    string   `json:"firmware"`
+	Slots       int      `json:"slots"`
+	ActiveSlots int      `json:"activeSlots"`
+	DeviceIDs   []string `json:"deviceIds"`
+	FreeHeapKB  int      `json:"freeHeapKb"`
+	UptimeSec   int64    `json:"uptimeSec"`
+}
+
 type Device struct {
 	ID                         string    `json:"id"`
 	DeviceID                   string    `json:"deviceId"`
@@ -15,6 +26,14 @@ type Device struct {
 	Status                     string    `json:"status"`
 	FirmwareVersion            string    `json:"firmwareVersion"`
 	HardwareModel              string    `json:"hardwareModel"`
+	SerialPort                 string    `json:"serialPort,omitempty"`
+	BridgeID                   string    `json:"bridgeId,omitempty"`
+	Slot                       int       `json:"slot,omitempty"`
+	IMEI                       string    `json:"imei,omitempty"`
+	IMSI                       string    `json:"imsi,omitempty"`
+	SMSC                       string    `json:"smsc,omitempty"`
+	VoWiFiStatus               string    `json:"vowifiStatus,omitempty"`
+	VoWiFiSummary              string    `json:"vowifiSummary,omitempty"`
 	ICCID                      string    `json:"iccid"`
 	EID                        string    `json:"eid"`
 	EsimProfileVersion         string    `json:"esimProfileVersion"`
@@ -28,8 +47,6 @@ type Device struct {
 	EsimFreeVolatileMemory     uint32    `json:"esimFreeVolatileMemory"`
 	Operator                   string    `json:"operator"`
 	PhoneNumber                string    `json:"phoneNumber"`
-	IP                         string    `json:"ip"`
-	RSSI                       int       `json:"rssi"`
 	CellularRSSI               int       `json:"cellularRssi"`
 	CellularCSQ                int       `json:"cellularCsq"`
 	FreeHeapKB                 int       `json:"freeHeapKb"`
@@ -66,19 +83,20 @@ type SMSList struct {
 }
 
 type AppriseService struct {
-	ID                       string    `json:"id"`
-	Type                     string    `json:"type"`
-	Name                     string    `json:"name"`
-	BaseURL                  string    `json:"baseUrl"`
-	NotifyTimeoutSeconds     int       `json:"notifyTimeoutSeconds"`
-	Enabled                  bool      `json:"enabled"`
-	OpenILinkInboundEnabled  bool      `json:"openilinkInboundEnabled"`
-	OpenILinkWebhookSecret   string    `json:"openilinkWebhookSecret"`
-	OpenILinkInstallationIDs []string  `json:"openilinkInstallationIds"`
-	OpenILinkCapabilities    []string  `json:"openilinkCapabilities"`
-	LastStatus               string    `json:"lastStatus"`
-	LastMessage              string    `json:"lastMessage"`
-	UpdatedAt                time.Time `json:"updatedAt"`
+	ID                        string    `json:"id"`
+	Type                      string    `json:"type"`
+	Name                      string    `json:"name"`
+	BaseURL                   string    `json:"baseUrl"`
+	NotifyTimeoutSeconds      int       `json:"notifyTimeoutSeconds"`
+	Enabled                   bool      `json:"enabled"`
+	OpenILinkInboundEnabled   bool      `json:"openilinkInboundEnabled"`
+	OpenILinkWebhookSecret    string    `json:"openilinkWebhookSecret"`
+	HasOpenILinkWebhookSecret bool      `json:"hasOpenilinkWebhookSecret,omitempty"`
+	OpenILinkInstallationIDs  []string  `json:"openilinkInstallationIds"`
+	OpenILinkCapabilities     []string  `json:"openilinkCapabilities"`
+	LastStatus                string    `json:"lastStatus"`
+	LastMessage               string    `json:"lastMessage"`
+	UpdatedAt                 time.Time `json:"updatedAt"`
 }
 
 type CreateAppriseServiceRequest struct {
@@ -124,8 +142,6 @@ type CreateAppriseTargetRequest struct {
 type RoutingRule struct {
 	ID             string   `json:"id"`
 	Name           string   `json:"name"`
-	Conditions     string   `json:"conditions,omitempty"`
-	Actions        string   `json:"actions,omitempty"`
 	SenderContains string   `json:"senderContains,omitempty"`
 	BodyKeywords   []string `json:"bodyKeywords,omitempty"`
 	DeviceIDs      []string `json:"deviceIds,omitempty"`
@@ -155,6 +171,7 @@ type EsimProfile struct {
 	Provider                 string    `json:"provider"`
 	Country                  string    `json:"country"`
 	PhoneNumber              string    `json:"phoneNumber"`
+	SMSC                     string    `json:"smsc,omitempty"`
 	DetectedPhoneNumber      string    `json:"detectedPhoneNumber"`
 	DetectedPhoneCount       int       `json:"detectedPhoneCount"`
 	DetectedPhoneFirstSeenAt time.Time `json:"detectedPhoneFirstSeenAt,omitempty"`
@@ -171,6 +188,7 @@ type EsimProfile struct {
 type UpdateEsimProfileRequest struct {
 	Country     string `json:"country"`
 	PhoneNumber string `json:"phoneNumber"`
+	SMSC        string `json:"smsc"`
 }
 
 type EsimTaskEvent struct {
@@ -196,7 +214,6 @@ type EsimTask struct {
 type CreateEsimTaskRequest struct {
 	DeviceID         string `json:"deviceId"`
 	ActivationCode   string `json:"activationCode"`
-	SMDPAddress      string `json:"smdpAddress"`
 	ConfirmationCode string `json:"confirmationCode"`
 }
 
@@ -226,6 +243,7 @@ type EsimSubscription struct {
 type EsimKeepaliveRun struct {
 	ID               string    `json:"id"`
 	SubscriptionID   string    `json:"subscriptionId"`
+	KeepaliveType    string    `json:"keepaliveType,omitempty"`
 	DeviceID         string    `json:"deviceId"`
 	TargetProfileID  string    `json:"targetProfileId"`
 	TargetICCID      string    `json:"targetIccid"`
@@ -302,7 +320,6 @@ type Alert struct {
 	Time    string `json:"time"`
 	Title   string `json:"title"`
 	Message string `json:"message"`
-	Level   string `json:"level"`
 }
 
 type SendSMSRequest struct {
@@ -351,76 +368,163 @@ type CreateDeviceCommandRequest struct {
 }
 
 type TerminalRegisterRequest struct {
-	DeviceID        string `json:"deviceId"`
-	Name            string `json:"name"`
-	FirmwareVersion string `json:"firmwareVersion"`
-	HardwareModel   string `json:"hardwareModel"`
-	IP              string `json:"ip"`
+	DeviceID        string
+	Name            string
+	FirmwareVersion string
+	HardwareModel   string
+	SerialPort      string
+	BridgeID        string
+	Slot            int
 }
 
 type TerminalHeartbeatRequest struct {
-	DeviceID                   string `json:"deviceId"`
-	FirmwareVersion            string `json:"firmwareVersion"`
-	HardwareModel              string `json:"hardwareModel"`
-	ICCID                      string `json:"iccid"`
-	EID                        string `json:"eid"`
-	EsimProfileVersion         string `json:"esimProfileVersion"`
-	EsimSVN                    string `json:"esimSvn"`
-	EsimFirmwareVersion        string `json:"esimFirmwareVersion"`
-	EsimGlobalPlatformVersion  string `json:"esimGlobalPlatformVersion"`
-	EsimCategory               string `json:"esimCategory"`
-	EsimSASAccreditationNumber string `json:"esimSasAccreditationNumber"`
-	EsimInstalledApplications  uint32 `json:"esimInstalledApplications"`
-	EsimFreeNVMemory           uint32 `json:"esimFreeNvMemory"`
-	EsimFreeVolatileMemory     uint32 `json:"esimFreeVolatileMemory"`
-	Operator                   string `json:"operator"`
-	PhoneNumber                string `json:"phoneNumber"`
-	DetectedPhoneNumber        string `json:"detectedPhoneNumber"`
-	IP                         string `json:"ip"`
-	RSSI                       int    `json:"rssi"`
-	CellularRSSI               int    `json:"cellularRssi"`
-	CellularCSQ                int    `json:"cellularCsq"`
-	FreeHeapKB                 int    `json:"freeHeapKb"`
-	Uptime                     string `json:"uptime"`
+	DeviceID                   string
+	FirmwareVersion            string
+	HardwareModel              string
+	SerialPort                 string
+	BridgeID                   string
+	Slot                       int
+	IMEI                       string
+	IMSI                       string
+	SMSC                       string
+	ICCID                      string
+	EID                        string
+	EsimProfileVersion         string
+	EsimSVN                    string
+	EsimFirmwareVersion        string
+	EsimGlobalPlatformVersion  string
+	EsimCategory               string
+	EsimSASAccreditationNumber string
+	EsimInstalledApplications  uint32
+	EsimFreeNVMemory           uint32
+	EsimFreeVolatileMemory     uint32
+	Operator                   string
+	PhoneNumber                string
+	DetectedPhoneNumber        string
+	ClearSIMIdentity           bool
+	CellularRSSI               int
+	CellularCSQ                int
+	FreeHeapKB                 int
+	Uptime                     string
 }
 
 type TerminalSMSRequest struct {
-	DeviceID          string    `json:"deviceId"`
-	TerminalMessageID string    `json:"terminalMessageId"`
-	Sender            string    `json:"sender"`
-	Recipient         string    `json:"recipient"`
-	Body              string    `json:"body"`
-	Timestamp         time.Time `json:"timestamp"`
-	ConcatInfo        string    `json:"concatInfo"`
+	DeviceID          string
+	TerminalMessageID string
+	Sender            string
+	Recipient         string
+	Body              string
+	Timestamp         time.Time
+	ConcatInfo        string
 }
 
 type TerminalLogRequest struct {
-	DeviceID string     `json:"deviceId"`
-	Logs     []LogInput `json:"logs"`
+	DeviceID string
+	Logs     []LogInput
 }
 
 type LogInput struct {
-	Level   string `json:"level"`
-	Message string `json:"message"`
+	Level   string
+	Message string
 }
 
 type TerminalEsimProfileInput struct {
-	ICCID       string `json:"iccid"`
-	AID         string `json:"aid"`
-	Nickname    string `json:"nickname"`
-	Provider    string `json:"provider"`
-	Country     string `json:"country"`
-	ProfileName string `json:"profileName"`
-	State       string `json:"state"`
+	ICCID       string
+	AID         string
+	Nickname    string
+	Provider    string
+	ProfileName string
+	State       string
 }
 
 type TerminalEsimProfilesRequest struct {
-	DeviceID string                     `json:"deviceId"`
-	Profiles []TerminalEsimProfileInput `json:"profiles"`
+	DeviceID string
+	Profiles []TerminalEsimProfileInput
 }
 
 type TerminalCommandResultRequest struct {
+	DeviceID string
+	Status   string
+	Result   string
+}
+
+type VoWiFiConfig struct {
+	DeviceID           string    `json:"deviceId"`
+	Enabled            bool      `json:"enabled"`
+	AutoSMSOverIMS     bool      `json:"autoSmsOverIms"`
+	IMEI               string    `json:"imei,omitempty"`
+	EPDG               string    `json:"epdg,omitempty"`
+	ProxyURL           string    `json:"proxyUrl,omitempty"`
+	IKEPort            int       `json:"ikePort,omitempty"`
+	Transport          string    `json:"transport,omitempty"`
+	SIPPort            int       `json:"sipPort,omitempty"`
+	HomeDomain         string    `json:"homeDomain,omitempty"`
+	PrivateIdentity    string    `json:"privateIdentity,omitempty"`
+	PublicIdentity     string    `json:"publicIdentity,omitempty"`
+	UserAgent          string    `json:"userAgent,omitempty"`
+	GeolocationCountry string    `json:"geolocationCountry,omitempty"`
+	UpdatedAt          time.Time `json:"updatedAt"`
+}
+
+type VoWiFiStateSnapshot struct {
+	DeviceID       string    `json:"deviceId"`
+	DeviceName     string    `json:"deviceName"`
+	Enabled        bool      `json:"enabled"`
+	Status         string    `json:"status"`
+	Active         bool      `json:"active"`
+	ICCID          string    `json:"iccid,omitempty"`
+	IMSI           string    `json:"imsi,omitempty"`
+	MCCMNC         string    `json:"mccMnc,omitempty"`
+	IMEI           string    `json:"imei,omitempty"`
+	EPDG           string    `json:"epdg,omitempty"`
+	InnerIP        string    `json:"innerIp,omitempty"`
+	PCSCFIP        string    `json:"pcscfIp,omitempty"`
+	ActionURL      string    `json:"actionUrl,omitempty"`
+	ActionPostData string    `json:"actionPostData,omitempty"`
+	LastError      string    `json:"lastError,omitempty"`
+	UpdatedAt      time.Time `json:"updatedAt"`
+}
+
+type CallRecord struct {
+	ID           string     `json:"id"`
+	DeviceID     string     `json:"deviceId"`
+	DeviceName   string     `json:"deviceName"`
+	Channel      string     `json:"channel"`
+	Direction    string     `json:"direction"`
+	RemoteNumber string     `json:"remoteNumber"`
+	State        string     `json:"state"`
+	Codec        string     `json:"codec,omitempty"`
+	Muted        bool       `json:"muted,omitempty"`
+	Cause        string     `json:"cause,omitempty"`
+	StartedAt    time.Time  `json:"startedAt"`
+	AnsweredAt   *time.Time `json:"answeredAt,omitempty"`
+	EndedAt      *time.Time `json:"endedAt,omitempty"`
+	DurationSec  int        `json:"durationSec"`
+}
+
+type DialCallRequest struct {
 	DeviceID string `json:"deviceId"`
-	Status   string `json:"status"`
-	Result   string `json:"result"`
+	Channel  string `json:"channel"`
+	Number   string `json:"number"`
+}
+
+type CallDTMFRequest struct {
+	Digits string `json:"digits"`
+}
+
+type USSDRequest struct {
+	DeviceID string `json:"deviceId"`
+	Channel  string `json:"channel"`
+	Code     string `json:"code"`
+	Reply    bool   `json:"reply,omitempty"`
+	Cancel   bool   `json:"cancel,omitempty"`
+}
+
+type USSDResponse struct {
+	DeviceID     string    `json:"deviceId"`
+	Channel      string    `json:"channel"`
+	Text         string    `json:"text"`
+	Closed       bool      `json:"closed"`
+	WaitingReply bool      `json:"waitingReply"`
+	ReceivedAt   time.Time `json:"receivedAt"`
 }

@@ -1,0 +1,1798 @@
+package modem
+
+import (
+	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"sms-forwarding/server/api/internal/esim"
+	"sms-forwarding/server/api/internal/lpa"
+	"sms-forwarding/server/api/internal/model"
+	"sms-forwarding/server/api/internal/pdu"
+	"sms-forwarding/server/api/internal/serialmux"
+	"sms-forwarding/server/api/internal/smsc"
+)
+
+// StoreBackend decouples modem sessions from the concrete SQLite Store.
+type StoreBackend interface {
+	RegisterTerminal(req model.TerminalRegisterRequest) (model.Device, error)
+	Heartbeat(req model.TerminalHeartbeatRequest) (model.Device, error)
+	MarkTerminalOffline(deviceID string) error
+	StoreTerminalSMS(req model.TerminalSMSRequest) (model.SMSMessage, bool, error)
+	StoreTerminalLogs(req model.TerminalLogRequest) error
+	ReplaceTerminalEsimProfiles(req model.TerminalEsimProfilesRequest) ([]model.EsimProfile, error)
+	UpdateCommandStatus(commandID string, req model.TerminalCommandResultRequest) (model.DeviceCommand, error)
+	CompleteCommand(commandID string, req model.TerminalCommandResultRequest) (model.DeviceCommand, error)
+	ActiveProfileSMSC(deviceID, iccid string) string
+}
+
+type concatKey struct {
+	Sender     string
+	Ref        int
+	Total      int
+	TimeBucket int64 // 30-minute SCTS bucket so stale orphaned segments never merge with days-later messages
+}
+
+const (
+	apduExclusiveWatchdog = 60 * time.Second
+	orphanSegmentMaxAge   = 5 * time.Minute
+)
+
+// SlotSession drives one physical 4G modem slot over a serialmux.SlotPort.
+type SlotSession struct {
+	bridge    *serialmux.Bridge
+	slot      *serialmux.SlotPort
+	slotIndex int // 1-based display index (1 or 2)
+	deviceID  string
+	store     StoreBackend
+
+	opMu         sync.Mutex
+	wire         *wireEngine
+	esimClient   *esim.Client
+	apduMu       sync.Mutex
+	apduSession  *esim.APDUSession
+	apduActive   atomic.Bool
+	apduLastUnix atomic.Int64
+
+	active          atomic.Bool
+	concatSeq       atomic.Uint32
+	concatFirstSeen map[concatKey]time.Time
+	smsWakeCh       chan struct{}
+	ussdCh          chan string
+	pingURCCh       chan string
+	cmdQueue        chan model.DeviceCommand
+	queuedMu        sync.Mutex
+	queuedIDs       map[string]struct{}
+	done            chan struct{}
+	closeOnce       sync.Once
+
+	stateMu           sync.RWMutex
+	modemModel        string
+	imei              string
+	imeiProbed        bool
+	simAbsent         bool
+	iccid             string
+	imsi              string
+	eid               string
+	esimInfo          esim.EUICCInfo
+	operator          string
+	activeProfileHint string
+	csca              string
+	detectedPhone     string
+	lastCLIP          string
+	csq               int
+	rssi              int
+	atFailStreak      int
+	esimSupported     bool
+	onCellularCall    func(CellularCallEvent)
+	imsSMSSender      func(ctx context.Context, deviceID, phone, body string, preferIMS bool) (string, bool, error)
+	onProfileSwitched func(deviceID, iccid string)
+}
+
+type wireEngine struct {
+	slot       *serialmux.SlotPort
+	execMu     sync.Mutex
+	mu         sync.Mutex
+	capturing  bool
+	captureBuf strings.Builder
+	notifyCh   chan struct{}
+	urcLineBuf strings.Builder
+	onURCLine  func(line string)
+}
+
+func isAsyncURCLine(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "+CMTI:") ||
+		strings.HasPrefix(trimmed, "+CUSD:") ||
+		strings.HasPrefix(trimmed, "+CLIP:") ||
+		trimmed == "RING" ||
+		strings.HasPrefix(trimmed, "+CRING:") ||
+		strings.HasPrefix(trimmed, "+COLP:") ||
+		strings.HasPrefix(trimmed, "+MPING:") ||
+		strings.HasPrefix(trimmed, "+MPINGSTAT:") ||
+		trimmed == "NO CARRIER" ||
+		trimmed == "BUSY" ||
+		trimmed == "NO ANSWER"
+}
+
+func newWireEngine(slot *serialmux.SlotPort, onURCLine func(string)) *wireEngine {
+	w := &wireEngine{
+		slot:      slot,
+		notifyCh:  make(chan struct{}, 1),
+		onURCLine: onURCLine,
+	}
+	go w.rxLoop()
+	return w
+}
+
+func (w *wireEngine) rxLoop() {
+	for chunk := range w.slot.RxChan() {
+		if len(chunk) == 0 {
+			continue
+		}
+		text := string(chunk)
+		var urcLines []string
+
+		w.mu.Lock()
+		wasCapturing := w.capturing
+		if wasCapturing {
+			w.captureBuf.WriteString(text)
+			select {
+			case w.notifyCh <- struct{}{}:
+			default:
+			}
+		}
+		// Always reassemble lines across arbitrary USB mux chunk boundaries so split URCs
+		// (+CMTI, RING, +CLIP, +CUSD, +COLP, NO CARRIER) are never lost during active AT commands.
+		for i := 0; i < len(text); i++ {
+			c := text[i]
+			if c == '\n' {
+				line := strings.TrimSpace(strings.TrimSuffix(w.urcLineBuf.String(), "\r"))
+				w.urcLineBuf.Reset()
+				if line != "" && (!wasCapturing || isAsyncURCLine(line)) {
+					urcLines = append(urcLines, line)
+				}
+			} else if c != '\r' {
+				if w.urcLineBuf.Len() < 4096 {
+					w.urcLineBuf.WriteByte(c)
+				} else {
+					w.urcLineBuf.Reset()
+				}
+			}
+		}
+		w.mu.Unlock()
+
+		for _, line := range urcLines {
+			if w.onURCLine != nil {
+				w.onURCLine(line)
+			}
+		}
+	}
+}
+
+func (w *wireEngine) ExecAT(ctx context.Context, cmd string, timeout time.Duration) (string, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	w.execMu.Lock()
+	defer w.execMu.Unlock()
+
+	w.mu.Lock()
+	w.capturing = true
+	w.captureBuf.Reset()
+	for len(w.notifyCh) > 0 {
+		<-w.notifyCh
+	}
+	w.mu.Unlock()
+
+	defer func() {
+		w.mu.Lock()
+		w.capturing = false
+		w.mu.Unlock()
+	}()
+
+	cleanCmd := strings.TrimRight(cmd, "\r\n") + "\r"
+	if _, err := w.slot.Write([]byte(cleanCmd)); err != nil {
+		return "", err
+	}
+
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+
+	for {
+		w.mu.Lock()
+		current := w.captureBuf.String()
+		w.mu.Unlock()
+
+		if done, _ := hasCompleteATFinalResponse(current); done {
+			if !strings.HasSuffix(current, "\n") {
+				time.Sleep(12 * time.Millisecond)
+				w.mu.Lock()
+				current = w.captureBuf.String()
+				w.mu.Unlock()
+			}
+			return current, nil
+		}
+
+		select {
+		case <-w.notifyCh:
+		case <-w.slot.Bridge().Done():
+			return current, serialmux.ErrClosed
+		case <-ctx.Done():
+			return current, ctx.Err()
+		case <-deadline.C:
+			return current, fmt.Errorf("AT command %q timed out", strings.TrimSpace(cmd))
+		}
+	}
+}
+
+func (w *wireEngine) SendCMGSPDU(ctx context.Context, tpduLen int, pduHex string, timeout time.Duration) (string, error) {
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	w.execMu.Lock()
+	defer w.execMu.Unlock()
+
+	w.mu.Lock()
+	w.capturing = true
+	w.captureBuf.Reset()
+	for len(w.notifyCh) > 0 {
+		<-w.notifyCh
+	}
+	w.mu.Unlock()
+
+	pduPromptPending := false
+	defer func() {
+		if pduPromptPending {
+			// Ensure modem never stays wedged in '>' PDU input mode on timeout or context cancel
+			_, _ = w.slot.Write([]byte{0x1B, '\r'})
+			time.Sleep(40 * time.Millisecond)
+		}
+		w.mu.Lock()
+		w.capturing = false
+		w.mu.Unlock()
+	}()
+
+	// Step 1: Send AT+CMGS=<length><CR> ONLY (no LF '\n' so we never corrupt the first PDU byte!)
+	cmgsCmd := fmt.Sprintf("AT+CMGS=%d\r", tpduLen)
+	if _, err := w.slot.Write([]byte(cmgsCmd)); err != nil {
+		return "", err
+	}
+	pduPromptPending = true
+
+	promptTimer := time.NewTimer(8 * time.Second)
+	defer promptTimer.Stop()
+
+	for {
+		w.mu.Lock()
+		current := w.captureBuf.String()
+		w.mu.Unlock()
+
+		if strings.Contains(current, ">") {
+			break
+		}
+		if done, ok := hasCompleteATFinalResponse(current); done && !ok {
+			pduPromptPending = false
+			return current, errors.New(extractATErrorSummary(current))
+		}
+
+		select {
+		case <-w.notifyCh:
+		case <-w.slot.Bridge().Done():
+			pduPromptPending = false
+			return current, serialmux.ErrClosed
+		case <-ctx.Done():
+			return current, ctx.Err()
+		case <-promptTimer.C:
+			return current, fmt.Errorf("未收到 '>' 提示符: %s", extractATErrorSummary(current))
+		}
+	}
+
+	// Reset capture buffer so Step 2 only inspects the post-PDU response
+	w.mu.Lock()
+	w.captureBuf.Reset()
+	for len(w.notifyCh) > 0 {
+		<-w.notifyCh
+	}
+	w.mu.Unlock()
+
+	// Step 2: Send uppercase HEX PDU + SINGLE 0x1A (Ctrl+Z)
+	payload := make([]byte, len(pduHex)+1)
+	copy(payload, pduHex)
+	payload[len(pduHex)] = 0x1A
+	if _, err := w.slot.Write(payload); err != nil {
+		return "", err
+	}
+	pduPromptPending = false
+
+	submitTimer := time.NewTimer(timeout)
+	defer submitTimer.Stop()
+
+	for {
+		w.mu.Lock()
+		current := w.captureBuf.String()
+		w.mu.Unlock()
+
+		if done, ok := hasCompleteATFinalResponse(current); done {
+			if !strings.HasSuffix(current, "\n") {
+				time.Sleep(12 * time.Millisecond)
+				w.mu.Lock()
+				current = w.captureBuf.String()
+				w.mu.Unlock()
+			}
+			if !ok {
+				return current, errors.New(extractATErrorSummary(current))
+			}
+			return current, nil
+		}
+
+		select {
+		case <-w.notifyCh:
+		case <-w.slot.Bridge().Done():
+			return current, serialmux.ErrClosed
+		case <-ctx.Done():
+			return current, ctx.Err()
+		case <-submitTimer.C:
+			return current, fmt.Errorf("短信网络提交超时: %s", extractATErrorSummary(current))
+		}
+	}
+}
+
+func NewSlotSession(bridge *serialmux.Bridge, slot *serialmux.SlotPort, slotIndex int, store StoreBackend) *SlotSession {
+	deviceID := fmt.Sprintf("%s-slot%d", bridge.Info().BridgeID, slotIndex)
+	s := &SlotSession{
+		bridge:          bridge,
+		slot:            slot,
+		slotIndex:       slotIndex,
+		deviceID:        deviceID,
+		store:           store,
+		concatFirstSeen: make(map[concatKey]time.Time),
+		smsWakeCh:       make(chan struct{}, 1),
+		ussdCh:          make(chan string, 4),
+		pingURCCh:       make(chan string, 32),
+		cmdQueue:        make(chan model.DeviceCommand, 64),
+		queuedIDs:       make(map[string]struct{}),
+		done:            make(chan struct{}),
+		csq:             99,
+	}
+	s.wire = newWireEngine(slot, s.handleURCLine)
+	s.esimClient = esim.NewClient(s.wire)
+	s.apduSession = esim.NewAPDUSession(s.wire)
+	return s
+}
+
+func (s *SlotSession) DeviceID() string { return s.deviceID }
+
+func (s *SlotSession) IsActive() bool { return s.active.Load() }
+
+func (s *SlotSession) IMEI() string {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	return s.imei
+}
+
+func (s *SlotSession) IMSI() string {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	return s.imsi
+}
+
+func (s *SlotSession) ModemModel() string {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	return s.modemModel
+}
+
+func (s *SlotSession) SetCellularCallHandler(fn func(CellularCallEvent)) {
+	s.stateMu.Lock()
+	s.onCellularCall = fn
+	s.stateMu.Unlock()
+}
+
+func (s *SlotSession) SetIMSSMSSender(fn func(ctx context.Context, deviceID, phone, body string, preferIMS bool) (string, bool, error)) {
+	s.stateMu.Lock()
+	s.imsSMSSender = fn
+	s.stateMu.Unlock()
+}
+
+func (s *SlotSession) SetProfileSwitchedHandler(fn func(deviceID, iccid string)) {
+	s.stateMu.Lock()
+	s.onProfileSwitched = fn
+	s.stateMu.Unlock()
+}
+
+// Start probes whether a physical 4G modem is attached to this UART slot,
+// initializes it if present, and launches background polling and command workers.
+func (s *SlotSession) Start(ctx context.Context) bool {
+	return s.startWithMode(ctx, true)
+}
+
+// TryQuickStart checks if an inactive slot has begun responding to AT without toggling EN/PWRKEY.
+func (s *SlotSession) TryQuickStart(ctx context.Context) bool {
+	if s.IsActive() {
+		return false
+	}
+	return s.startWithMode(ctx, false)
+}
+
+func (s *SlotSession) startWithMode(ctx context.Context, allowPowerPulse bool) bool {
+	s.opMu.Lock()
+	var ok bool
+	if allowPowerPulse {
+		ok = s.probeAndInitLocked(ctx, false)
+	} else {
+		ok = s.quickProbeAndInitLocked(ctx)
+	}
+	s.opMu.Unlock()
+	if !ok {
+		return false
+	}
+
+	if s.active.Swap(true) {
+		return false
+	}
+	s.closeOnce = sync.Once{}
+	s.done = make(chan struct{})
+	info := s.bridge.Info()
+	s.stateMu.RLock()
+	hwModel := fmt.Sprintf("%s · %s Slot %d", s.modemModel, s.bridge.PortName(), s.slotIndex)
+	s.stateMu.RUnlock()
+
+	_, _ = s.store.RegisterTerminal(model.TerminalRegisterRequest{
+		DeviceID:        s.deviceID,
+		Name:            fmt.Sprintf("%s-插槽%d", info.BridgeID, s.slotIndex),
+		FirmwareVersion: info.Firmware,
+		HardwareModel:   hwModel,
+		SerialPort:      s.bridge.PortName(),
+		BridgeID:        info.BridgeID,
+		Slot:            s.slotIndex,
+	})
+	s.logInfo(fmt.Sprintf("USB 桥接模组就绪: port=%s slot=%d model=%s", s.bridge.PortName(), s.slotIndex, hwModel))
+
+	s.opMu.Lock()
+	s.refreshIdentityLocked(ctx)
+	s.syncEsimProfilesLocked(ctx)
+	s.scanStoredSMSLocked(ctx)
+	s.opMu.Unlock()
+	s.pushHeartbeat()
+
+	go s.workerLoop(ctx)
+	return true
+}
+
+func (s *SlotSession) Stop() {
+	s.closeOnce.Do(func() {
+		close(s.done)
+		if s.active.Swap(false) {
+			_ = s.store.MarkTerminalOffline(s.deviceID)
+		}
+	})
+}
+
+func (s *SlotSession) EnqueueCommand(cmd model.DeviceCommand) bool {
+	if !s.active.Load() {
+		return false
+	}
+	s.queuedMu.Lock()
+	if cmd.ID != "" {
+		if _, dup := s.queuedIDs[cmd.ID]; dup {
+			s.queuedMu.Unlock()
+			return true
+		}
+		s.queuedIDs[cmd.ID] = struct{}{}
+	}
+	s.queuedMu.Unlock()
+
+	select {
+	case s.cmdQueue <- cmd:
+		return true
+	default:
+		if cmd.ID != "" {
+			s.queuedMu.Lock()
+			delete(s.queuedIDs, cmd.ID)
+			s.queuedMu.Unlock()
+		}
+		return false
+	}
+}
+
+// IsAPDUExclusive returns true while an LPA eSIM download session is active,
+// automatically recovering if an external LPA process crashed without disconnecting.
+func (s *SlotSession) IsAPDUExclusive() bool {
+	if !s.apduActive.Load() {
+		return false
+	}
+	lastUnix := s.apduLastUnix.Load()
+	if lastUnix > 0 && time.Since(time.Unix(0, lastUnix)) > apduExclusiveWatchdog {
+		if s.apduActive.CompareAndSwap(true, false) {
+			s.logWarn("LPA APDU 会话超时未释放，已自动回收 eUICC 逻辑通道")
+			go func() {
+				cleanCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+				defer cancel()
+				s.apduMu.Lock()
+				s.opMu.Lock()
+				s.apduSession.ForceClose(cleanCtx)
+				s.opMu.Unlock()
+				s.apduMu.Unlock()
+			}()
+		}
+		return false
+	}
+	return true
+}
+
+func (s *SlotSession) ExchangeAPDU(ctx context.Context, req lpa.APDURequest) (lpa.APDUResponse, error) {
+	if !s.active.Load() {
+		return lpa.APDUResponse{ECode: -1, Error: "terminal slot is offline"}, errors.New("terminal slot is offline")
+	}
+	s.apduMu.Lock()
+	defer s.apduMu.Unlock()
+
+	s.apduLastUnix.Store(time.Now().UnixNano())
+	if req.Func == "connect" {
+		s.apduActive.Store(true)
+	}
+
+	s.opMu.Lock()
+	resp, err := s.apduSession.Exchange(ctx, req)
+	if req.Func == "disconnect" || (req.Func == "connect" && err != nil) {
+		s.apduActive.Store(false)
+		if req.Func == "disconnect" {
+			_ = s.syncEsimProfilesLocked(ctx)
+			s.refreshIdentityLocked(ctx)
+			go s.pushHeartbeat()
+		}
+	}
+	s.opMu.Unlock()
+	return resp, err
+}
+
+func (s *SlotSession) handleURCLine(line string) {
+	trimmed := strings.TrimSpace(line)
+	switch {
+	case strings.HasPrefix(trimmed, "+CMTI:"):
+		select {
+		case s.smsWakeCh <- struct{}{}:
+		default:
+		}
+	case strings.HasPrefix(trimmed, "+CUSD:"):
+		select {
+		case s.ussdCh <- trimmed:
+		default:
+		}
+	case strings.HasPrefix(trimmed, "+MPING:") || strings.HasPrefix(trimmed, "+MPINGSTAT:"):
+		select {
+		case s.pingURCCh <- trimmed:
+		default:
+		}
+	case strings.HasPrefix(trimmed, "+CLIP:"):
+		if num := parseCLIPNumber(trimmed); num != "" {
+			s.stateMu.Lock()
+			s.lastCLIP = num
+			cb := s.onCellularCall
+			s.stateMu.Unlock()
+			if cb != nil {
+				cb(CellularCallEvent{DeviceID: s.deviceID, State: "ringing", Direction: "incoming", RemoteNumber: num})
+			}
+		}
+	case trimmed == "RING" || strings.HasPrefix(trimmed, "+CRING:"):
+		s.stateMu.RLock()
+		num := s.lastCLIP
+		cb := s.onCellularCall
+		s.stateMu.RUnlock()
+		if cb != nil {
+			cb(CellularCallEvent{DeviceID: s.deviceID, State: "ringing", Direction: "incoming", RemoteNumber: num})
+		}
+	case strings.HasPrefix(trimmed, "+COLP:"):
+		s.stateMu.RLock()
+		cb := s.onCellularCall
+		s.stateMu.RUnlock()
+		if cb != nil {
+			cb(CellularCallEvent{DeviceID: s.deviceID, State: "active", Direction: "outgoing"})
+		}
+	case trimmed == "NO CARRIER" || trimmed == "BUSY" || trimmed == "NO ANSWER":
+		s.stateMu.Lock()
+		s.lastCLIP = ""
+		cb := s.onCellularCall
+		s.stateMu.Unlock()
+		if cb != nil {
+			cb(CellularCallEvent{DeviceID: s.deviceID, State: "ended", Cause: trimmed})
+		}
+	}
+}
+
+func (s *SlotSession) workerLoop(ctx context.Context) {
+	defer s.Stop()
+
+	pollTicker := time.NewTicker(15 * time.Second)
+	smsTicker := time.NewTicker(30 * time.Second)
+	defer pollTicker.Stop()
+	defer smsTicker.Stop()
+
+	for {
+		// Always drain interactive user/system commands ahead of background tickers
+		select {
+		case cmd := <-s.cmdQueue:
+			s.runCommand(ctx, cmd)
+			continue
+		default:
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.bridge.Done():
+			return
+		case <-s.done:
+			return
+
+		case cmd := <-s.cmdQueue:
+			s.runCommand(ctx, cmd)
+
+		case <-s.smsWakeCh:
+			if s.IsAPDUExclusive() {
+				continue
+			}
+			// Brief debounce so multi-part SMS segments finish writing to ME storage
+			select {
+			case <-time.After(1500 * time.Millisecond):
+			case <-ctx.Done():
+				return
+			case <-s.bridge.Done():
+				return
+			}
+			s.opMu.Lock()
+			s.scanStoredSMSLocked(ctx)
+			s.opMu.Unlock()
+
+		case <-smsTicker.C:
+			if s.IsAPDUExclusive() {
+				continue
+			}
+			s.opMu.Lock()
+			s.scanStoredSMSLocked(ctx)
+			s.opMu.Unlock()
+
+		case <-pollTicker.C:
+			if s.IsAPDUExclusive() {
+				continue
+			}
+			s.opMu.Lock()
+			alive := s.refreshIdentityLocked(ctx)
+			s.opMu.Unlock()
+			if !alive {
+				s.stateMu.RLock()
+				streak := s.atFailStreak
+				s.stateMu.RUnlock()
+				if streak >= 2 {
+					s.logWarn("模组硬重启后仍无 AT 响应，标记离线并等待重新上电恢复")
+					return
+				}
+				continue
+			}
+			s.pushHeartbeat()
+		}
+	}
+}
+
+func (s *SlotSession) probeAndInitLocked(ctx context.Context, forceReset bool) bool {
+	_ = s.slot.FlushUART(ctx)
+	// Send ESC + CR in case modem UART was left inside a '>' PDU prompt
+	_, _ = s.slot.Write([]byte{0x1B, '\r'})
+	time.Sleep(80 * time.Millisecond)
+	_ = s.slot.FlushUART(ctx)
+
+	pollAT := func(tries int, timeout time.Duration) bool {
+		for i := 0; i < tries; i++ {
+			resp, err := s.wire.ExecAT(ctx, "AT", timeout)
+			if err == nil && strings.Contains(resp, "OK") {
+				return true
+			}
+			select {
+			case <-time.After(200 * time.Millisecond):
+			case <-ctx.Done():
+				return false
+			}
+		}
+		return false
+	}
+
+	powerPulseAndPoll := func(holdLowMs uint16) bool {
+		if err := s.slot.PowerReset(ctx, holdLowMs); err != nil {
+			return false
+		}
+		waitDur := time.Duration(holdLowMs)*time.Millisecond + 5500*time.Millisecond
+		select {
+		case <-time.After(waitDur):
+		case <-ctx.Done():
+			return false
+		}
+		_ = s.slot.FlushUART(ctx)
+		return pollAT(12, 900*time.Millisecond)
+	}
+
+	atOK := false
+	if !forceReset {
+		// Wait up to ~7s passively first so a newly powered ML307R finishes booting naturally
+		// without being interrupted by an unnecessary EN/PWRKEY pulse.
+		atOK = pollAT(8, 700*time.Millisecond)
+	}
+	if !atOK {
+		// Hardware EN/PWRKEY cycle matching proven ML307 timing (1200ms LOW + 6000ms boot settle)
+		atOK = powerPulseAndPoll(1200)
+	}
+	if !atOK {
+		log.Printf("modem slot %s probe: no AT response", s.deviceID)
+		return false
+	}
+	log.Printf("modem slot %s probe: AT ready", s.deviceID)
+
+	_, _ = s.wire.ExecAT(ctx, "ATE0", 1500*time.Millisecond)
+	_, _ = s.wire.ExecAT(ctx, "AT+CMEE=2", 1500*time.Millisecond)
+
+	modelName := "ML307"
+	if atiResp, err := s.wire.ExecAT(ctx, "ATI", 2*time.Second); err == nil {
+		modelName = parseATIModel(atiResp)
+	}
+	imei := ""
+	if cgsnResp, err := s.wire.ExecAT(ctx, "AT+CGSN=1", 1500*time.Millisecond); err == nil {
+		imei = parseIMEI(cgsnResp)
+	}
+	if imei == "" {
+		if gsnResp, err := s.wire.ExecAT(ctx, "AT+CGSN", 1500*time.Millisecond); err == nil {
+			imei = parseIMEI(gsnResp)
+		}
+	}
+	_, _ = s.wire.ExecAT(ctx, "AT+CLIP=1", 1200*time.Millisecond)
+	s.stateMu.Lock()
+	s.modemModel = modelName
+	if imei != "" {
+		s.imei = imei
+	}
+	s.imeiProbed = true
+	s.atFailStreak = 0
+	s.stateMu.Unlock()
+
+	s.configureSMSModeLocked(ctx)
+	return true
+}
+
+func (s *SlotSession) quickProbeAndInitLocked(ctx context.Context) bool {
+	resp, err := s.wire.ExecAT(ctx, "AT", 450*time.Millisecond)
+	if err != nil || !strings.Contains(resp, "OK") {
+		return false
+	}
+	_, _ = s.wire.ExecAT(ctx, "ATE0", 1200*time.Millisecond)
+	_, _ = s.wire.ExecAT(ctx, "AT+CMEE=2", 1200*time.Millisecond)
+	modelName := "ML307"
+	if atiResp, err := s.wire.ExecAT(ctx, "ATI", 2*time.Second); err == nil {
+		modelName = parseATIModel(atiResp)
+	}
+	imei := ""
+	if cgsnResp, err := s.wire.ExecAT(ctx, "AT+CGSN=1", 1500*time.Millisecond); err == nil {
+		imei = parseIMEI(cgsnResp)
+	}
+	if imei == "" {
+		if gsnResp, err := s.wire.ExecAT(ctx, "AT+CGSN", 1500*time.Millisecond); err == nil {
+			imei = parseIMEI(gsnResp)
+		}
+	}
+	_, _ = s.wire.ExecAT(ctx, "AT+CLIP=1", 1200*time.Millisecond)
+	s.stateMu.Lock()
+	s.modemModel = modelName
+	if imei != "" {
+		s.imei = imei
+	}
+	s.imeiProbed = true
+	s.atFailStreak = 0
+	s.stateMu.Unlock()
+	s.configureSMSModeLocked(ctx)
+	return true
+}
+
+func (s *SlotSession) configureSMSModeLocked(ctx context.Context) {
+	_, _ = s.wire.ExecAT(ctx, "AT+CMEE=2", 1500*time.Millisecond)
+	_, _ = s.wire.ExecAT(ctx, "AT+CMGF=0", 1500*time.Millisecond)
+	_, _ = s.wire.ExecAT(ctx, `AT+CPMS="ME","ME","ME"`, 2*time.Second)
+	_, _ = s.wire.ExecAT(ctx, "AT+CNMI=2,1,0,0,0", 1500*time.Millisecond)
+}
+
+func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
+	if ping, err := s.wire.ExecAT(ctx, "AT", 900*time.Millisecond); err != nil || !strings.Contains(ping, "OK") {
+		s.stateMu.Lock()
+		s.atFailStreak++
+		streak := s.atFailStreak
+		s.stateMu.Unlock()
+		if streak >= 2 {
+			s.logWarn("模组连续无 AT 响应，触发硬件自愈重启")
+			if !s.probeAndInitLocked(ctx, true) {
+				return false
+			}
+		} else {
+			return false
+		}
+	}
+
+	s.stateMu.Lock()
+	s.atFailStreak = 0
+	needIMEI := s.imei == "" && !s.imeiProbed
+	s.imeiProbed = true
+	esimActive := s.esimSupported
+	s.stateMu.Unlock()
+
+	imei := ""
+	if needIMEI {
+		if r, err := s.wire.ExecAT(ctx, "AT+CGSN=1", 1500*time.Millisecond); err == nil {
+			imei = parseIMEI(r)
+		}
+	}
+
+	cpinResp, cpinErr := s.wire.ExecAT(ctx, "AT+CPIN?", 2*time.Second)
+	simRemoved := cpinErr == nil && isSIMAbsentResponse(cpinResp) && !esimActive
+
+	iccid := ""
+	imsi := ""
+	oper := ""
+	cnum := ""
+	csca := ""
+	if !simRemoved {
+		if r, err := s.wire.ExecAT(ctx, "AT+MCCID", 2500*time.Millisecond); err == nil {
+			iccid = parseICCID(r)
+		}
+		if iccid == "" {
+			if r, err := s.wire.ExecAT(ctx, "AT+ICCID", 2500*time.Millisecond); err == nil {
+				iccid = parseICCID(r)
+			}
+		}
+		if r, err := s.wire.ExecAT(ctx, "AT+CIMI", 2500*time.Millisecond); err == nil {
+			imsi = parseIMSI(r)
+		}
+		if r, err := s.wire.ExecAT(ctx, "AT+COPS?", 4*time.Second); err == nil {
+			oper = parseOperator(r)
+		}
+		if r, err := s.wire.ExecAT(ctx, "AT+CNUM", 2500*time.Millisecond); err == nil {
+			cnum = parseCNUM(r)
+		}
+		if r, err := s.wire.ExecAT(ctx, "AT+CSCA?", 2500*time.Millisecond); err == nil {
+			csca = parseCSCA(r)
+		}
+	}
+	csq := 99
+	if r, err := s.wire.ExecAT(ctx, "AT+CSQ", 2500*time.Millisecond); err == nil {
+		csq = parseCSQ(r)
+	}
+	rssi := 0
+	if csq >= 0 && csq <= 31 {
+		rssi = -113 + 2*csq
+	}
+
+	s.stateMu.Lock()
+	if imei != "" {
+		s.imei = imei
+	}
+	if simRemoved {
+		s.simAbsent = true
+		s.iccid = ""
+		s.imsi = ""
+		s.operator = ""
+		s.csca = ""
+		s.detectedPhone = ""
+	} else {
+		s.simAbsent = false
+		if iccid != "" && s.iccid != "" && iccid != s.iccid {
+			s.detectedPhone = ""
+		}
+		if iccid != "" {
+			s.iccid = iccid
+		}
+		s.imsi = imsi
+		s.operator = oper
+		s.csca = csca
+		s.detectedPhone = cnum
+	}
+	s.csq = csq
+	s.rssi = rssi
+	s.stateMu.Unlock()
+	return true
+}
+
+func (s *SlotSession) syncEsimProfilesLocked(ctx context.Context) error {
+	if err := s.esimClient.Probe(ctx); err != nil {
+		s.stateMu.Lock()
+		s.esimSupported = false
+		s.stateMu.Unlock()
+		return err
+	}
+
+	profiles, err := s.esimClient.ListProfiles(ctx)
+	if err != nil {
+		s.logWarn("esim profile sync failed: " + err.Error())
+		return err
+	}
+	eid, _ := s.esimClient.GetEID(ctx)
+	info, _ := s.esimClient.GetInfo(ctx)
+
+	inputs := make([]model.TerminalEsimProfileInput, 0, len(profiles))
+	activeICCID := ""
+	activeProvider := ""
+	activeHint := ""
+	for _, p := range profiles {
+		inputs = append(inputs, model.TerminalEsimProfileInput{
+			ICCID:       p.ICCID,
+			AID:         p.AID,
+			Nickname:    p.Nickname,
+			Provider:    p.ServiceProviderName,
+			ProfileName: p.ProfileName,
+			State:       p.State,
+		})
+		if p.State == "enabled" && p.ICCID != "" {
+			activeICCID = p.ICCID
+			activeProvider = p.ServiceProviderName
+			activeHint = strings.TrimSpace(p.ServiceProviderName + " " + p.ProfileName + " " + p.Nickname)
+		}
+	}
+
+	s.stateMu.Lock()
+	s.esimSupported = true
+	if eid != "" {
+		s.eid = eid
+	}
+	s.esimInfo = info
+	if activeICCID != "" {
+		s.simAbsent = false
+		s.iccid = activeICCID
+		s.activeProfileHint = activeHint
+		if s.operator == "" && activeProvider != "" {
+			s.operator = activeProvider
+		}
+	} else {
+		// All eSIM profiles are disabled/deleted — clear active SIM identity
+		s.simAbsent = true
+		s.iccid = ""
+		s.imsi = ""
+		s.operator = ""
+		s.activeProfileHint = ""
+		s.csca = ""
+		s.detectedPhone = ""
+	}
+	s.stateMu.Unlock()
+
+	_, err = s.store.ReplaceTerminalEsimProfiles(model.TerminalEsimProfilesRequest{
+		DeviceID: s.deviceID,
+		Profiles: inputs,
+	})
+	return err
+}
+
+func (s *SlotSession) pushHeartbeat() {
+	info := s.bridge.Info()
+	s.stateMu.RLock()
+	profileSMSC := s.store.ActiveProfileSMSC(s.deviceID, s.iccid)
+	carrierHint := strings.TrimSpace(s.activeProfileHint + " " + s.operator)
+	resolvedSMSC, _ := smsc.ResolveWithProvider(profileSMSC, s.csca, carrierHint, s.imsi)
+	if s.simAbsent {
+		resolvedSMSC = ""
+	}
+	phoneForDevice := ""
+	if !s.esimSupported {
+		phoneForDevice = s.detectedPhone
+	}
+	req := model.TerminalHeartbeatRequest{
+		DeviceID:                   s.deviceID,
+		FirmwareVersion:            info.Firmware,
+		HardwareModel:              fmt.Sprintf("%s · %s Slot %d", s.modemModel, s.bridge.PortName(), s.slotIndex),
+		SerialPort:                 s.bridge.PortName(),
+		BridgeID:                   info.BridgeID,
+		Slot:                       s.slotIndex,
+		IMEI:                       s.imei,
+		IMSI:                       s.imsi,
+		SMSC:                       resolvedSMSC,
+		ICCID:                      s.iccid,
+		EID:                        s.eid,
+		EsimProfileVersion:         s.esimInfo.ProfileVersion,
+		EsimSVN:                    s.esimInfo.SVN,
+		EsimFirmwareVersion:        s.esimInfo.FirmwareVersion,
+		EsimGlobalPlatformVersion:  s.esimInfo.GlobalPlatformVersion,
+		EsimCategory:               s.esimInfo.Category,
+		EsimSASAccreditationNumber: s.esimInfo.SASAccreditationNumber,
+		EsimInstalledApplications:  s.esimInfo.InstalledApplications,
+		EsimFreeNVMemory:           s.esimInfo.FreeNonVolatileMemory,
+		EsimFreeVolatileMemory:     s.esimInfo.FreeVolatileMemory,
+		Operator:                   s.operator,
+		PhoneNumber:                phoneForDevice,
+		DetectedPhoneNumber:        s.detectedPhone,
+		ClearSIMIdentity:           s.simAbsent,
+		CellularRSSI:               s.rssi,
+		CellularCSQ:                s.csq,
+		FreeHeapKB:                 int(info.FreeHeap / 1024),
+		Uptime:                     fmt.Sprintf("%ds", info.UptimeMs/1000),
+	}
+	s.stateMu.RUnlock()
+
+	_, _ = s.store.Heartbeat(req)
+}
+
+func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
+	_, _ = s.wire.ExecAT(ctx, "AT+CMGF=0", 1500*time.Millisecond)
+	resp, err := s.wire.ExecAT(ctx, "AT+CMGL=4", 15*time.Second)
+	if err != nil {
+		return
+	}
+	entries := parseCMGL(resp)
+	if len(entries) == 0 {
+		clear(s.concatFirstSeen)
+		return
+	}
+
+	type partRecord struct {
+		index int
+		msg   pdu.DeliveredSMS
+	}
+	grouped := make(map[concatKey][]partRecord)
+	now := time.Now()
+
+	for _, entry := range entries {
+		// Only process incoming SMS: 0=REC UNREAD, 1=REC READ
+		if entry.Stat != 0 && entry.Stat != 1 {
+			continue
+		}
+		decoded, decErr := pdu.DecodeDeliver(entry.PDU)
+		if decErr != nil {
+			s.logWarn(fmt.Sprintf("PDU 解码失败 index=%d: %v", entry.Index, decErr))
+			continue
+		}
+
+		if decoded.Concat.Total <= 1 || decoded.Concat.Part <= 0 || decoded.Concat.Part > decoded.Concat.Total {
+			sum := sha1.Sum([]byte(entry.PDU))
+			msgID := fmt.Sprintf("%s-%s", s.deviceID, hex.EncodeToString(sum[:6]))
+			if _, _, storeErr := s.store.StoreTerminalSMS(model.TerminalSMSRequest{
+				DeviceID:          s.deviceID,
+				TerminalMessageID: msgID,
+				Sender:            decoded.Sender,
+				Body:              decoded.Body,
+				Timestamp:         decoded.Timestamp,
+				ConcatInfo:        "1/1",
+			}); storeErr == nil {
+				_, _ = s.wire.ExecAT(ctx, fmt.Sprintf("AT+CMGD=%d", entry.Index), 5*time.Second)
+			}
+			continue
+		}
+
+		bucket := int64(0)
+		if !decoded.Timestamp.IsZero() {
+			bucket = decoded.Timestamp.UTC().Unix() / 1800
+		}
+		key := concatKey{Sender: decoded.Sender, Ref: decoded.Concat.Ref, Total: decoded.Concat.Total, TimeBucket: bucket}
+		grouped[key] = append(grouped[key], partRecord{index: entry.Index, msg: decoded})
+	}
+
+	for seenKey := range s.concatFirstSeen {
+		if _, active := grouped[seenKey]; !active {
+			delete(s.concatFirstSeen, seenKey)
+		}
+	}
+
+	for key, records := range grouped {
+		firstSeen, ok := s.concatFirstSeen[key]
+		if !ok {
+			firstSeen = now
+			s.concatFirstSeen[key] = firstSeen
+		}
+
+		parts := make(map[int]partRecord, key.Total)
+		allIndexes := make([]int, 0, len(records))
+		var earliestTS time.Time
+		for _, rec := range records {
+			allIndexes = append(allIndexes, rec.index)
+			if earliestTS.IsZero() || (!rec.msg.Timestamp.IsZero() && rec.msg.Timestamp.Before(earliestTS)) {
+				earliestTS = rec.msg.Timestamp
+			}
+			if _, exists := parts[rec.msg.Concat.Part]; !exists {
+				parts[rec.msg.Concat.Part] = rec
+			}
+		}
+
+		expiredOrphan := len(parts) < key.Total && (now.Sub(firstSeen) >= orphanSegmentMaxAge || (!earliestTS.IsZero() && now.Sub(earliestTS) >= 30*time.Minute))
+		if len(parts) < key.Total && !expiredOrphan {
+			// Leave incomplete multipart segments in modem ME storage briefly until remaining parts arrive
+			continue
+		}
+
+		ordered := make([]pdu.DeliveredSMS, 0, key.Total)
+		var hashInput strings.Builder
+		var firstTS time.Time
+		for partNum := 1; partNum <= key.Total; partNum++ {
+			rec, present := parts[partNum]
+			if !present {
+				missing := fmt.Sprintf("[缺失第%d/%d段]", partNum, key.Total)
+				ordered = append(ordered, pdu.DeliveredSMS{Body: missing})
+				hashInput.WriteString(missing)
+				continue
+			}
+			if firstTS.IsZero() {
+				firstTS = rec.msg.Timestamp
+			}
+			ordered = append(ordered, rec.msg)
+			hashInput.WriteString(rec.msg.Body)
+		}
+		fullBody := pdu.StitchMultipartBodies(ordered)
+		tsToken := ""
+		if !firstTS.IsZero() {
+			tsToken = firstTS.UTC().Format(time.RFC3339)
+		}
+		sum := sha1.Sum([]byte(fmt.Sprintf("%s|%d|%d|%s|%s", key.Sender, key.Ref, key.Total, tsToken, hashInput.String())))
+		msgID := fmt.Sprintf("%s-concat-%s", s.deviceID, hex.EncodeToString(sum[:6]))
+		concatLabel := fmt.Sprintf("%d/%d", len(parts), key.Total)
+		if _, _, storeErr := s.store.StoreTerminalSMS(model.TerminalSMSRequest{
+			DeviceID:          s.deviceID,
+			TerminalMessageID: msgID,
+			Sender:            key.Sender,
+			Body:              fullBody,
+			Timestamp:         firstTS,
+			ConcatInfo:        concatLabel,
+		}); storeErr == nil {
+			for _, idx := range allIndexes {
+				_, _ = s.wire.ExecAT(ctx, fmt.Sprintf("AT+CMGD=%d", idx), 5*time.Second)
+			}
+			delete(s.concatFirstSeen, key)
+		}
+	}
+}
+
+func (s *SlotSession) waitRegisteredLocked(ctx context.Context, maxWait time.Duration) bool {
+	deadline := time.Now().Add(maxWait)
+	for {
+		if r, err := s.wire.ExecAT(ctx, "AT+CEREG?", 2*time.Second); err == nil && isRegisteredStat(parseRegStat(r, "+CEREG:")) {
+			return true
+		}
+		if r, err := s.wire.ExecAT(ctx, "AT+CREG?", 2*time.Second); err == nil && isRegisteredStat(parseRegStat(r, "+CREG:")) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		select {
+		case <-time.After(1 * time.Second):
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+func (s *SlotSession) sendSMSLocked(ctx context.Context, phone, body, explicitSMSC string) (string, error) {
+	s.configureSMSModeLocked(ctx)
+	if !s.waitRegisteredLocked(ctx, 12*time.Second) {
+		return "", errors.New("模组当前未注册蜂窝网络 (AT+CEREG?/AT+CREG? 未就绪)")
+	}
+
+	// Refresh live CSCA & IMSI right before encoding to ensure accurate 4-tier SMSC resolution
+	s.refreshIdentityLocked(ctx)
+	s.stateMu.RLock()
+	iccid := s.iccid
+	liveCSCA := s.csca
+	imsi := s.imsi
+	carrierHint := strings.TrimSpace(s.activeProfileHint + " " + s.operator)
+	s.stateMu.RUnlock()
+
+	profileSMSC := strings.TrimSpace(explicitSMSC)
+	if profileSMSC == "" {
+		profileSMSC = s.store.ActiveProfileSMSC(s.deviceID, iccid)
+	}
+	resolvedSMSC, smscSource := smsc.ResolveWithProvider(profileSMSC, liveCSCA, carrierHint, imsi)
+	if resolvedSMSC == "" {
+		return "", fmt.Errorf("当前 SIM/eSIM 短信中心号码 (+CSCA) 为空且无法从 IMSI (%s) 自动匹配，请在「eSIM Profile 管理」中填写 SMSC 号码", firstNonEmptyText(imsi, "未知"))
+	}
+
+	// Switch temporarily to numeric CMEE=1 so ML307R reports exact 3GPP TS 24.011/27.005 +CMS ERROR codes
+	// instead of collapsing network RP-ERROR rejections into "+CMS ERROR: unknown error".
+	_, _ = s.wire.ExecAT(ctx, "AT+CMEE=1", 1500*time.Millisecond)
+	defer func() {
+		_, _ = s.wire.ExecAT(context.Background(), "AT+CMEE=2", 1500*time.Millisecond)
+	}()
+
+	trySend := func(targetSMSC string) error {
+		if strings.TrimSpace(liveCSCA) == "" && strings.HasPrefix(targetSMSC, "+") {
+			// Populate volatile/SIM CSCA when EF_SMSP is blank (+CSCA: "",128) for Cat.1 firmwares that check it
+			_, _ = s.wire.ExecAT(ctx, fmt.Sprintf(`AT+CSCA="%s",145`, targetSMSC), 2*time.Second)
+		}
+		ref := uint8(s.concatSeq.Add(1))
+		segments, encErr := pdu.EncodeSubmit(phone, body, targetSMSC, ref)
+		if encErr != nil {
+			return fmt.Errorf("PDU 编码失败: %w", encErr)
+		}
+		for _, seg := range segments {
+			if _, sendErr := s.wire.SendCMGSPDU(ctx, seg.TPDULength, seg.PDUHex, 45*time.Second); sendErr != nil {
+				return fmt.Errorf("发送第 %d/%d 段失败 (SMSC=%s [%s]): %s",
+					seg.Part, seg.Total, targetSMSC, smscSource, explainCMSError(sendErr.Error(), imsi, carrierHint))
+			}
+		}
+		return nil
+	}
+
+	err := trySend(resolvedSMSC)
+	if err != nil && (smscSource == "provider_dict" || smscSource == "imsi_dict") {
+		for _, alt := range smsc.AlternateSMSCs(imsi, resolvedSMSC) {
+			smscSource = smscSource + "_alt"
+			if altErr := trySend(alt); altErr == nil {
+				resolvedSMSC = alt
+				err = nil
+				break
+			}
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+
+	segments, _ := pdu.EncodeSubmit(phone, body, resolvedSMSC, 1)
+	segCount := max(1, len(segments))
+	summary := fmt.Sprintf("短信发送成功 (%d/%d 段, SMSC=%s [%s])", segCount, segCount, resolvedSMSC, smscSource)
+	s.logInfo(summary)
+	return summary, nil
+}
+
+func (s *SlotSession) runCommand(ctx context.Context, cmd model.DeviceCommand) {
+	if cmd.ID != "" {
+		s.queuedMu.Lock()
+		delete(s.queuedIDs, cmd.ID)
+		s.queuedMu.Unlock()
+	}
+	_, _ = s.store.UpdateCommandStatus(cmd.ID, model.TerminalCommandResultRequest{
+		DeviceID: s.deviceID,
+		Status:   "claimed",
+	})
+
+	s.opMu.Lock()
+	ok, result := s.executeCommandLocked(ctx, cmd)
+	s.opMu.Unlock()
+
+	status := "failed"
+	if ok {
+		status = "succeeded"
+	} else {
+		s.logWarn(fmt.Sprintf("命令 %s (%s) 失败: %s", cmd.ID, cmd.Type, result))
+	}
+
+	_, _ = s.store.CompleteCommand(cmd.ID, model.TerminalCommandResultRequest{
+		DeviceID: s.deviceID,
+		Status:   status,
+		Result:   result,
+	})
+	s.pushHeartbeat()
+}
+
+func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.DeviceCommand) (bool, string) {
+	strArg := func(key string) string {
+		if cmd.Payload == nil {
+			return ""
+		}
+		v, _ := cmd.Payload[key]
+		if sVal, ok := v.(string); ok {
+			return strings.TrimSpace(sVal)
+		}
+		return ""
+	}
+
+	switch cmd.Type {
+	case "send_sms":
+		phone := strArg("phone")
+		body := ""
+		if cmd.Payload != nil {
+			if rawBody, ok := cmd.Payload["body"].(string); ok {
+				body = rawBody
+			}
+		}
+		if phone == "" || strings.TrimSpace(body) == "" {
+			return false, "missing phone or body"
+		}
+		s.stateMu.RLock()
+		imsSender := s.imsSMSSender
+		s.stateMu.RUnlock()
+		if imsSender != nil {
+			if imsMsg, used, imsErr := imsSender(ctx, s.deviceID, phone, body, true); used {
+				if imsErr == nil {
+					s.logInfo(imsMsg)
+					return true, imsMsg
+				}
+				s.logWarn("Wi-Fi Calling 优先发信失败，回退蜂窝通道: " + imsErr.Error())
+			}
+		}
+		msg, err := s.sendSMSLocked(ctx, phone, body, strArg("smsc"))
+		if err != nil {
+			if imsSender != nil {
+				if imsMsg, used, imsErr := imsSender(ctx, s.deviceID, phone, body, false); used && imsErr == nil {
+					s.logInfo(imsMsg)
+					return true, imsMsg
+				}
+			}
+			return false, err.Error()
+		}
+		return true, msg
+
+	case "at_command":
+		atCmd := strArg("command")
+		if atCmd == "" {
+			atCmd = "AT"
+		}
+		upperCmd := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(atCmd), " ", ""))
+		if strings.HasPrefix(upperCmd, "AT+CLAC") && strings.Contains(strings.ToUpper(s.ModemModel()), "ML307") {
+			return false, "已拦截高危指令 AT+CLAC：ML307R (ASR1602) 固件执行 AT+CLAC 会触发底层死机锁死，请直接发送具体 AT 指令"
+		}
+		resp, err := s.wire.ExecAT(ctx, atCmd, 8*time.Second)
+		if err != nil {
+			return false, err.Error()
+		}
+		_, ok := hasCompleteATFinalResponse(resp)
+		return ok, strings.TrimSpace(resp)
+
+	case "query_signal":
+		resp, err := s.wire.ExecAT(ctx, "AT+CSQ", 3*time.Second)
+		if err != nil {
+			return false, err.Error()
+		}
+		s.refreshIdentityLocked(ctx)
+		_, ok := hasCompleteATFinalResponse(resp)
+		return ok, strings.TrimSpace(resp)
+
+	case "query_sim":
+		rPin, _ := s.wire.ExecAT(ctx, "AT+CPIN?", 3*time.Second)
+		rImsi, _ := s.wire.ExecAT(ctx, "AT+CIMI", 3*time.Second)
+		rIccid, _ := s.wire.ExecAT(ctx, "AT+MCCID", 3*time.Second)
+		rCsca, _ := s.wire.ExecAT(ctx, "AT+CSCA?", 3*time.Second)
+		s.refreshIdentityLocked(ctx)
+		combined := strings.TrimSpace(strings.Join([]string{
+			strings.TrimSpace(rPin),
+			strings.TrimSpace(rImsi),
+			strings.TrimSpace(rIccid),
+			strings.TrimSpace(rCsca),
+		}, "\n"))
+		_, ok := hasCompleteATFinalResponse(rPin)
+		return ok, combined
+
+	case "query_network":
+		r1, _ := s.wire.ExecAT(ctx, "AT+CEREG?", 3*time.Second)
+		r2, _ := s.wire.ExecAT(ctx, "AT+COPS?", 5*time.Second)
+		s.refreshIdentityLocked(ctx)
+		_, ok1 := hasCompleteATFinalResponse(r1)
+		_, ok2 := hasCompleteATFinalResponse(r2)
+		return ok1 && ok2, strings.TrimSpace(r1) + "\n" + strings.TrimSpace(r2)
+
+	case "query_status":
+		s.refreshIdentityLocked(ctx)
+		_ = s.syncEsimProfilesLocked(ctx)
+		s.scanStoredSMSLocked(ctx)
+		return true, "终端身份、信号、短信存储与 eSIM 状态已刷新"
+
+	case "ping":
+		host := strArg("host")
+		if host == "" {
+			host = "8.8.8.8"
+		}
+		if !isValidPingHost(host) {
+			return false, "invalid ping host: only hostname or IP characters are allowed"
+		}
+		summary, err := s.runDataKeepaliveLocked(ctx, host, "1KB")
+		if err != nil {
+			return false, err.Error()
+		}
+		return true, summary
+
+	case "data_keepalive":
+		host := strArg("host")
+		if host == "" {
+			host = "1.1.1.1"
+		}
+		if !isValidPingHost(host) {
+			return false, "invalid ping host: only hostname or IP characters are allowed"
+		}
+		mode := strArg("mode")
+		summary, err := s.runDataKeepaliveLocked(ctx, host, mode)
+		if err != nil {
+			return false, err.Error()
+		}
+		return true, summary
+
+	case "modem_hardreset":
+		if !s.probeAndInitLocked(ctx, true) {
+			return false, "模组硬重启后 AT 未响应"
+		}
+		s.refreshIdentityLocked(ctx)
+		_ = s.syncEsimProfilesLocked(ctx)
+		return true, "模组硬重启并重新初始化完成"
+
+	case "modem_airplane_toggle":
+		r1, err := s.wire.ExecAT(ctx, "AT+CFUN?", 3*time.Second)
+		if err != nil {
+			return false, err.Error()
+		}
+		targetCmd := "AT+CFUN=4"
+		if strings.Contains(r1, "+CFUN: 4") {
+			targetCmd = "AT+CFUN=1"
+		}
+		r2, err := s.wire.ExecAT(ctx, targetCmd, 6*time.Second)
+		if err != nil {
+			return false, err.Error()
+		}
+		if targetCmd == "AT+CFUN=1" {
+			s.configureSMSModeLocked(ctx)
+			s.refreshIdentityLocked(ctx)
+		}
+		_, ok := hasCompleteATFinalResponse(r2)
+		return ok, strings.TrimSpace(r1) + "\n" + strings.TrimSpace(r2)
+
+	case "esim_refresh_profiles":
+		if err := s.syncEsimProfilesLocked(ctx); err != nil {
+			return false, "Profile 刷新失败: " + err.Error()
+		}
+		s.refreshIdentityLocked(ctx)
+		return true, "profiles refreshed"
+
+	case "esim_enable_profile":
+		iccid := strArg("iccid")
+		if iccid == "" {
+			return false, "missing target iccid"
+		}
+		needsReset, err := s.esimClient.SwitchProfile(ctx, iccid)
+		if err != nil {
+			if strings.Contains(err.Error(), "不是禁用状态") && s.verifyProfileEnabledLocked(ctx, iccid) {
+				_ = s.syncEsimProfilesLocked(ctx)
+				s.configureSMSModeLocked(ctx)
+				s.refreshIdentityLocked(ctx)
+				return true, "profile already enabled and verified"
+			}
+			return false, "profile enable failed: " + err.Error()
+		}
+
+		time.Sleep(2 * time.Second)
+		if needsReset || !s.verifyProfileEnabledLocked(ctx, iccid) {
+			_ = s.probeAndInitLocked(ctx, true)
+			time.Sleep(1500 * time.Millisecond)
+			if !s.verifyProfileEnabledLocked(ctx, iccid) {
+				_ = s.syncEsimProfilesLocked(ctx)
+				return false, "profile switch accepted, but target profile is still not enabled after modem reset"
+			}
+		}
+
+		// Always re-apply PDU/CNMI mode and refresh CSCA/IMSI/operator after UICC refresh
+		s.configureSMSModeLocked(ctx)
+		_ = s.syncEsimProfilesLocked(ctx)
+		s.stateMu.Lock()
+		s.csca = ""
+		s.imsi = ""
+		s.detectedPhone = ""
+		s.operator = ""
+		s.stateMu.Unlock()
+		s.refreshIdentityLocked(ctx)
+		s.stateMu.RLock()
+		switchedHook := s.onProfileSwitched
+		newICCID := s.iccid
+		s.stateMu.RUnlock()
+		if switchedHook != nil {
+			go switchedHook(s.deviceID, newICCID)
+		}
+		return true, "profile enabled and verified"
+
+	case "esim_disable_profile":
+		iccid := strArg("iccid")
+		if iccid == "" {
+			return false, "missing target iccid"
+		}
+		needsReset, err := s.esimClient.DisableProfile(ctx, iccid)
+		if err != nil {
+			return false, "profile disable failed: " + err.Error()
+		}
+		if needsReset {
+			_ = s.probeAndInitLocked(ctx, true)
+		}
+		_ = s.syncEsimProfilesLocked(ctx)
+		s.refreshIdentityLocked(ctx)
+		return true, "profile disabled"
+
+	case "esim_delete_profile":
+		iccid := strArg("iccid")
+		if iccid == "" {
+			return false, "missing target iccid"
+		}
+		if err := s.esimClient.DeleteProfile(ctx, iccid); err != nil {
+			return false, "profile delete failed: " + err.Error()
+		}
+		_ = s.syncEsimProfilesLocked(ctx)
+		return true, "profile deleted"
+
+	default:
+		return false, "unsupported command type: " + cmd.Type
+	}
+}
+
+func (s *SlotSession) verifyProfileEnabledLocked(ctx context.Context, id string) bool {
+	profiles, err := s.esimClient.ListProfiles(ctx)
+	if err != nil {
+		return false
+	}
+	for _, p := range profiles {
+		if p.ICCID == id || p.AID == id {
+			return p.State == "enabled"
+		}
+	}
+	return false
+}
+
+func (s *SlotSession) logInfo(msg string) {
+	_ = s.store.StoreTerminalLogs(model.TerminalLogRequest{
+		DeviceID: s.deviceID,
+		Logs:     []model.LogInput{{Level: "info", Message: msg}},
+	})
+}
+
+func (s *SlotSession) logWarn(msg string) {
+	_ = s.store.StoreTerminalLogs(model.TerminalLogRequest{
+		DeviceID: s.deviceID,
+		Logs:     []model.LogInput{{Level: "warn", Message: msg}},
+	})
+}
+
+func firstNonEmptyText(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func (s *SlotSession) runDataKeepaliveLocked(ctx context.Context, primaryHost, mode string) (string, error) {
+	if !s.waitRegisteredLocked(ctx, 15*time.Second) {
+		return "", errors.New("模组当前未注册蜂窝数据网络 (AT+CEREG? 未就绪)")
+	}
+
+	s.refreshIdentityLocked(ctx)
+	s.stateMu.RLock()
+	imsi := s.imsi
+	hint := strings.TrimSpace(s.activeProfileHint + " " + s.operator)
+	s.stateMu.RUnlock()
+
+	// Ensure PDP data call (CID 1) is active; if we activate it ourselves, close it immediately after Ping.
+	mipResp, _ := s.wire.ExecAT(ctx, "AT+MIPCALL?", 2500*time.Millisecond)
+	pdpAlreadyUp := strings.Contains(mipResp, "+MIPCALL: 1,1") || (strings.Contains(mipResp, "+MIPCALL: 1,\"") && !strings.Contains(mipResp, "\"0.0.0.0\""))
+	if !pdpAlreadyUp {
+		if cgdResp, err := s.wire.ExecAT(ctx, "AT+CGDCONT?", 2*time.Second); err == nil {
+			if apn := inferCarrierAPN(imsi, hint); apn != "" && strings.Contains(cgdResp, `+CGDCONT: 1,"IP",""`) {
+				_, _ = s.wire.ExecAT(ctx, fmt.Sprintf(`AT+CGDCONT=1,"IP","%s"`, apn), 2500*time.Millisecond)
+			}
+		}
+		_, _ = s.wire.ExecAT(ctx, "AT+MIPCALL=1", 6*time.Second)
+		defer func() {
+			_, _ = s.wire.ExecAT(context.Background(), "AT+MIPCALL=0", 3*time.Second)
+		}()
+		waitDeadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(waitDeadline) {
+			r, _ := s.wire.ExecAT(ctx, "AT+MIPCALL?", 2*time.Second)
+			if strings.Contains(r, "+MIPCALL: 1,1") || (strings.Contains(r, "+MIPCALL: 1,\"") && !strings.Contains(r, "\"0.0.0.0\"")) {
+				pdpAlreadyUp = true
+				break
+			}
+			time.Sleep(800 * time.Millisecond)
+		}
+		if !pdpAlreadyUp {
+			return "", errors.New("蜂窝数据 PDP 激活失败 (AT+MIPCALL? 未分配 IP，请确认账户有余额且未关闭漫游数据)")
+		}
+	}
+
+	batches, countPerBatch, pktSize := 3, 10, 1024 // Default "60KB": ~61.6 KB bidirectional (~1.2p on giffgaff 20p/MB)
+	switch strings.ToUpper(strings.TrimSpace(mode)) {
+	case "1KB":
+		batches, countPerBatch, pktSize = 1, 2, 256
+	case "15KB":
+		batches, countPerBatch, pktSize = 1, 7, 1024
+	}
+
+	candidates := make([]string, 0, 4)
+	for _, h := range []string{strings.TrimSpace(primaryHost), "1.1.1.1", "8.8.8.8", "223.5.5.5"} {
+		if h == "" || !isValidPingHost(h) {
+			continue
+		}
+		dup := false
+		for _, existing := range candidates {
+			if strings.EqualFold(existing, h) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			candidates = append(candidates, h)
+		}
+	}
+
+	selectedHost := ""
+	totalSent := 0
+	totalRcvd := 0
+	var lastErr error
+
+	for _, cand := range candidates {
+		sent, rcvd, err := s.execMPINGBatchLocked(ctx, cand, countPerBatch, pktSize)
+		totalSent += sent
+		totalRcvd += rcvd
+		if err == nil && rcvd > 0 {
+			selectedHost = cand
+			break
+		}
+		lastErr = err
+	}
+	if selectedHost == "" {
+		if lastErr != nil {
+			return "", fmt.Errorf("蜂窝 Ping 探测未收到回包: %w", lastErr)
+		}
+		return "", errors.New("蜂窝 Ping 探测未收到任何回包 (请确认卡内有可用漫游余额)")
+	}
+
+	for b := 1; b < batches; b++ {
+		sent, rcvd, _ := s.execMPINGBatchLocked(ctx, selectedHost, countPerBatch, pktSize)
+		totalSent += sent
+		totalRcvd += rcvd
+	}
+
+	// Each IPv4 ICMP packet carries 20B IP header + 8B ICMP header + pktSize payload.
+	approxBytes := (totalSent + totalRcvd) * (pktSize + 28)
+	approxKB := float64(approxBytes) / 1024.0
+	summary := fmt.Sprintf("蜂窝流量 Ping 保活成功 (目标 %s, 收发 %d/%d 包, 消耗流量约 %.1f KB)", selectedHost, totalRcvd, totalSent, approxKB)
+	s.logInfo(summary)
+	return summary, nil
+}
+
+func (s *SlotSession) execMPINGBatchLocked(ctx context.Context, host string, count, pktSize int) (sent int, rcvd int, err error) {
+	for len(s.pingURCCh) > 0 {
+		<-s.pingURCCh
+	}
+	cmd := fmt.Sprintf(`AT+MPING="%s",5,%d,%d`, host, count, pktSize)
+	resp, execErr := s.wire.ExecAT(ctx, cmd, 8*time.Second)
+	if execErr != nil {
+		return 0, 0, execErr
+	}
+	if done, ok := hasCompleteATFinalResponse(resp); !done || !ok {
+		return 0, 0, errors.New(extractATErrorSummary(resp))
+	}
+
+	// Check if +MPING: "statistics",... or +MPINGSTAT:... already arrived inside the immediate response buffer
+	echoReplies := countMPINGEchoSuccess(resp)
+	if sSent, sRcvd, ok := parseMPINGStat(resp); ok {
+		if sSent <= 0 {
+			sSent = count
+		}
+		if sRcvd <= 0 && echoReplies > 0 {
+			sRcvd = echoReplies
+		}
+		if sRcvd <= 0 {
+			return sSent, 0, fmt.Errorf("目标 %s Ping 无回包 (0/%d)", host, sSent)
+		}
+		return sSent, sRcvd, nil
+	}
+
+	waitDur := time.Duration(count*6+4) * time.Second
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+
+	for {
+		select {
+		case line := <-s.pingURCCh:
+			if sSent, sRcvd, ok := parseMPINGStat(line); ok {
+				if sSent <= 0 {
+					sSent = count
+				}
+				if sRcvd <= 0 && echoReplies > 0 {
+					sRcvd = echoReplies
+				}
+				if sRcvd <= 0 {
+					return sSent, 0, fmt.Errorf("目标 %s Ping 无回包 (0/%d)", host, sSent)
+				}
+				return sSent, sRcvd, nil
+			}
+			if isMPINGEchoSuccess(line) {
+				echoReplies++
+			}
+		case <-ctx.Done():
+			return count, echoReplies, ctx.Err()
+		case <-timer.C:
+			if echoReplies > 0 {
+				return count, echoReplies, nil
+			}
+			return count, 0, fmt.Errorf("等待 %s Ping 回包超时", host)
+		}
+	}
+}
+
+func isMPINGEchoSuccess(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "+MPING:") {
+		return false
+	}
+	rest := strings.TrimSpace(trimmed[len("+MPING:"):])
+	parts := strings.Split(rest, ",")
+	if len(parts) < 3 {
+		return false
+	}
+	first := strings.Trim(strings.TrimSpace(parts[0]), `"`)
+	if strings.EqualFold(first, "statistics") {
+		return false
+	}
+	// ML307R: +MPING: 0,"1.1.1.1",1024,185,55  (result=0 means Echo Reply received)
+	if first == "0" && len(parts) >= 4 {
+		return true
+	}
+	// Alternate firmware: +MPING: "1.1.1.1",1024,185,55
+	if strings.HasPrefix(strings.TrimSpace(parts[0]), `"`) && len(parts) >= 3 {
+		return true
+	}
+	return false
+}
+
+func countMPINGEchoSuccess(text string) int {
+	n := 0
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		if isMPINGEchoSuccess(line) {
+			n++
+		}
+	}
+	return n
+}
+
+func parseMPINGStat(text string) (sent int, rcvd int, ok bool) {
+	for _, rawLine := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		// ML307R / ML307A native summary: +MPING: "statistics",<sent>,<lost>,<min_rtt>,<max_rtt>,<avg_rtt>
+		if strings.HasPrefix(line, "+MPING:") {
+			rest := strings.TrimSpace(line[len("+MPING:"):])
+			parts := strings.Split(rest, ",")
+			if len(parts) >= 3 && strings.EqualFold(strings.Trim(strings.TrimSpace(parts[0]), `"`), "statistics") {
+				sVal, err1 := strconv.Atoi(strings.TrimSpace(parts[1]))
+				lostVal, err2 := strconv.Atoi(strings.TrimSpace(parts[2]))
+				if err1 == nil && err2 == nil {
+					rVal := sVal - lostVal
+					if rVal < 0 {
+						rVal = 0
+					}
+					return sVal, rVal, true
+				}
+			}
+		}
+		// Legacy / alternate summary: +MPINGSTAT: <status>,<sent>,<rcvd>,<lost>[,<min>,<max>,<avg>]
+		if strings.HasPrefix(line, "+MPINGSTAT:") {
+			rest := strings.TrimSpace(line[len("+MPINGSTAT:"):])
+			parts := strings.Split(rest, ",")
+			if len(parts) >= 3 {
+				sVal, err1 := strconv.Atoi(strings.TrimSpace(parts[1]))
+				rVal, err2 := strconv.Atoi(strings.TrimSpace(parts[2]))
+				if err1 == nil && err2 == nil {
+					return sVal, rVal, true
+				}
+			}
+			if len(parts) == 1 && strings.TrimSpace(parts[0]) != "" && strings.TrimSpace(parts[0]) != "0" {
+				return 0, 0, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func inferCarrierAPN(imsi, hint string) string {
+	lower := strings.ToLower(hint)
+	digits := strings.TrimSpace(imsi)
+	switch {
+	case strings.Contains(lower, "giffgaff") || strings.HasPrefix(digits, "23410"):
+		return "giffgaff.com"
+	case strings.Contains(lower, "simyo") || strings.HasPrefix(digits, "20408"):
+		return "portalmmm.nl"
+	case strings.Contains(lower, "educom") || strings.Contains(lower, "drei") || strings.HasPrefix(digits, "23205") || strings.HasPrefix(digits, "23210"):
+		return "drei.at"
+	case strings.Contains(lower, "dito") || strings.HasPrefix(digits, "51566"):
+		return "internet.dito.ph"
+	default:
+		return "internet"
+	}
+}

@@ -1,37 +1,87 @@
-name: Build Arduino Firmware
+name: Full-Stack CI
 
 on:
   push:
-    paths:
-      - 'code/**'
+    branches:
+      - master
+      - main
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
+  go-api:
+    name: Go API Vet & Tests
     runs-on: ubuntu-latest
-    
+    defaults:
+      run:
+        working-directory: server/api
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v6
-    
-    - name: Setup Arduino CLI
-      uses: arduino/setup-arduino-cli@v2
-    
-    - name: Install ESP32 platform
-      run: |
-        arduino-cli config init
-        arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-        arduino-cli core update-index
-        arduino-cli core install esp32:esp32
-    
-    - name: Install dependencies
-      run: |
-        arduino-cli lib install "pdulib"
-        arduino-cli lib install "ReadyMail"
-    
-    - name: Compile firmware
-      run: |
-        # 默认分区（1.2MB APP）作为体积守卫：固件已移除 BLE（改 SoftAP 配网），
-        # 当前约 1.17MB；若未来膨胀导致默认分区编译失败，需评估代码体积而非放宽分区。
-        arduino-cli compile --fqbn esp32:esp32:esp32c3 ./code
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/api/go.mod
+          cache-dependency-path: server/api/go.sum
+
+      - name: Check gofmt
+        run: |
+          unformatted="$(gofmt -l ./cmd ./internal)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet & unit tests
+        run: |
+          go vet ./...
+          go test -race ./...
+
+  web-ui:
+    name: Web Console Typecheck & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server/web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: server/web/package-lock.json
+
+      - name: Install dependencies & build
+        run: |
+          npm ci
+          npm run build
+
+  esp32-firmware:
+    name: ESP32-C3 USB Bridge Firmware
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 platform
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.2.0
+
+      - name: Compile USB Dual-UART Bridge firmware
+        run: |
+          arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc ./code

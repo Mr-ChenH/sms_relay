@@ -1,0 +1,177 @@
+package modem
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// CellularCallEvent notifies listeners of AT cellular voice call state changes.
+type CellularCallEvent struct {
+	DeviceID     string
+	State        string // "ringing", "dialing", "active", "ended", "failed"
+	Direction    string // "incoming", "outgoing"
+	RemoteNumber string
+	Cause        string
+}
+
+func (s *SlotSession) DialCellular(ctx context.Context, number string) error {
+	clean := cleanDialString(number)
+	if clean == "" {
+		return errors.New("号码不能为空")
+	}
+	if !s.IsActive() {
+		return errors.New("模组插槽当前离线")
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	_, _ = s.wire.ExecAT(ctx, "AT+CLIP=1", 1500*time.Millisecond)
+	_, _ = s.wire.ExecAT(ctx, "AT+COLP=1", 1500*time.Millisecond)
+
+	resp, err := s.wire.ExecAT(ctx, fmt.Sprintf("ATD%s;", clean), 15*time.Second)
+	if err != nil {
+		return fmt.Errorf("蜂窝拨号失败: %w", err)
+	}
+	upper := strings.ToUpper(resp)
+	switch {
+	case strings.Contains(upper, "BUSY"):
+		return errors.New("对方忙线 (BUSY)")
+	case strings.Contains(upper, "NO ANSWER"):
+		return errors.New("无人接听 (NO ANSWER)")
+	case strings.Contains(upper, "NO CARRIER"):
+		return errors.New("呼叫被拒绝或模组不支持蜂窝语音 (NO CARRIER)")
+	}
+	if done, ok := hasCompleteATFinalResponse(resp); !done || !ok {
+		summary := extractATErrorSummary(resp)
+		if strings.Contains(strings.ToUpper(s.modemModel), "ML307R") {
+			return fmt.Errorf("当前 ML307R 数传模组不支持蜂窝基站语音 (%s)，请切换使用「Wi-Fi Calling」通道拨打", summary)
+		}
+		return fmt.Errorf("蜂窝拨号被模组拒绝: %s", summary)
+	}
+	return nil
+}
+
+func (s *SlotSession) AnswerCellular(ctx context.Context) error {
+	if !s.IsActive() {
+		return errors.New("模组插槽当前离线")
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	resp, err := s.wire.ExecAT(ctx, "ATA", 6*time.Second)
+	if err != nil {
+		return err
+	}
+	if done, ok := hasCompleteATFinalResponse(resp); !done || !ok {
+		return fmt.Errorf("接听失败: %s", extractATErrorSummary(resp))
+	}
+	return nil
+}
+
+func (s *SlotSession) HangupCellular(ctx context.Context) error {
+	if !s.IsActive() {
+		return nil
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if resp, err := s.wire.ExecAT(ctx, "AT+CHUP", 4*time.Second); err == nil {
+		if done, ok := hasCompleteATFinalResponse(resp); done && ok {
+			return nil
+		}
+	}
+	_, err := s.wire.ExecAT(ctx, "ATH", 4*time.Second)
+	return err
+}
+
+func (s *SlotSession) SendDTMFCellular(ctx context.Context, digits string) error {
+	if !s.IsActive() {
+		return errors.New("模组插槽当前离线")
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	for i := 0; i < len(digits); i++ {
+		ch := digits[i]
+		if !isValidDTMFChar(ch) {
+			continue
+		}
+		resp, err := s.wire.ExecAT(ctx, fmt.Sprintf(`AT+VTS="%c"`, ch), 3*time.Second)
+		if err != nil {
+			return err
+		}
+		if done, ok := hasCompleteATFinalResponse(resp); !done || !ok {
+			return fmt.Errorf("DTMF 发送失败: %s", extractATErrorSummary(resp))
+		}
+	}
+	return nil
+}
+
+func (s *SlotSession) SendUSSDCellular(ctx context.Context, code string, cancel bool) (text string, waitingReply bool, err error) {
+	if !s.IsActive() {
+		return "", false, errors.New("模组插槽当前离线")
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if cancel {
+		_, _ = s.wire.ExecAT(ctx, "AT+CUSD=2", 4*time.Second)
+		return "USSD 会话已结束", false, nil
+	}
+
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return "", false, errors.New("USSD 指令不能为空")
+	}
+
+	// Drain any stale USSD URC
+	select {
+	case <-s.ussdCh:
+	default:
+	}
+
+	cmd := fmt.Sprintf(`AT+CUSD=1,"%s",15`, strings.ReplaceAll(code, `"`, ""))
+	resp, execErr := s.wire.ExecAT(ctx, cmd, 8*time.Second)
+	if execErr != nil {
+		return "", false, execErr
+	}
+	if done, ok := hasCompleteATFinalResponse(resp); !done || !ok {
+		return "", false, fmt.Errorf("蜂窝 USSD 不受当前模组或网络支持 (%s)，建议开启 Wi-Fi Calling 后通过 IMS USSD 查询", extractATErrorSummary(resp))
+	}
+
+	// Check if +CUSD already arrived inline before OK
+	if msg, st, ok := parseCUSDPayload(resp); ok {
+		return msg, st == 1, nil
+	}
+
+	// Otherwise wait up to 20s for async +CUSD URC
+	timer := time.NewTimer(20 * time.Second)
+	defer timer.Stop()
+	select {
+	case line := <-s.ussdCh:
+		msg, st, _ := parseCUSDPayload(line)
+		if msg == "" {
+			msg = line
+		}
+		return msg, st == 1, nil
+	case <-ctx.Done():
+		return "", false, ctx.Err()
+	case <-timer.C:
+		return "", false, errors.New("等待运营商返回 +CUSD 响应超时")
+	}
+}
+
+func cleanDialString(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if (r >= '0' && r <= '9') || r == '+' || r == '*' || r == '#' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func isValidDTMFChar(c byte) bool {
+	return (c >= '0' && c <= '9') || c == '*' || c == '#' || (c >= 'A' && c <= 'D') || (c >= 'a' && c <= 'd')
+}

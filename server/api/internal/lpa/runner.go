@@ -18,8 +18,7 @@ import (
 )
 
 const (
-	defaultTimeout          = 10 * time.Minute
-	windowsUnsupportedError = "eSIM profile download is not supported on Windows; run the API on Linux or Docker"
+	defaultTimeout = 10 * time.Minute
 )
 
 type Runner struct {
@@ -90,22 +89,15 @@ func resolveBinary() string {
 }
 
 func (r *Runner) Available() error {
-	if err := platformSupportError(runtime.GOOS); err != nil {
-		return err
-	}
 	if r.transport == nil {
 		return errors.New("APDU transport is unavailable")
 	}
 	_, err := exec.LookPath(r.binary)
 	if err != nil {
+		if runtime.GOOS == "windows" {
+			return fmt.Errorf("未找到 lpac.exe（可将 Windows 版 lpac 放入 server/tools/lpac/lpac.exe 或设置 LPAC_PATH）：%w", err)
+		}
 		return fmt.Errorf("lpac executable not found (%s): %w", r.binary, err)
-	}
-	return nil
-}
-
-func platformSupportError(goos string) error {
-	if goos == "windows" {
-		return errors.New(windowsUnsupportedError)
 	}
 	return nil
 }
@@ -148,7 +140,7 @@ func (r *Runner) run(taskID, deviceID, activationCode, confirmationCode string) 
 		pathValue = binaryDirectory + string(os.PathListSeparator) + pathValue
 	}
 	cmd.Env = environmentWithOverrides(os.Environ(), map[string]string{
-		"PATH": pathValue, "LPAC_APDU": "stdio", "LPAC_HTTP": httpBackend(),
+		"PATH": pathValue, "LPAC_APDU": "stdio", "LPAC_HTTP": httpBackendForOS(runtime.GOOS),
 	})
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -174,6 +166,14 @@ func (r *Runner) run(taskID, deviceID, activationCode, confirmationCode string) 
 	lastProgress := 2
 	pipeError := ""
 	pipeFailed := false
+	apduConnected := false
+	defer func() {
+		if apduConnected && r.transport != nil {
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 4*time.Second)
+			_, _ = r.transport.Exchange(cleanCtx, deviceID, APDURequest{Func: "disconnect"})
+			cleanCancel()
+		}
+	}()
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 4096), 2*1024*1024)
 	for scanner.Scan() {
@@ -187,7 +187,13 @@ func (r *Runner) run(taskID, deviceID, activationCode, confirmationCode string) 
 			if json.Unmarshal(message.Payload, &request) != nil {
 				continue
 			}
+			if request.Func == "connect" {
+				apduConnected = true
+			}
 			response, exchangeErr := r.transport.Exchange(ctx, deviceID, request)
+			if request.Func == "disconnect" {
+				apduConnected = false
+			}
 			if exchangeErr != nil {
 				lastExchangeError = exchangeErr.Error()
 				response = APDUResponse{ECode: -1, Error: exchangeErr.Error()}
@@ -326,9 +332,12 @@ func environmentWithOverrides(base []string, overrides map[string]string) []stri
 	return result
 }
 
-func httpBackend() string {
+func httpBackendForOS(goos string) string {
 	if configured := strings.TrimSpace(os.Getenv("LPAC_HTTP")); configured != "" {
 		return configured
+	}
+	if goos == "windows" {
+		return "winhttp"
 	}
 	return "curl"
 }

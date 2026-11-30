@@ -1,62 +1,122 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { api } from '../api'
-import type { PublicConfig } from '../types'
+import { useToast } from '../composables/useToast'
+import type { BridgeStatus, PublicConfig } from '../types'
+import AppIcon from './AppIcon.vue'
+
+const emit = defineEmits<{
+  rescan: []
+}>()
+
+const { toastSuccess, toastWarn, toastError } = useToast()
 
 const publicConfig = ref<PublicConfig | null>(null)
-const configError = ref('')
+const bridges = ref<BridgeStatus[]>([])
+const rescanBusy = ref(false)
+const showWiring = ref(false)
 
-const fallbackHost = computed(() => window.location.hostname)
-const apiBaseUrl = computed(() => publicConfig.value?.apiBaseUrl || `http://${fallbackHost.value}:8080`)
-const serverHost = computed(() => {
-  const apiURL = apiBaseUrl.value
+function formatUptime(sec: number) {
+  if (!sec || sec <= 0) return '-'
+  if (sec < 60) return `${sec} 秒`
+  if (sec < 3600) return `${Math.floor(sec / 60)} 分钟`
+  const h = Math.floor(sec / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  return `${h} 小时 ${m} 分`
+}
+
+async function loadBridgeInfo() {
   try {
-    return new URL(apiURL).hostname
+    const [cfg, list] = await Promise.all([
+      api.get<PublicConfig>('/api/admin/public-config'),
+      api.get<BridgeStatus[]>('/api/admin/bridges')
+    ])
+    publicConfig.value = cfg
+    bridges.value = list || []
   } catch {
-    return fallbackHost.value
+    // non-fatal on initial load
   }
-})
-const hotspotName = 'SMSHub-XXXXXX'
-const provisioningUrl = 'http://192.168.4.1'
-const hubAddress = computed(() => serverHost.value)
-const usingLocalhost = computed(() => ['localhost', '127.0.0.1', '::1'].includes(serverHost.value))
+}
 
-onMounted(async () => {
+async function rescanPorts() {
+  if (rescanBusy.value) return
+  rescanBusy.value = true
   try {
-    publicConfig.value = await api.get<PublicConfig>('/api/admin/public-config')
+    bridges.value = await api.post<BridgeStatus[]>('/api/admin/bridges/rescan', {})
+    if (bridges.value.length > 0) {
+      toastSuccess(`串口扫描完成：发现 ${bridges.value.length} 台在线 USB 桥接器`)
+    } else {
+      toastWarn('未探测到 ESP32-C3 USB 透明桥，请检查数据线与端口占用')
+    }
+    emit('rescan')
   } catch (err) {
-    configError.value = err instanceof Error ? err.message : '无法读取服务端公开配置'
+    toastError(err instanceof Error ? err.message : '串口扫描失败')
+  } finally {
+    rescanBusy.value = false
   }
+}
+
+onMounted(() => {
+  void loadBridgeInfo()
 })
 </script>
 
 <template>
   <div class="card setup-guide">
-    <div class="card-head"><b>终端 SoftAP 接入配置</b><span class="status info">WiFi + MQTT</span></div>
-    <div class="setup-body">
-      <div>
-        <h2>配网入口</h2>
-        <dl class="setup-kv">
-          <dt>终端热点</dt><dd class="mono">{{ hotspotName }}</dd>
-          <dt>配网页地址</dt><dd class="mono">{{ provisioningUrl }}</dd>
-          <dt>服务器地址</dt><dd class="mono">{{ hubAddress }}</dd>
-          <dt>管理 API</dt><dd class="mono">{{ apiBaseUrl }}</dd>
-          <dt>MQTT 端口</dt><dd class="mono">1883</dd>
-        </dl>
+    <div class="setup-compact-bar">
+      <div class="setup-compact-info">
+        <span :class="['metric-icon', bridges.length > 0 ? 'is-ok' : 'is-muted']">
+          <AppIcon name="cpu" :size="16" />
+        </span>
+        <div>
+          <div class="toolbar">
+            <b>ESP32-C3 USB 多串口透明桥</b>
+            <span :class="['status', bridges.length > 0 ? 'ok' : 'gray']">
+              {{ bridges.length > 0 ? `已连接 ${bridges.length} 台` : '未检测到硬件桥' }}
+            </span>
+            <span class="slot-tag mono">策略 {{ publicConfig?.serialPorts || 'auto' }}</span>
+          </div>
+          <small v-if="bridges.length === 0">
+            将刷入 <code>2.0.0-usb-bridge</code> 固件的 ESP32-C3 接入电脑 USB 数据口即可自动上线双路模组插槽。
+          </small>
+        </div>
       </div>
-      <div>
-        <h2>配置步骤</h2>
-        <ol class="setup-steps">
-          <li>打开终端，在手机或电脑的 WiFi 列表中连接 <span class="mono">{{ hotspotName }}</span> 热点。</li>
-          <li>浏览器访问 <span class="mono">{{ provisioningUrl }}</span>，选择现场 WiFi 并输入密码。</li>
-          <li>在“SMS Hub 服务器地址”中填写 <span class="mono">{{ hubAddress }}</span>，保存后等待终端连接。</li>
-        </ol>
-        <div class="setup-code mono">热点：{{ hotspotName }}</div>
-        <div class="setup-code mono">SMS Hub：{{ hubAddress }}</div>
+
+      <div class="toolbar">
+        <button class="btn small" type="button" @click="showWiring = !showWiring">
+          {{ showWiring ? '收起接线图' : '双槽接线图' }}
+        </button>
+        <button class="btn small primary" type="button" :disabled="rescanBusy" @click="rescanPorts">
+          <AppIcon name="refresh" :size="13" :class="{ 'is-spinning': rescanBusy }" />
+          <span>{{ rescanBusy ? '扫描中...' : '重新扫描串口' }}</span>
+        </button>
       </div>
     </div>
-    <div v-if="usingLocalhost" class="setup-note danger-note">当前公开配置仍指向 localhost，请在服务端设置 SMS_HUB_PUBLIC_BASE_URL 为 ESP32 可访问的服务器 IP。</div>
-    <div v-else-if="configError" class="setup-note danger-note">{{ configError }}</div>
-    <div v-else class="setup-note">终端现场配置使用 SoftAP 网页。保存成功并连接 WiFi 后热点会自动关闭；连接失败时热点会保持开启，可返回配网页重新配置。</div>
+
+    <div v-if="bridges.length > 0" class="bridge-cards-grid">
+      <div v-for="b in bridges" :key="b.port" class="bridge-card">
+        <div class="bridge-card-head">
+          <div>
+            <span class="status ok">{{ b.port }}</span>
+            <b class="mono">{{ b.bridgeId }}</b>
+          </div>
+          <small class="mono">{{ b.firmware }}</small>
+        </div>
+        <div class="bridge-card-stats">
+          <div><span>活跃模组插槽</span><b>{{ b.activeSlots }} / {{ b.slots }} 路</b></div>
+          <div><span>桥接空闲内存</span><b>{{ b.freeHeapKb }} KB</b></div>
+          <div><span>桥接运行时长</span><b>{{ formatUptime(b.uptimeSec) }}</b></div>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="showWiring" class="setup-wiring-drawer">
+      <b>双硬件 UART 接线速查（115200 8N1，ESP32-C3 与模组必须共地）</b>
+      <ol class="setup-steps">
+        <li><b>插槽 1（UART1，兼容旧接线）</b>：<code class="mono">GPIO3 → RX</code>，<code class="mono">GPIO4 ← TX</code>，<code class="mono">GPIO5 → EN</code></li>
+        <li><b>插槽 2（UART0，扩展第 2 块模组）</b>：<code class="mono">GPIO6 → RX</code>，<code class="mono">GPIO7 ← TX</code>，<code class="mono">GPIO10 → EN</code></li>
+        <li><b>多路供电提示</b>：空插槽自动忽略；双模组或多块桥接板请配合带独立 5V 供电的 USB Hub。</li>
+      </ol>
+    </div>
   </div>
 </template>

@@ -1,7 +1,13 @@
 api*.log
 web.log
-data/*.db
-data/*.db-*
+data/*
+!data/.gitkeep
+apprise/attach/*
+!apprise/attach/.gitkeep
+apprise/config/*
+!apprise/config/.gitkeep
+apprise/plugin/*
+!apprise/plugin/.gitkeep
 web/node_modules/
 web/dist/
 web/tsconfig.tsbuildinfo

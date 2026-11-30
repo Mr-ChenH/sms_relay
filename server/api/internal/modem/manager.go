@@ -1,0 +1,415 @@
+package modem
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"sms-forwarding/server/api/internal/lpa"
+	"sms-forwarding/server/api/internal/model"
+	"sms-forwarding/server/api/internal/serialmux"
+)
+
+type Config struct {
+	SerialPorts string // "", "auto", "none", or comma-separated e.g. "COM4,COM5" or "/dev/ttyACM0"
+	BaudRate    int
+}
+
+type managedBridge struct {
+	portName string
+	bridge   *serialmux.Bridge
+	slots    []*SlotSession
+}
+
+// Manager discovers USB ESP32-C3 Dual-UART Bridges, manages SlotSessions,
+// dispatches device commands, and implements lpa.Transport.
+type Manager struct {
+	store      StoreBackend
+	cfg        Config
+	openPortFn func(name string, baud int) (io.ReadWriteCloser, error)
+	listPortFn func() ([]string, error)
+
+	mu                sync.RWMutex
+	bridges           map[string]*managedBridge // keyed by OS portName
+	sessions          map[string]*SlotSession   // keyed by terminal DeviceID (e.g. "c3-xxx-slot1")
+	probing           map[string]struct{}
+	rescanCh          chan struct{}
+	onCellularCall    func(CellularCallEvent)
+	imsSMSSender      func(ctx context.Context, deviceID, phone, body string, preferIMS bool) (string, bool, error)
+	onProfileSwitched func(deviceID, iccid string)
+}
+
+func NewManager(store StoreBackend, cfg Config) *Manager {
+	if cfg.BaudRate <= 0 {
+		cfg.BaudRate = serialmux.DefaultBaudRate
+	}
+	return &Manager{
+		store:      store,
+		cfg:        cfg,
+		openPortFn: serialmux.OpenPort,
+		listPortFn: serialmux.ListPorts,
+		bridges:    make(map[string]*managedBridge),
+		sessions:   make(map[string]*SlotSession),
+		probing:    make(map[string]struct{}),
+		rescanCh:   make(chan struct{}, 1),
+	}
+}
+
+func (m *Manager) Enabled() bool {
+	mode := strings.ToLower(strings.TrimSpace(m.cfg.SerialPorts))
+	return mode != "none" && mode != "off" && mode != "false"
+}
+
+func (m *Manager) Start(ctx context.Context) {
+	if !m.Enabled() {
+		log.Printf("serial bridge discovery disabled (SMS_HUB_SERIAL_PORTS=%s)", m.cfg.SerialPorts)
+		return
+	}
+	go func() {
+		m.scanOnce(ctx)
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		ticks := 0
+		for {
+			select {
+			case <-ctx.Done():
+				m.closeAll()
+				return
+			case <-m.rescanCh:
+				m.scanOnce(ctx)
+			case <-ticker.C:
+				ticks++
+				m.scanOnce(ctx)
+				if ticks%2 == 0 {
+					m.quickProbeInactiveSlots(ctx)
+				}
+			}
+		}
+	}()
+}
+
+func (m *Manager) quickProbeInactiveSlots(ctx context.Context) {
+	m.mu.RLock()
+	var inactive []*SlotSession
+	for _, mb := range m.bridges {
+		for _, ss := range mb.slots {
+			if !ss.IsActive() {
+				inactive = append(inactive, ss)
+			}
+		}
+	}
+	m.mu.RUnlock()
+
+	for _, ss := range inactive {
+		if ss.TryQuickStart(ctx) {
+			m.mu.Lock()
+			m.sessions[ss.DeviceID()] = ss
+			m.mu.Unlock()
+		}
+	}
+}
+
+// Rescan triggers an immediate serial port scan and also re-probes any unpopulated slots on connected bridges.
+func (m *Manager) Rescan(ctx context.Context) []model.BridgeStatus {
+	if !m.Enabled() {
+		return nil
+	}
+	m.mu.RLock()
+	var inactive []*SlotSession
+	for _, mb := range m.bridges {
+		for _, ss := range mb.slots {
+			if !ss.IsActive() {
+				inactive = append(inactive, ss)
+			}
+		}
+	}
+	m.mu.RUnlock()
+
+	for _, ss := range inactive {
+		if ss.Start(ctx) {
+			m.mu.Lock()
+			m.sessions[ss.DeviceID()] = ss
+			m.mu.Unlock()
+		}
+	}
+
+	m.scanOnce(ctx)
+	return m.Bridges()
+}
+
+func (m *Manager) Bridges() []model.BridgeStatus {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]model.BridgeStatus, 0, len(m.bridges))
+	for _, mb := range m.bridges {
+		info := mb.bridge.Info()
+		activeSlots := 0
+		var slotIDs []string
+		for _, s := range mb.slots {
+			if s.IsActive() {
+				activeSlots++
+				slotIDs = append(slotIDs, s.DeviceID())
+			}
+		}
+		out = append(out, model.BridgeStatus{
+			Port:        mb.portName,
+			BridgeID:    info.BridgeID,
+			Firmware:    info.Firmware,
+			Slots:       info.Slots,
+			ActiveSlots: activeSlots,
+			DeviceIDs:   slotIDs,
+			FreeHeapKB:  int(info.FreeHeap / 1024),
+			UptimeSec:   int64(info.UptimeMs / 1000),
+		})
+	}
+	return out
+}
+
+// DispatchCommand satisfies Store.SetCommandCreatedHook.
+func (m *Manager) DispatchCommand(command model.DeviceCommand, device model.Device) {
+	m.mu.RLock()
+	session := m.sessions[device.DeviceID]
+	m.mu.RUnlock()
+	if session == nil || !session.IsActive() {
+		return
+	}
+	session.EnqueueCommand(command)
+}
+
+// Exchange implements lpa.Transport directly over the target slot's USB mux session.
+func (m *Manager) Exchange(ctx context.Context, deviceID string, request lpa.APDURequest) (lpa.APDUResponse, error) {
+	session := m.FindSession(deviceID)
+	if session == nil || !session.IsActive() {
+		return lpa.APDUResponse{}, errors.New("目标终端未通过 USB 桥接在线")
+	}
+	return session.ExchangeAPDU(ctx, request)
+}
+
+// FindSession looks up an active SlotSession by either terminal DeviceID ("c3-...-slot1")
+// or database Device record ID ("dev-100").
+func (m *Manager) FindSession(deviceOrRecordID string) *SlotSession {
+	key := strings.TrimSpace(deviceOrRecordID)
+	if key == "" {
+		return nil
+	}
+	m.mu.RLock()
+	if s, ok := m.sessions[key]; ok && s.IsActive() {
+		m.mu.RUnlock()
+		return s
+	}
+	m.mu.RUnlock()
+
+	if finder, ok := m.store.(interface {
+		FindDevice(id string) (model.Device, bool)
+	}); ok {
+		if dev, exists := finder.FindDevice(key); exists && dev.DeviceID != "" {
+			m.mu.RLock()
+			s := m.sessions[dev.DeviceID]
+			m.mu.RUnlock()
+			if s != nil && s.IsActive() {
+				return s
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Manager) allBridgeSlotsLocked() []*SlotSession {
+	seen := make(map[*SlotSession]struct{})
+	var out []*SlotSession
+	for _, mb := range m.bridges {
+		for _, s := range mb.slots {
+			if _, ok := seen[s]; !ok {
+				seen[s] = struct{}{}
+				out = append(out, s)
+			}
+		}
+	}
+	for _, s := range m.sessions {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (m *Manager) SetCellularCallHandler(fn func(CellularCallEvent)) {
+	m.mu.Lock()
+	m.onCellularCall = fn
+	sessions := m.allBridgeSlotsLocked()
+	m.mu.Unlock()
+	for _, s := range sessions {
+		s.SetCellularCallHandler(fn)
+	}
+}
+
+func (m *Manager) SetIMSSMSSender(fn func(ctx context.Context, deviceID, phone, body string, preferIMS bool) (string, bool, error)) {
+	m.mu.Lock()
+	m.imsSMSSender = fn
+	sessions := m.allBridgeSlotsLocked()
+	m.mu.Unlock()
+	for _, s := range sessions {
+		s.SetIMSSMSSender(fn)
+	}
+}
+
+func (m *Manager) SetProfileSwitchedHandler(fn func(deviceID, iccid string)) {
+	m.mu.Lock()
+	m.onProfileSwitched = fn
+	sessions := m.allBridgeSlotsLocked()
+	m.mu.Unlock()
+	for _, s := range sessions {
+		s.SetProfileSwitchedHandler(fn)
+	}
+}
+
+// AttachReadWriteCloser connects an already-opened stream (used in unit/integration tests or custom transports).
+func (m *Manager) AttachReadWriteCloser(ctx context.Context, portName string, rwc io.ReadWriteCloser) error {
+	return m.attachPort(ctx, portName, rwc)
+}
+
+func (m *Manager) candidatePorts() []string {
+	spec := strings.TrimSpace(m.cfg.SerialPorts)
+	if spec == "" || strings.EqualFold(spec, "auto") {
+		ports, err := m.listPortFn()
+		if err != nil {
+			return nil
+		}
+		return ports
+	}
+	parts := strings.Split(spec, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func (m *Manager) scanOnce(ctx context.Context) {
+	for _, portName := range m.candidatePorts() {
+		m.mu.Lock()
+		_, connected := m.bridges[portName]
+		_, inFlight := m.probing[portName]
+		if connected || inFlight {
+			m.mu.Unlock()
+			continue
+		}
+		m.probing[portName] = struct{}{}
+		m.mu.Unlock()
+
+		go func(p string) {
+			defer func() {
+				m.mu.Lock()
+				delete(m.probing, p)
+				m.mu.Unlock()
+			}()
+			rwc, err := m.openPortFn(p, m.cfg.BaudRate)
+			if err != nil {
+				return
+			}
+			if err := m.attachPort(ctx, p, rwc); err != nil {
+				_ = rwc.Close()
+			}
+		}(portName)
+	}
+}
+
+func (m *Manager) attachPort(ctx context.Context, portName string, rwc io.ReadWriteCloser) error {
+	handshakeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	bridge, err := serialmux.ConnectBridge(handshakeCtx, portName, rwc)
+	cancel()
+	if err != nil {
+		return err
+	}
+
+	info := bridge.Info()
+	log.Printf("usb bridge connected port=%s bridgeId=%s fw=%s slots=%d", portName, info.BridgeID, info.Firmware, info.Slots)
+
+	s0 := NewSlotSession(bridge, bridge.Slot(serialmux.ChannelSlot0), 1, m.store)
+	s1 := NewSlotSession(bridge, bridge.Slot(serialmux.ChannelSlot1), 2, m.store)
+	m.mu.RLock()
+	callFn := m.onCellularCall
+	smsFn := m.imsSMSSender
+	profFn := m.onProfileSwitched
+	m.mu.RUnlock()
+	for _, ss := range []*SlotSession{s0, s1} {
+		if callFn != nil {
+			ss.SetCellularCallHandler(callFn)
+		}
+		if smsFn != nil {
+			ss.SetIMSSMSSender(smsFn)
+		}
+		if profFn != nil {
+			ss.SetProfileSwitchedHandler(profFn)
+		}
+	}
+	slots := []*SlotSession{s0, s1}
+
+	mb := &managedBridge{
+		portName: portName,
+		bridge:   bridge,
+		slots:    slots,
+	}
+
+	m.mu.Lock()
+	m.bridges[portName] = mb
+	m.mu.Unlock()
+
+	// Probe both hardware UART slots concurrently so startup is fast
+	var wg sync.WaitGroup
+	for _, slot := range slots {
+		wg.Add(1)
+		go func(ss *SlotSession) {
+			defer wg.Done()
+			if ss.Start(ctx) {
+				m.mu.Lock()
+				m.sessions[ss.DeviceID()] = ss
+				m.mu.Unlock()
+			}
+		}(slot)
+	}
+	wg.Wait()
+
+	// Clean up automatically when USB cable is unplugged or bridge disconnects
+	go func() {
+		select {
+		case <-bridge.Done():
+		case <-ctx.Done():
+		}
+		for _, ss := range slots {
+			ss.Stop()
+			m.mu.Lock()
+			if m.sessions[ss.DeviceID()] == ss {
+				delete(m.sessions, ss.DeviceID())
+			}
+			m.mu.Unlock()
+		}
+		m.mu.Lock()
+		if m.bridges[portName] == mb {
+			delete(m.bridges, portName)
+		}
+		m.mu.Unlock()
+		log.Printf("usb bridge disconnected port=%s bridgeId=%s", portName, info.BridgeID)
+	}()
+
+	return nil
+}
+
+func (m *Manager) closeAll() {
+	m.mu.RLock()
+	var bridges []*serialmux.Bridge
+	for _, mb := range m.bridges {
+		bridges = append(bridges, mb.bridge)
+	}
+	m.mu.RUnlock()
+	for _, b := range bridges {
+		_ = b.Close()
+	}
+}

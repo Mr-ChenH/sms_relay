@@ -1,0 +1,689 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import AppIcon from '../components/AppIcon.vue'
+import DeviceSlotBar from '../components/DeviceSlotBar.vue'
+import type { CallRecord, Device, USSDResponse, VoWiFiConfig, VoWiFiStateSnapshot } from '../types'
+import type { AudioBridgeStatus } from '../utils/callAudio'
+import { formatTime, shortDeviceName, statusClass } from '../utils/ui'
+
+const selectedDeviceId = defineModel<string>('selectedDeviceId', { required: true })
+const dialNumber = defineModel<string>('dialNumber', { required: true })
+const dialChannel = defineModel<'auto' | 'vowifi' | 'cellular'>('dialChannel', { required: true })
+
+const props = defineProps<{
+  devices: Device[]
+  vowifiConfigs: VoWiFiConfig[]
+  vowifiStates: VoWiFiStateSnapshot[]
+  calls: CallRecord[]
+  activeCall: CallRecord | null
+  audioStatus: AudioBridgeStatus
+  dialBusy: boolean
+  vowifiBusy: boolean
+  ussdBusy: boolean
+  ussdResponse: USSDResponse | null
+}>()
+
+const emit = defineEmits<{
+  dial: []
+  answer: [callId: string]
+  hangup: [callId: string]
+  toggleMute: [callId: string, muted: boolean]
+  keypadPress: [key: string]
+  deleteCall: [callId: string]
+  saveVoWiFi: [config: VoWiFiConfig]
+  connectVoWiFi: [deviceId: string]
+  disconnectVoWiFi: [deviceId: string]
+  sendUssd: [code: string, reply: boolean, cancel: boolean]
+  jumpSms: [deviceId: string, phone: string]
+}>()
+
+const keypadRows = [
+  [
+    { digit: '1', sub: 'VOICEMAIL' },
+    { digit: '2', sub: 'ABC' },
+    { digit: '3', sub: 'DEF' }
+  ],
+  [
+    { digit: '4', sub: 'GHI' },
+    { digit: '5', sub: 'JKL' },
+    { digit: '6', sub: 'MNO' }
+  ],
+  [
+    { digit: '7', sub: 'PQRS' },
+    { digit: '8', sub: 'TUV' },
+    { digit: '9', sub: 'WXYZ' }
+  ],
+  [
+    { digit: '*', sub: '' },
+    { digit: '0', sub: '+' },
+    { digit: '#', sub: '' }
+  ]
+]
+
+const rightTab = ref<'history' | 'vowifi' | 'ussd'>('vowifi')
+const ussdInput = ref('*100#')
+const callFilterDevice = ref<'current' | 'all'>('current')
+
+const currentDevice = computed(() => props.devices.find((d) => d.id === selectedDeviceId.value) ?? props.devices[0] ?? null)
+const currentState = computed<VoWiFiStateSnapshot | null>(
+  () => props.vowifiStates.find((s) => s.deviceId === currentDevice.value?.id) ?? null
+)
+const isML307R = computed(() => (currentDevice.value?.hardwareModel || '').toUpperCase().includes('ML307R'))
+
+const configForm = ref<VoWiFiConfig>({
+  deviceId: '',
+  enabled: false,
+  autoSmsOverIms: true,
+  imei: '',
+  epdg: '',
+  proxyUrl: '',
+  ikePort: 0,
+  transport: '',
+  sipPort: 0,
+  homeDomain: '',
+  privateIdentity: '',
+  publicIdentity: '',
+  userAgent: '',
+  geolocationCountry: ''
+})
+
+watch(
+  [() => currentDevice.value?.id, () => props.vowifiConfigs],
+  ([devId]) => {
+    if (!devId) return
+    const existing = props.vowifiConfigs.find((c) => c.deviceId === devId)
+    if (existing) {
+      configForm.value = {
+        deviceId: devId,
+        enabled: existing.enabled,
+        autoSmsOverIms: existing.autoSmsOverIms,
+        imei: existing.imei || '',
+        epdg: existing.epdg || '',
+        proxyUrl: existing.proxyUrl || '',
+        ikePort: existing.ikePort || 0,
+        transport: existing.transport || '',
+        sipPort: existing.sipPort || 0,
+        homeDomain: existing.homeDomain || '',
+        privateIdentity: existing.privateIdentity || '',
+        publicIdentity: existing.publicIdentity || '',
+        userAgent: existing.userAgent || '',
+        geolocationCountry: existing.geolocationCountry || ''
+      }
+    } else {
+      configForm.value = {
+        deviceId: devId,
+        enabled: false,
+        autoSmsOverIms: true,
+        imei: '',
+        epdg: '',
+        proxyUrl: '',
+        ikePort: 0,
+        transport: '',
+        sipPort: 0,
+        homeDomain: '',
+        privateIdentity: '',
+        publicIdentity: '',
+        userAgent: '',
+        geolocationCountry: ''
+      }
+    }
+  },
+  { immediate: true, deep: true }
+)
+
+const filteredCalls = computed(() => {
+  if (callFilterDevice.value === 'all' || !currentDevice.value) return props.calls
+  return props.calls.filter((c) => c.deviceId === currentDevice.value?.id)
+})
+
+function vowifiStatusLabel(status?: string): string {
+  const map: Record<string, string> = {
+    idle: '未连接',
+    connecting: '正在建立隧道',
+    authenticating: 'SIM 鉴权中',
+    registered: 'IMS 已注册',
+    reconnecting: '断线重连中',
+    action_required: '需登记 E911 地址',
+    failed: '连接失败',
+    offline: '终端离线',
+    closed: '已关闭'
+  }
+  return map[status || 'idle'] || status || '未连接'
+}
+
+const liveActiveElapsedSec = ref(0)
+let callTicker: number | null = null
+
+watch(
+  () => (props.activeCall ? `${props.activeCall.id}:${props.activeCall.state}:${props.activeCall.durationSec}` : ''),
+  () => {
+    liveActiveElapsedSec.value = props.activeCall?.durationSec || 0
+    if (props.activeCall?.state === 'active') {
+      if (callTicker === null) {
+        callTicker = window.setInterval(() => {
+          liveActiveElapsedSec.value += 1
+        }, 1000)
+      }
+    } else if (callTicker !== null) {
+      window.clearInterval(callTicker)
+      callTicker = null
+    }
+  },
+  { immediate: true }
+)
+
+onBeforeUnmount(() => {
+  if (callTicker !== null) {
+    window.clearInterval(callTicker)
+    callTicker = null
+  }
+})
+
+function callStateLabel(call: CallRecord): string {
+  const sec = props.activeCall?.id === call.id && call.state === 'active' ? liveActiveElapsedSec.value : call.durationSec
+  const map: Record<string, string> = {
+    dialing: '正在发起呼叫...',
+    ringing: call.direction === 'incoming' ? '来电振铃中...' : '对方正在振铃...',
+    early_media: '早期媒体已接通',
+    answering: '正在接听...',
+    active: `通话中 · ${formatDuration(sec)}`,
+    ending: '正在挂断...',
+    ended: call.durationSec > 0 ? `已通话 ${formatDuration(call.durationSec)}` : '已挂断',
+    missed: '未接来电',
+    failed: '呼叫失败'
+  }
+  return map[call.state] || call.state
+}
+
+function formatDuration(sec: number): string {
+  const s = Math.max(0, Math.floor(sec || 0))
+  const mm = String(Math.floor(s / 60)).padStart(2, '0')
+  const ss = String(s % 60).padStart(2, '0')
+  return `${mm}:${ss}`
+}
+
+function backspaceDial() {
+  dialNumber.value = dialNumber.value.slice(0, -1)
+}
+
+function appendPlus() {
+  if (!dialNumber.value.startsWith('+')) {
+    dialNumber.value = `+${dialNumber.value}`
+  }
+}
+
+function redial(call: CallRecord) {
+  selectedDeviceId.value = call.deviceId
+  dialNumber.value = call.remoteNumber
+  if (call.channel === 'vowifi' || call.channel === 'cellular') {
+    dialChannel.value = call.channel
+  }
+}
+
+function generatePhoneImei() {
+  const seed = currentDevice.value?.deviceId || 'smshub'
+  let hash = 2166136261
+  for (let i = 0; i < seed.length; i++) {
+    hash ^= seed.charCodeAt(i)
+    hash = Math.imul(hash, 16777619) >>> 0
+  }
+  let base = '35391811' // Samsung Galaxy S23 VoWiFi-certified TAC
+  while (base.length < 14) {
+    hash = (Math.imul(hash, 1664525) + 1013904223) >>> 0
+    base += String(hash % 10)
+  }
+  let sum = 0
+  for (let i = 0; i < 14; i++) {
+    let d = Number(base[i])
+    if (i % 2 === 1) {
+      d *= 2
+      if (d > 9) d -= 9
+    }
+    sum += d
+  }
+  configForm.value.imei = `${base}${(10 - (sum % 10)) % 10}`
+}
+
+function submitSaveConfig() {
+  if (!currentDevice.value) return
+  emit('saveVoWiFi', {
+    ...configForm.value,
+    deviceId: currentDevice.value.id,
+    ikePort: Number(configForm.value.ikePort || 0),
+    sipPort: Number(configForm.value.sipPort || 0)
+  })
+}
+
+function triggerQuickUssd(code: string) {
+  ussdInput.value = code
+  emit('sendUssd', code, false, false)
+}
+
+function submitUssd() {
+  const text = ussdInput.value.trim()
+  if (!text) return
+  const isReply = Boolean(props.ussdResponse?.waitingReply && !text.startsWith('*') && !text.startsWith('#'))
+  emit('sendUssd', text, isReply, false)
+  if (isReply) {
+    ussdInput.value = ''
+  }
+}
+</script>
+
+<template>
+  <section class="page dialer-page">
+    <div class="page-head">
+      <div>
+        <h1>电话与 Wi-Fi Calling</h1>
+        <p>使用浏览器双向实时语音拨打接听 3GPP VoWiFi 电话、发送分机 DTMF 与交互式查询运营商 USSD。</p>
+      </div>
+      <div v-if="currentDevice" class="toolbar">
+        <span :class="['status', statusClass(currentState?.status || 'idle')]">
+          VoWiFi · {{ vowifiStatusLabel(currentState?.status) }}
+        </span>
+        <button
+          v-if="!currentState?.active"
+          class="btn primary"
+          type="button"
+          :disabled="vowifiBusy || currentDevice.status !== 'online'"
+          :title="currentDevice.status !== 'online' ? '需模组在线以读取 SIM 卡 EAP-AKA 鉴权参数' : '建立 IPSec 隧道并注册 IMS'"
+          @click="emit('connectVoWiFi', currentDevice.id)"
+        >
+          <AppIcon name="wifi" :size="15" />
+          <span>{{ vowifiBusy ? '握手中...' : '连接 Wi-Fi Calling' }}</span>
+        </button>
+        <button
+          v-else
+          class="btn"
+          type="button"
+          :disabled="vowifiBusy"
+          @click="emit('disconnectVoWiFi', currentDevice.id)"
+        >
+          断开 Wi-Fi Calling
+        </button>
+      </div>
+    </div>
+
+    <div v-if="devices.length === 0" class="card empty">
+      <b>暂无已识别模组终端</b>
+      <small>请先连接 ESP32-C3 USB 透明桥，识别到 SIM/eSIM 后即可启用 Wi-Fi Calling 与拨号。</small>
+    </div>
+
+    <template v-else>
+      <DeviceSlotBar v-model:selected-device-id="selectedDeviceId" :devices="devices" />
+
+      <div class="dialer-workspace top-gap">
+        <!-- Left Column: Telephone Dialer & In-Call Control -->
+        <section class="card dialer-pad-card">
+          <div class="card-head">
+            <div>
+              <b>电话拨号盘</b>
+              <small>{{ activeCall ? '通话中按键将实时发送 DTMF 分机音' : '支持输入国际区号（如 +44 / +1 / +86）' }}</small>
+            </div>
+          </div>
+
+          <div class="dialer-body">
+            <!-- Active Call Control Box -->
+            <div v-if="activeCall" :class="['incall-box', `is-${activeCall.state}`]">
+              <div class="incall-top">
+                <div class="toolbar">
+                  <span :class="['status', activeCall.channel === 'vowifi' ? 'info' : 'gray']">
+                    {{ activeCall.channel === 'vowifi' ? 'Wi-Fi Calling' : '蜂窝直拨' }}
+                  </span>
+                  <span v-if="activeCall.codec" class="status ok">{{ activeCall.codec }}</span>
+                  <span class="status warn">{{ activeCall.direction === 'incoming' ? '↙ 来电' : '↗ 呼出' }}</span>
+                </div>
+                <b class="mono incall-timer">{{ callStateLabel(activeCall) }}</b>
+              </div>
+
+              <div class="incall-number mono">{{ activeCall.remoteNumber }}</div>
+
+              <div v-if="activeCall.channel === 'vowifi'" class="incall-audio-bar">
+                <span>
+                  {{ audioStatus.connected ? '双向语音流已建立' : '正在准备语音通道...' }}
+                  <template v-if="audioStatus.micActive"> · {{ activeCall.muted ? '已静音' : '麦克风采集中' }}</template>
+                </span>
+                <div class="mic-meter" title="麦克风实时音量">
+                  <i :style="{ width: `${activeCall.muted ? 0 : audioStatus.micLevel}%` }"></i>
+                </div>
+              </div>
+              <div v-if="audioStatus.error" class="incall-audio-warn">{{ audioStatus.error }}</div>
+
+              <div class="incall-actions">
+                <template v-if="activeCall.direction === 'incoming' && activeCall.state === 'ringing'">
+                  <button class="btn call-answer-btn" type="button" @click="emit('answer', activeCall.id)">接听来电</button>
+                  <button class="btn danger" type="button" @click="emit('hangup', activeCall.id)">拒接</button>
+                </template>
+                <template v-else>
+                  <button
+                    class="btn"
+                    type="button"
+                    @click="emit('toggleMute', activeCall.id, !activeCall.muted)"
+                  >
+                    {{ activeCall.muted ? '取消静音' : '静音麦克风' }}
+                  </button>
+                  <button class="btn danger" type="button" @click="emit('hangup', activeCall.id)">挂断通话</button>
+                </template>
+              </div>
+            </div>
+
+            <!-- Channel Picker -->
+            <div class="dialer-channel-group">
+              <label>呼叫通道</label>
+              <div class="filter-pills">
+                <button :class="['pill-btn', { active: dialChannel === 'auto' }]" type="button" @click="dialChannel = 'auto'">
+                  智能优选
+                </button>
+                <button :class="['pill-btn', { active: dialChannel === 'vowifi' }]" type="button" @click="dialChannel = 'vowifi'">
+                  Wi-Fi Calling (IMS)
+                </button>
+                <button :class="['pill-btn', { active: dialChannel === 'cellular' }]" type="button" @click="dialChannel = 'cellular'">
+                  蜂窝直拨 (ATD)
+                </button>
+              </div>
+              <small v-if="isML307R && !currentState?.active" class="dialer-ml307-hint">
+                当前插槽为 <b>ML307R</b> 数传模组（无蜂窝基站语音硬件），连接右侧 <b>Wi-Fi Calling</b> 后即可正常语音通话。
+              </small>
+            </div>
+
+            <!-- Number Screen -->
+            <div class="dialer-screen">
+              <input
+                v-model="dialNumber"
+                class="dialer-input mono"
+                placeholder="输入电话号码，如 +447900000000"
+                @keydown.enter.prevent="!activeCall && emit('dial')"
+              />
+              <button v-if="!dialNumber" class="btn small" type="button" title="插入国际区号 +" @click="appendPlus">+</button>
+              <button v-if="dialNumber" class="btn small" type="button" title="退格" @click="backspaceDial">⌫</button>
+              <button v-if="dialNumber" class="btn small" type="button" title="清空" @click="dialNumber = ''">清空</button>
+            </div>
+
+            <!-- 12-Key Keypad -->
+            <div class="dialer-keypad">
+              <template v-for="(row, rIdx) in keypadRows" :key="rIdx">
+                <button
+                  v-for="item in row"
+                  :key="item.digit"
+                  class="keypad-btn"
+                  type="button"
+                  @click="emit('keypadPress', item.digit)"
+                >
+                  <b>{{ item.digit }}</b>
+                  <small>{{ item.sub || '\u00A0' }}</small>
+                </button>
+              </template>
+            </div>
+
+            <!-- Primary Call CTA -->
+            <div class="dialer-cta-row">
+              <button
+                v-if="!activeCall"
+                class="btn call-dial-btn"
+                type="button"
+                :disabled="dialBusy || !dialNumber.trim() || currentDevice?.status !== 'online'"
+                @click="emit('dial')"
+              >
+                <AppIcon name="phone" :size="16" />
+                <span>{{ dialBusy ? '正在呼叫...' : '发起语音呼叫' }}</span>
+              </button>
+              <button
+                v-else
+                class="btn danger call-dial-btn"
+                type="button"
+                @click="emit('hangup', activeCall.id)"
+              >
+                结束当前通话
+              </button>
+              <button
+                class="btn"
+                type="button"
+                :disabled="!dialNumber.trim() || !currentDevice"
+                @click="currentDevice && emit('jumpSms', currentDevice.id, dialNumber.trim())"
+              >
+                <AppIcon name="send" :size="14" />
+                <span>发短信</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Right Column: Clean Segmented Tabs (VoWiFi Engine / USSD / Call Log) -->
+        <section class="card dialer-right-card">
+          <div class="card-head dialer-tabs-head">
+            <div class="subnav-pills">
+              <button :class="['subnav-pill', { active: rightTab === 'vowifi' }]" type="button" @click="rightTab = 'vowifi'">
+                Wi-Fi Calling 引擎
+              </button>
+              <button :class="['subnav-pill', { active: rightTab === 'ussd' }]" type="button" @click="rightTab = 'ussd'">
+                USSD 查询台
+              </button>
+              <button :class="['subnav-pill', { active: rightTab === 'history' }]" type="button" @click="rightTab = 'history'">
+                通话记录 ({{ calls.length }})
+              </button>
+            </div>
+          </div>
+
+          <!-- Tab 1: VoWiFi Engine -->
+          <div v-if="rightTab === 'vowifi'" class="vowifi-body">
+            <div class="vowifi-pipeline">
+              <div :class="['vowifi-stage', { 'is-done': currentState?.active || ['authenticating', 'registered'].includes(currentState?.status || '') }]">
+                <span>1</span>
+                <div><b>SIM EAP-AKA</b><small>串口 APDU 双向鉴权</small></div>
+              </div>
+              <div :class="['vowifi-stage', { 'is-done': Boolean(currentState?.innerIp) }]">
+                <span>2</span>
+                <div><b>IPSec ePDG</b><small>加密内网隧道建立</small></div>
+              </div>
+              <div :class="['vowifi-stage', { 'is-done': currentState?.status === 'registered' }]">
+                <span>3</span>
+                <div><b>IMS SIP 注册</b><small>语音与短信就绪</small></div>
+              </div>
+            </div>
+
+            <div class="vowifi-telemetry">
+              <div>
+                <span>SIM PLMN / IMSI</span>
+                <b class="mono">{{ currentState?.mccMnc || '-' }} · {{ currentState?.imsi || currentDevice?.imsi || '-' }}</b>
+              </div>
+              <div>
+                <span>终端 IMEI</span>
+                <b class="mono">{{ currentState?.imei || currentDevice?.imei || '自动读取' }}</b>
+              </div>
+              <div>
+                <span>ePDG 网关</span>
+                <b class="mono">{{ currentState?.epdg || '按 MCC/MNC 自动推导' }}</b>
+              </div>
+              <div>
+                <span>隧道内网 IP / P-CSCF</span>
+                <b class="mono">{{ currentState?.innerIp ? `${currentState.innerIp} → ${currentState.pcscfIp || '-'}` : '未建立隧道' }}</b>
+              </div>
+            </div>
+
+            <div v-if="currentState?.actionUrl" class="alert warn-alert">
+              <b>运营商要求先登记紧急联络地址 (E911 Websheet)</b>
+              <div class="top-gap">
+                <a class="btn small primary" :href="currentState.actionUrl" target="_blank" rel="noopener noreferrer">
+                  打开运营商地址登记页面 ↗
+                </a>
+              </div>
+            </div>
+
+            <div v-if="currentState?.lastError" class="alert danger vowifi-err-box">
+              {{ currentState.lastError }}
+            </div>
+
+            <form class="vowifi-form" @submit.prevent="submitSaveConfig">
+              <label class="checkbox-row">
+                <input v-model="configForm.enabled" type="checkbox" />
+                启用当前插槽 Wi-Fi Calling（服务启动或切卡后自动建立隧道）
+              </label>
+              <label class="checkbox-row">
+                <input v-model="configForm.autoSmsOverIms" type="checkbox" />
+                优先走 Wi-Fi Calling 发送短信（未勾选时仅在蜂窝发信失败时自动回退）
+              </label>
+
+              <div class="form-grid-2">
+                <div class="form-section">
+                  <label>外层 SOCKS5 UDP 代理（跨区卡推荐）</label>
+                  <input
+                    v-model="configForm.proxyUrl"
+                    class="field mono"
+                    placeholder="如 socks5://127.0.0.1:7890（归属国支持 UDP 节点）"
+                  />
+                </div>
+                <div class="form-section">
+                  <label>IKEv2 握手端口</label>
+                  <select v-model.number="configForm.ikePort" class="field">
+                    <option :value="0">标准 UDP 500 → 4500</option>
+                    <option :value="4500">直走 UDP 4500 (NAT-T 穿透)</option>
+                  </select>
+                </div>
+              </div>
+
+              <details class="vowifi-advanced">
+                <summary>高级网络与 IMS 参数覆盖（自定义 ePDG / 手机 IMEI / 国家码）</summary>
+                <div class="form-grid-2 top-gap">
+                  <div class="form-section">
+                    <label>自定义 ePDG 域名或 IP</label>
+                    <input v-model="configForm.epdg" class="field mono" placeholder="留空按 MCC/MNC 自动推导" />
+                  </div>
+                  <div class="form-section">
+                    <div class="toolbar" style="justify-content: space-between; min-height: 20px">
+                      <label style="margin: 0">覆盖终端 IMEI（15 位）</label>
+                      <button class="btn-link" type="button" @click="generatePhoneImei">生成手机认证 IMEI</button>
+                    </div>
+                    <input v-model="configForm.imei" class="field mono" :placeholder="currentDevice?.imei || '留空默认使用模组真实 IMEI'" />
+                  </div>
+                  <div class="form-section">
+                    <label>SIP 传输协议</label>
+                    <select v-model="configForm.transport" class="field">
+                      <option value="">自动（推荐 TCP）</option>
+                      <option value="tcp">TCP</option>
+                      <option value="udp">UDP</option>
+                    </select>
+                  </div>
+                  <div class="form-section">
+                    <label>地理位置国家码（2 字母）</label>
+                    <input v-model="configForm.geolocationCountry" class="field mono" maxlength="2" placeholder="如 GB / US / HK" />
+                  </div>
+                  <div class="form-section">
+                    <label>IMS Home Domain（可选）</label>
+                    <input v-model="configForm.homeDomain" class="field mono" placeholder="留空自动生成 ims.mncXXX..." />
+                  </div>
+                  <div class="form-section">
+                    <label>SIP User-Agent（可选）</label>
+                    <input v-model="configForm.userAgent" class="field mono" placeholder="留空使用默认认证 UA" />
+                  </div>
+                </div>
+              </details>
+
+              <div class="toolbar vowifi-submit-bar">
+                <button class="btn primary" type="submit" :disabled="vowifiBusy">保存配置</button>
+                <button
+                  class="btn"
+                  type="button"
+                  :disabled="vowifiBusy || currentDevice?.status !== 'online'"
+                  :title="currentDevice?.status !== 'online' ? '需模组在线后才可发起握手' : ''"
+                  @click="currentDevice && emit('connectVoWiFi', currentDevice.id)"
+                >
+                  {{ currentState?.active ? '重新握手注册' : '立即连接测试' }}
+                </button>
+                <small v-if="currentDevice?.status !== 'online'" class="muted">插槽上线后可发起隧道测试</small>
+              </div>
+            </form>
+          </div>
+
+          <!-- Tab 2: USSD Console -->
+          <div v-else-if="rightTab === 'ussd'" class="ussd-body">
+            <div class="toolbar" style="justify-content: space-between">
+              <div class="filter-pills">
+                <button class="pill-btn" type="button" :disabled="ussdBusy || currentDevice?.status !== 'online'" @click="triggerQuickUssd('*100#')">*100# 查余额</button>
+                <button class="pill-btn" type="button" :disabled="ussdBusy || currentDevice?.status !== 'online'" @click="triggerQuickUssd('*#100#')">*#100# 本机号</button>
+                <button class="pill-btn" type="button" :disabled="ussdBusy || currentDevice?.status !== 'online'" @click="triggerQuickUssd('*185#')">*185# DITO</button>
+                <button class="pill-btn" type="button" :disabled="ussdBusy || currentDevice?.status !== 'online'" @click="triggerQuickUssd('*111#')">*111# 服务菜单</button>
+                <button class="pill-btn" type="button" :disabled="ussdBusy || currentDevice?.status !== 'online'" @click="triggerQuickUssd('#123#')">#123# 账单</button>
+              </div>
+              <span v-if="ussdResponse?.waitingReply" class="status warn">等待菜单回复</span>
+            </div>
+
+            <form class="ussd-input-row" @submit.prevent="submitUssd">
+              <input
+                v-model="ussdInput"
+                class="field mono"
+                :placeholder="ussdResponse?.waitingReply ? '输入菜单序号回复（例如 1）...' : '输入 USSD 代码，如 *100#'"
+              />
+              <button class="btn primary" type="submit" :disabled="ussdBusy || !ussdInput.trim() || currentDevice?.status !== 'online'">
+                {{ ussdBusy ? '查询中...' : ussdResponse?.waitingReply ? '发送回复' : '发送指令' }}
+              </button>
+              <button
+                v-if="ussdResponse?.waitingReply"
+                class="btn"
+                type="button"
+                :disabled="ussdBusy"
+                @click="emit('sendUssd', '', false, true)"
+              >
+                结束会话
+              </button>
+            </form>
+
+            <pre class="ussd-output mono">{{ ussdResponse ? `[${ussdResponse.channel.toUpperCase()}] ${ussdResponse.text}` : '选择上方快捷指令或输入 *代码# 实时查询运营商菜单返回内容。\n\n提示：当 Wi-Fi Calling 已注册时优先通过 IMS USSD 传输；否则自动走蜂窝 AT+CUSD 通道（需模组在线）。' }}</pre>
+          </div>
+
+          <!-- Tab 3: Call History -->
+          <div v-else class="call-history-body">
+            <div class="call-history-toolbar">
+              <div class="filter-pills">
+                <button :class="['pill-btn', { active: callFilterDevice === 'current' }]" type="button" @click="callFilterDevice = 'current'">
+                  当前插槽 ({{ calls.filter((c) => c.deviceId === currentDevice?.id).length }})
+                </button>
+                <button :class="['pill-btn', { active: callFilterDevice === 'all' }]" type="button" @click="callFilterDevice = 'all'">
+                  全部终端 ({{ calls.length }})
+                </button>
+              </div>
+            </div>
+
+            <div v-if="filteredCalls.length > 0" class="feed-list">
+              <article v-for="call in filteredCalls" :key="call.id" class="call-row">
+                <div class="feed-row-top">
+                  <div class="feed-sender-group">
+                    <span :class="['status', call.direction === 'incoming' ? 'info' : 'gray']">
+                      {{ call.direction === 'incoming' ? '↙ 来电' : '↗ 呼出' }}
+                    </span>
+                    <b class="mono">{{ call.remoteNumber }}</b>
+                    <span :class="['status', statusClass(call.state)]">{{ callStateLabel(call) }}</span>
+                  </div>
+                  <time class="feed-time">{{ formatTime(call.startedAt) }}</time>
+                </div>
+
+                <div class="feed-row-bottom">
+                  <small>
+                    {{ shortDeviceName(call.deviceName, 18) }} · {{ call.channel === 'vowifi' ? 'Wi-Fi Calling' : '蜂窝直拨' }}
+                    <template v-if="call.cause"> · {{ call.cause }}</template>
+                  </small>
+                  <div class="toolbar">
+                    <button class="btn small primary" type="button" @click="redial(call)">回拨</button>
+                    <button class="btn small" type="button" @click="emit('jumpSms', call.deviceId, call.remoteNumber)">发信</button>
+                    <button
+                      v-if="['ended', 'missed', 'failed'].includes(call.state)"
+                      class="btn small ghost-danger"
+                      type="button"
+                      @click="emit('deleteCall', call.id)"
+                    >
+                      删除
+                    </button>
+                  </div>
+                </div>
+              </article>
+            </div>
+            <div v-else class="call-empty-fill">
+              <span class="metric-icon is-info"><AppIcon name="phone" :size="20" /></span>
+              <b>暂无通话记录</b>
+              <p>连接 Wi-Fi Calling 或在支持语音的蜂窝模组上线后，即可使用左侧拨号盘呼出或接听来电。</p>
+            </div>
+          </div>
+        </section>
+      </div>
+    </template>
+  </section>
+</template>

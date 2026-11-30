@@ -16,7 +16,7 @@ func TestNotifyAllowsSlowUpstreamWithinConfiguredTimeout(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClient("")
+	client := NewClient()
 	result := client.NotifyAt(context.Background(), server.URL, 250*time.Millisecond, Message{Key: "test", Body: "hello"})
 	if !result.OK || result.StatusCode != http.StatusOK {
 		t.Fatalf("NotifyAt() = %+v", result)
@@ -30,7 +30,7 @@ func TestNotifyStopsAtConfiguredTimeout(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClient("")
+	client := NewClient()
 	result := client.NotifyAt(context.Background(), server.URL, 30*time.Millisecond, Message{Key: "test", Body: "hello"})
 	if result.OK || result.Message == "" {
 		t.Fatalf("NotifyAt() = %+v, want timeout failure", result)
@@ -54,7 +54,7 @@ func TestNotifyOpenILinkAtUsesAppriseEndpointAndBasicAuth(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClient("")
+	client := NewClient()
 	result := client.NotifyOpenILinkAt(context.Background(), server.URL, time.Second, Message{
 		Key: "app-token", Recipient: "user@im.wechat", Title: "SMS from 10086", Body: "hello", Type: "info",
 	})
@@ -87,7 +87,7 @@ func TestUpdateOpenILinkToolsAt(t *testing.T) {
 	}))
 	defer server.Close()
 
-	result := NewClient("").UpdateOpenILinkToolsAt(context.Background(), server.URL, time.Second, "app-token", []OpenILinkTool{{
+	result := NewClient().UpdateOpenILinkToolsAt(context.Background(), server.URL, time.Second, "app-token", []OpenILinkTool{{
 		Name: "send_sms", Command: "send_sms", Description: "send",
 	}})
 	if !result.OK || result.StatusCode != http.StatusOK {
@@ -96,7 +96,7 @@ func TestUpdateOpenILinkToolsAt(t *testing.T) {
 }
 
 func TestNotifyOpenILinkAtRequiresToken(t *testing.T) {
-	result := NewClient("").NotifyOpenILinkAt(context.Background(), "http://example.test", time.Second, Message{Body: "hello"})
+	result := NewClient().NotifyOpenILinkAt(context.Background(), "http://example.test", time.Second, Message{Body: "hello"})
 	if result.OK || result.Message != "OpeniLink app token is required" {
 		t.Fatalf("NotifyOpenILinkAt() = %+v", result)
 	}

@@ -70,13 +70,11 @@ log "Running image smoke tests"
 docker volume create "$VOLUME" >/dev/null
 docker run -d --name "$CONTAINER" \
   -p 127.0.0.1::8080 \
-  -p 127.0.0.1::1883 \
   -v "$VOLUME:/data" \
   "$IMAGE:latest" >/dev/null
 
 http_port="$(docker port "$CONTAINER" 8080/tcp | head -n 1 | awk -F: '{print $NF}')"
-mqtt_port="$(docker port "$CONTAINER" 1883/tcp | head -n 1 | awk -F: '{print $NF}')"
-[[ -n "$http_port" && -n "$mqtt_port" ]] || fail "failed to resolve published smoke-test ports"
+[[ -n "$http_port" ]] || fail "failed to resolve published smoke-test port"
 
 healthy=0
 for _ in $(seq 1 30); do
@@ -93,7 +91,6 @@ done
 
 curl -fsS -o /dev/null "http://127.0.0.1:$http_port/"
 curl -fsS -o /dev/null "http://127.0.0.1:$http_port/devices"
-timeout 3 bash -c "</dev/tcp/127.0.0.1/$mqtt_port" || fail "MQTT port is not reachable"
 docker exec "$CONTAINER" sh -c \
   'test "$(awk "/^Uid:/ {print \$2}" /proc/1/status)" = 10001 && test "$(stat -c %u /data/smshub.db)" = 10001 && test -x /usr/local/bin/lpac'
 if docker exec "$CONTAINER" ldd /usr/local/bin/lpac | grep -q 'not found'; then

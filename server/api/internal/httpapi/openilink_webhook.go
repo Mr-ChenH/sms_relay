@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,10 +31,8 @@ type openILinkCachedReply struct {
 }
 
 type openILinkEnvelope struct {
-	V              int            `json:"v"`
 	Type           string         `json:"type"`
 	Challenge      string         `json:"challenge"`
-	TraceID        string         `json:"trace_id"`
 	InstallationID string         `json:"installation_id"`
 	Event          openILinkEvent `json:"event"`
 }
@@ -119,16 +118,34 @@ func (s *Server) openILinkWebhook(w http.ResponseWriter, r *http.Request) {
 	cacheKey := envelope.InstallationID + ":" + eventID
 
 	s.openILinkMu.Lock()
-	defer s.openILinkMu.Unlock()
 	s.pruneOpenILinkReplyCacheLocked(time.Now())
 	if cached, ok := s.openILinkReplies[cacheKey]; ok {
+		s.openILinkMu.Unlock()
 		writeOpenILinkBytes(w, cached.status, cached.body)
 		return
 	}
+	s.openILinkMu.Unlock()
 
 	reply := s.executeOpenILinkCommand(service, command, cacheKey)
 	responseBody, _ := json.Marshal(map[string]string{"reply": reply})
+
+	s.openILinkMu.Lock()
+	if len(s.openILinkReplies) >= 4096 {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, v := range s.openILinkReplies {
+			if oldestKey == "" || v.createdAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = v.createdAt
+			}
+		}
+		if oldestKey != "" {
+			delete(s.openILinkReplies, oldestKey)
+		}
+	}
 	s.openILinkReplies[cacheKey] = openILinkCachedReply{status: http.StatusOK, body: responseBody, createdAt: time.Now()}
+	s.openILinkMu.Unlock()
+
 	writeOpenILinkBytes(w, http.StatusOK, responseBody)
 }
 
@@ -168,7 +185,7 @@ func (s *Server) authorizeOpenILinkWebhook(r *http.Request, body []byte, install
 			continue
 		}
 		signatureMatched = true
-		if !containsExact(service.OpenILinkInstallationIDs, installationID) {
+		if !slices.Contains(service.OpenILinkInstallationIDs, installationID) {
 			continue
 		}
 		return service, nil
@@ -183,7 +200,7 @@ func (s *Server) executeOpenILinkCommand(service model.AppriseService, command o
 	if command.Command == "help" {
 		return openILinkHelp(service.OpenILinkCapabilities, command)
 	}
-	if !containsExact(service.OpenILinkCapabilities, command.Command) {
+	if !slices.Contains(service.OpenILinkCapabilities, command.Command) {
 		return fmt.Sprintf("SMS Hub 未启用功能 %s。", command.Command)
 	}
 
@@ -333,7 +350,7 @@ func openILinkToolDefinition(name string) (notify.OpenILinkTool, bool) {
 func openILinkHelp(capabilities []string, command openILinkCommand) string {
 	requested := strings.ToLower(strings.TrimPrefix(firstOpenILinkArg(command, "command", 0), "/"))
 	if requested != "" {
-		if requested != "help" && !containsExact(capabilities, requested) {
+		if requested != "help" && !slices.Contains(capabilities, requested) {
 			return fmt.Sprintf("命令 /%s 未启用或不存在。使用 /help 查看可用命令。", requested)
 		}
 		tool, ok := openILinkToolDefinition(requested)
@@ -436,8 +453,6 @@ func formatOpenILinkDevices(devices []model.Device) string {
 		fmt.Fprintf(&reply, "\n\n%d. %s [%s]\nID：%s\n号码：%s\n运营商：%s", i+1, openILinkValue(device.Name, device.DeviceID), openILinkStatusLabel(device.Status), device.ID, openILinkValue(device.PhoneNumber), openILinkValue(device.Operator))
 		if device.CellularRSSI < 0 {
 			fmt.Fprintf(&reply, "\n蜂窝信号：%d dBm", device.CellularRSSI)
-		} else if device.RSSI < 0 {
-			fmt.Fprintf(&reply, "\nWi-Fi 信号：%d dBm", device.RSSI)
 		}
 		if !device.LastSeenAt.IsZero() {
 			fmt.Fprintf(&reply, "\n最后在线：%s", openILinkTime(device.LastSeenAt))
@@ -546,27 +561,6 @@ func openILinkStatusLabel(status string) string {
 		return label
 	}
 	return openILinkValue(status)
-}
-
-func marshalOpenILinkReply(value interface{}) string {
-	body, err := json.Marshal(value)
-	if err != nil {
-		return "SMS Hub 无法生成结果。"
-	}
-	const maxReplyBytes = 12000
-	if len(body) > maxReplyBytes {
-		return string(body[:maxReplyBytes]) + "\n[结果过长，已截断]"
-	}
-	return string(body)
-}
-
-func containsExact(values []string, wanted string) bool {
-	for _, value := range values {
-		if value == wanted {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Server) pruneOpenILinkReplyCacheLocked(now time.Time) {
