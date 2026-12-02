@@ -15,6 +15,9 @@
 #define SLOT1_RX_PIN 7
 #define SLOT1_EN_PIN 10
 
+// 底板 MODEM_5V 掉电检测引脚（R11=10k 接 MODEM_5V，R12=10k 接 GND；裸线未接时内部上拉保持高电平自动兼容）
+#define MODEM_PWR_SENSE_PIN 1
+
 #ifndef LED_BUILTIN
 #define LED_BUILTIN 8
 #endif
@@ -52,6 +55,14 @@ static const uint8_t MUX_TYPE_ERROR           = 0xFF;
 static const uint8_t POWER_ACTION_OFF   = 0;
 static const uint8_t POWER_ACTION_ON    = 1;
 static const uint8_t POWER_ACTION_RESET = 2;
+static const uint8_t POWER_ACTION_PARK  = 3;  // 空槽/无响应槽物理归零，不标记为手动关机
+
+// 电源控制回执状态码（MUX_TYPE_SLOT_POWER_ACK payload[2]）
+static const uint8_t POWER_STATUS_OK       = 0;
+static const uint8_t POWER_STATUS_INVALID  = 1;
+static const uint8_t POWER_STATUS_NO_RAIL  = 2;
+static const uint8_t POWER_STATUS_SLOT_OFF = 3;  // 槽位处于手动关机态，拒绝自动复位拉起
+static const uint8_t POWER_STATUS_NVS_FAIL = 4;  // 当前动作已执行，但 NVS 跨重启持久化失败
 
 // 校验宿主机发往桥接器的帧头合法性，防止噪声伪造超大长度吞噬后续真实帧
 static inline bool muxIsValidHostHeader(uint8_t channel, uint8_t type, uint16_t length) {

@@ -22,12 +22,13 @@ const (
 )
 
 type Runner struct {
-	transport Transport
-	updater   TaskUpdater
-	binary    string
-	timeout   time.Duration
-	mu        sync.Mutex
-	active    map[string]struct{}
+	transport   Transport
+	updater     TaskUpdater
+	binary      string
+	autoResolve bool
+	timeout     time.Duration
+	mu          sync.Mutex
+	active      map[string]struct{}
 }
 
 type stdioMessage struct {
@@ -47,7 +48,7 @@ type progressPayload struct {
 }
 
 func NewRunner(transport Transport, updater TaskUpdater) *Runner {
-	return &Runner{transport: transport, updater: updater, binary: resolveBinary(), timeout: defaultTimeout, active: make(map[string]struct{})}
+	return &Runner{transport: transport, updater: updater, binary: resolveBinary(), autoResolve: true, timeout: defaultTimeout, active: make(map[string]struct{})}
 }
 
 func resolveBinary() string {
@@ -88,16 +89,30 @@ func resolveBinary() string {
 	return binaryName
 }
 
+func (r *Runner) currentBinary() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.autoResolve {
+		if r.binary == "" {
+			r.binary = resolveBinary()
+		} else if _, err := exec.LookPath(r.binary); err != nil {
+			r.binary = resolveBinary()
+		}
+	}
+	return r.binary
+}
+
 func (r *Runner) Available() error {
 	if r.transport == nil {
 		return errors.New("APDU transport is unavailable")
 	}
-	_, err := exec.LookPath(r.binary)
+	bin := r.currentBinary()
+	_, err := exec.LookPath(bin)
 	if err != nil {
 		if runtime.GOOS == "windows" {
 			return fmt.Errorf("未找到 lpac.exe（可将 Windows 版 lpac 放入 server/tools/lpac/lpac.exe 或设置 LPAC_PATH）：%w", err)
 		}
-		return fmt.Errorf("lpac executable not found (%s): %w", r.binary, err)
+		return fmt.Errorf("lpac executable not found (%s): %w", bin, err)
 	}
 	return nil
 }
@@ -133,14 +148,15 @@ func (r *Runner) run(taskID, deviceID, activationCode, confirmationCode string) 
 	if strings.TrimSpace(confirmationCode) != "" {
 		args = append(args, "-c", strings.TrimSpace(confirmationCode))
 	}
-	cmd := exec.CommandContext(ctx, r.binary, args...)
+	bin := r.currentBinary()
+	cmd := exec.CommandContext(ctx, bin, args...)
 	pathValue := os.Getenv("PATH")
-	binaryDirectory := filepath.Dir(r.binary)
+	binaryDirectory := filepath.Dir(bin)
 	if binaryDirectory != "." && binaryDirectory != "" {
 		pathValue = binaryDirectory + string(os.PathListSeparator) + pathValue
 	}
 	cmd.Env = environmentWithOverrides(os.Environ(), map[string]string{
-		"PATH": pathValue, "LPAC_APDU": "stdio", "LPAC_HTTP": httpBackendForOS(runtime.GOOS),
+		"PATH": pathValue, "LPAC_APDU": "stdio", "LPAC_HTTP": httpBackendForBinary(runtime.GOOS, bin),
 	})
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -340,6 +356,21 @@ func httpBackendForOS(goos string) string {
 		return "winhttp"
 	}
 	return "curl"
+}
+
+func httpBackendForBinary(goos, binaryPath string) string {
+	if configured := strings.TrimSpace(os.Getenv("LPAC_HTTP")); configured != "" {
+		return configured
+	}
+	if goos == "windows" && binaryPath != "" {
+		dir := filepath.Dir(binaryPath)
+		if dir != "" && dir != "." {
+			if info, err := os.Stat(filepath.Join(dir, "libcurl.dll")); err == nil && !info.IsDir() {
+				return "curl"
+			}
+		}
+	}
+	return httpBackendForOS(goos)
 }
 
 func taskProgress(message string) (string, int) {

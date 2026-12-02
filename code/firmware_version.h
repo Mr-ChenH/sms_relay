@@ -1,3 +1,3 @@
 #pragma once
 
-#define SMSHUB_FIRMWARE_VERSION "2.1.0-usb-bridge"
+#define SMSHUB_FIRMWARE_VERSION "2.2.4-usb-bridge"

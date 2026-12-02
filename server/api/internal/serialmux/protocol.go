@@ -29,7 +29,16 @@ const (
 	TypeUARTData      uint8 = 0x10
 	TypeError         uint8 = 0xFF
 
+	PowerOff   uint8 = 0
+	PowerOn    uint8 = 1
 	PowerReset uint8 = 2
+	PowerPark  uint8 = 3
+
+	PowerStatusOK      uint8 = 0
+	PowerStatusInvalid uint8 = 1
+	PowerStatusNoRail  uint8 = 2
+	PowerStatusSlotOff uint8 = 3
+	PowerStatusNVSFail uint8 = 4
 )
 
 // Frame is a single multiplexed frame exchanged over USB CDC.
@@ -41,12 +50,14 @@ type Frame struct {
 
 // BridgeInfo is returned in TypeHelloAck payload JSON.
 type BridgeInfo struct {
-	BridgeID string `json:"bridgeId"`
-	Proto    int    `json:"proto"`
-	Firmware string `json:"fw"`
-	Slots    int    `json:"slots"`
-	UptimeMs uint64 `json:"uptimeMs"`
-	FreeHeap uint64 `json:"freeHeap"`
+	BridgeID    string `json:"bridgeId"`
+	Proto       int    `json:"proto"`
+	Firmware    string `json:"fw"`
+	Slots       int    `json:"slots"`
+	RailOK      *bool  `json:"railOk,omitempty"`
+	SlotDesired []bool `json:"slotDesired,omitempty"`
+	UptimeMs    uint64 `json:"uptimeMs"`
+	FreeHeap    uint64 `json:"freeHeap"`
 }
 
 // CRC16 computes CRC-16/CCITT-FALSE (poly=0x1021, init=0xFFFF).
@@ -196,4 +207,9 @@ func (d *Decoder) feedByte(b byte, dst []Frame) []Frame {
 	return dst
 }
 
-var ErrClosed = errors.New("serial mux bridge closed")
+var (
+	ErrClosed          = errors.New("serial mux bridge closed")
+	ErrModemPowerOff   = errors.New("bridge modem 5V rail (J1) is unpowered")
+	ErrSlotPoweredOff  = errors.New("bridge slot is manually powered off")
+	ErrPowerNVSPersist = errors.New("bridge executed slot power change, but NVS persistence failed")
+)

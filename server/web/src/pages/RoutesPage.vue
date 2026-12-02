@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { api } from '../api'
 import AppIcon from '../components/AppIcon.vue'
 import { confirmDialog } from '../composables/useConfirm'
@@ -11,6 +11,9 @@ import type {
   CreateAppriseTargetRequest,
   CreateRoutingRuleRequest,
   Device,
+  MCPSettings,
+  NotifyFieldSpec,
+  NotifyProviderSpec,
   RoutingRule
 } from '../types'
 import { copyText, displayDeviceName, shortDeviceName, statusClass } from '../utils/ui'
@@ -26,49 +29,55 @@ const rules = defineModel<RoutingRule[]>('rules', { required: true })
 
 const { toastSuccess, toastError } = useToast()
 
-const openILinkCapabilityOptions = [
-  { value: 'get_overview', label: '查看总览' },
-  { value: 'list_devices', label: '终端列表' },
-  { value: 'search_sms', label: '检索短信' },
-  { value: 'list_esim_profiles', label: 'eSIM Profile' },
-  { value: 'get_command_status', label: '命令状态' },
-  { value: 'send_sms', label: '发送短信' },
-  { value: 'refresh_device_status', label: '刷新终端状态' },
-  { value: 'switch_esim_profile', label: '切换 eSIM Profile' }
-] as const
-const allOpenILinkCapabilities = openILinkCapabilityOptions.map((item) => item.value)
+// Pluggable provider catalog loaded dynamically from GET /api/admin/notify-providers
+const providers = ref<NotifyProviderSpec[]>([])
 
-const showAppriseServiceForm = ref(false)
-const showAppriseForm = ref(false)
+const providerMap = computed(() => {
+  const map = new Map<string, NotifyProviderSpec>()
+  for (const p of providers.value) map.set(p.type, p)
+  return map
+})
+
+function providerSpec(type: string): NotifyProviderSpec | undefined {
+  return providerMap.value.get(type) || providers.value[0]
+}
+
+function providerName(type: string): string {
+  return providerMap.value.get(type)?.name || type
+}
+
+function serviceOfTarget(target: AppriseTarget): AppriseService | undefined {
+  return appriseServices.value.find((s) => s.id === target.serviceId)
+}
+
+const showServiceForm = ref(false)
+const showTargetForm = ref(false)
 const showRoutingRuleForm = ref(false)
 
-const editingAppriseServiceId = ref('')
-const editingServiceHasSecret = ref(false)
+const editingServiceId = ref('')
+const editingServiceSecrets = ref<Record<string, boolean>>({})
 const serviceBusy = ref(false)
 
-const editingAppriseTargetId = ref('')
+const editingTargetId = ref('')
+const editingTargetSecrets = ref<Record<string, boolean>>({})
 const targetBusy = ref(false)
 
 const editingRoutingRuleId = ref('')
 const ruleBusy = ref(false)
 
-const appriseServiceForm = ref({
-  type: 'apprise' as 'apprise' | 'openilink',
-  name: '备用 Apprise API',
-  baseUrl: 'http://localhost:8000',
+const serviceForm = ref({
+  type: 'hermes',
+  name: 'Hermes Agent 主机',
+  baseUrl: 'http://192.168.1.50:8644',
+  config: {} as Record<string, string>,
   notifyTimeoutSeconds: 15,
-  enabled: true,
-  openilinkInboundEnabled: false,
-  openilinkWebhookSecret: '',
-  openilinkInstallationIdsText: '',
-  openilinkCapabilities: [...allOpenILinkCapabilities] as string[]
+  enabled: true
 })
 
-const appriseForm = ref({
+const targetForm = ref({
   serviceId: '',
-  name: '',
-  configKey: 'default',
-  recipient: '',
+  name: 'QQBot 短信通知',
+  config: {} as Record<string, string>,
   tagsText: 'all',
   enabled: true,
   titleTemplate: '短信来自 {{sender}}',
@@ -85,21 +94,209 @@ const routingRuleForm = ref({
   enabled: true
 })
 
-const openILinkWebhookURL = computed(
-  () => `${(props.publicBaseUrl || window.location.origin).replace(/\/$/, '')}/api/integrations/openilink/webhook`
+const activeServiceProvider = computed(() => providerSpec(serviceForm.value.type))
+const activeTargetProvider = computed(() => {
+  const svc = appriseServices.value.find((s) => s.id === targetForm.value.serviceId)
+  return providerSpec(svc?.type || 'hermes')
+})
+
+function initFieldConfig(fields: NotifyFieldSpec[], existing?: Record<string, string>): Record<string, string> {
+  const cfg: Record<string, string> = {}
+  for (const field of fields) {
+    if (field.type === 'password') {
+      cfg[field.key] = ''
+    } else {
+      cfg[field.key] = existing?.[field.key] ?? field.default ?? ''
+    }
+  }
+  return cfg
+}
+
+function onServiceProviderChange() {
+  const spec = activeServiceProvider.value
+  if (!spec) return
+  if (!editingServiceId.value) {
+    serviceForm.value.baseUrl = spec.defaultBaseUrl || ''
+    serviceForm.value.name = `${spec.name} 网关`
+  }
+  serviceForm.value.config = initFieldConfig(spec.serviceFields, serviceForm.value.config)
+}
+
+function onTargetServiceChange() {
+  const spec = activeTargetProvider.value
+  if (!spec) return
+  targetForm.value.config = initFieldConfig(spec.targetFields, targetForm.value.config)
+}
+
+// Dynamic MCP bidirectional control state
+const mcpSettings = ref<MCPSettings | null>(null)
+const mcpForm = ref({
+  enabled: false,
+  allowWrite: true
+})
+const mcpBusy = ref(false)
+const showMcpToken = ref(false)
+const setupTab = ref<'yaml' | 'cli' | 'skill'>('yaml')
+
+async function loadMetadata() {
+  try {
+    const [providerList, mcpData] = await Promise.all([
+      api.get<NotifyProviderSpec[]>('/api/admin/notify-providers'),
+      api.get<MCPSettings>('/api/admin/mcp-settings')
+    ])
+    providers.value = providerList
+    mcpSettings.value = mcpData
+    mcpForm.value = {
+      enabled: mcpData.enabled,
+      allowWrite: mcpData.allowWrite
+    }
+  } catch (err) {
+    toastError(err instanceof Error ? `读取联动配置失败：${err.message}` : '读取联动配置失败')
+  }
+}
+
+onMounted(() => {
+  void loadMetadata()
+})
+
+async function saveMcpSettings(regenerateToken = false) {
+  if (mcpBusy.value) return
+  if (regenerateToken) {
+    const ok = await confirmDialog({
+      title: '重新生成 MCP Token',
+      message: '生成新 Token 后，旧 Token 会立即失效，需要同步更新 Hermes 电脑上的 config.yaml。确认继续吗？',
+      confirmText: '重新生成',
+      danger: true
+    })
+    if (!ok) return
+  }
+  mcpBusy.value = true
+  try {
+    const updated = await api.put<MCPSettings>('/api/admin/mcp-settings', {
+      enabled: mcpForm.value.enabled,
+      allowWrite: mcpForm.value.allowWrite,
+      regenerateToken
+    })
+    mcpSettings.value = updated
+    mcpForm.value = {
+      enabled: updated.enabled,
+      allowWrite: updated.allowWrite
+    }
+    if (regenerateToken) {
+      showMcpToken.value = true
+      toastSuccess('已重新生成 MCP 访问令牌并立即生效')
+    } else {
+      toastSuccess(updated.enabled ? 'MCP 双向控制配置已保存并热生效' : '已关闭 MCP 双向控制')
+    }
+  } catch (err) {
+    toastError(err instanceof Error ? `保存 MCP 配置失败：${err.message}` : '保存 MCP 配置失败')
+  } finally {
+    mcpBusy.value = false
+  }
+}
+
+const activeMcpEndpoint = computed(
+  () => mcpSettings.value?.lanEndpointUrl || mcpSettings.value?.endpointUrl || `${(props.publicBaseUrl || window.location.origin).replace(/\/$/, '')}/mcp`
 )
 
-function isOpenILinkService(serviceId: string) {
-  return appriseServices.value.find((service) => service.id === serviceId)?.type === 'openilink'
-}
+const activeMcpToolsCount = computed(() => {
+  const tools = mcpSettings.value?.tools || []
+  if (!mcpForm.value.enabled) return 0
+  return mcpForm.value.allowWrite ? tools.length : tools.filter((t) => !t.write).length
+})
 
-function isOpenILinkInboundEnabled(serviceId: string) {
-  const service = appriseServices.value.find((item) => item.id === serviceId)
-  return service?.type === 'openilink' && service.openilinkInboundEnabled
-}
+const primaryHermesService = computed(
+  () => appriseServices.value.find((s) => s.type === 'hermes' && s.enabled) || appriseServices.value.find((s) => s.type === 'hermes') || null
+)
+const primaryHermesTarget = computed(() => {
+  if (!primaryHermesService.value) return null
+  return (
+    channels.value.find((t) => t.serviceId === primaryHermesService.value?.id && t.enabled) ||
+    channels.value.find((t) => t.serviceId === primaryHermesService.value?.id) ||
+    null
+  )
+})
 
-function notificationServiceLabel(service: AppriseService) {
-  return service.type === 'openilink' ? 'OpeniLink Hub' : 'Apprise API'
+const hermesConfigYaml = computed(() => {
+  const routeName = (primaryHermesTarget.value?.config?.route || primaryHermesTarget.value?.configKey || 'smshub').replace(/^\/+|\/+$/g, '') || 'smshub'
+  const qqTarget = (primaryHermesTarget.value?.config?.recipient || primaryHermesTarget.value?.recipient || '').trim()
+  const hasSecret = Boolean(primaryHermesService.value?.hasSecrets?.secret || primaryHermesService.value?.hasHermesWebhookSecret)
+  const secretHint = hasSecret ? '<与 SMS Hub 一致的 Webhook Secret>' : '<填写随机密钥（局域网禁止 INSECURE_NO_AUTH）>'
+  const tokenVal = mcpSettings.value?.token || '<先在左侧开启 MCP 并保存自动生成 Token>'
+  const deliverExtra = qqTarget ? `\n          deliver_extra:\n            chat_id: "${qqTarget}"` : ''
+
+  return `# 追加到另一台电脑上的 ~/.hermes/config.yaml
+# 1) 入站控制：让 Hermes + QQBot 通过 MCP 直接查询短信、发短信、切 eSIM、查 USSD
+mcp_servers:
+  smshub:
+    url: "${activeMcpEndpoint.value}"
+    headers:
+      Authorization: "Bearer ${tokenVal}"
+
+# 2) 出站推送：接收 SMS Hub 短信/保活事件并转发到 QQBot
+#    同时确保 ~/.hermes/.env 中已设置 WEBHOOK_ENABLED=true 和 WEBHOOK_HOST=0.0.0.0
+platforms:
+  webhook:
+    enabled: true
+    extra:
+      port: 8644
+      routes:
+        ${routeName}:
+          secret: "${secretHint}"
+          prompt: |
+            收到来自 SMS Hub 的通知，请简洁整理后直接发送给用户：
+            标题：{title}
+            正文：{body}
+            若是验证码短信，请在第一行突出显示验证码数字；不要调用任何发短信或切卡写操作。
+          deliver: "qqbot"${deliverExtra}`
+})
+
+const hermesCliCommands = computed(() => {
+  const routeName = (primaryHermesTarget.value?.config?.route || primaryHermesTarget.value?.configKey || 'smshub').replace(/^\/+|\/+$/g, '') || 'smshub'
+  const qqTarget = (primaryHermesTarget.value?.config?.recipient || primaryHermesTarget.value?.recipient || '').trim()
+  const chatArg = qqTarget ? ` \\\n  --deliver-chat-id "${qqTarget}"` : ''
+
+  return `# 在安装 Hermes Agent 的电脑上执行：
+# 1. 确保 ~/.hermes/.env 开启跨机监听
+#    WEBHOOK_ENABLED=true
+#    WEBHOOK_HOST=0.0.0.0
+#    WEBHOOK_PORT=8644
+
+# 2. 订阅 SMS Hub 短信推送路由并转发到 QQBot
+hermes webhook subscribe ${routeName} \\
+  --prompt "收到 SMS Hub 通知：{title}\\n{body}\\n如果是验证码请首行提取验证码并精简回复用户。" \\
+  --deliver qqbot${chatArg} \\
+  --secret "<与 SMS Hub 一致的随机密钥>"
+
+# 3. 检查 Hermes Webhook 网关是否就绪
+curl http://127.0.0.1:8644/health`
+})
+
+const hermesSkillGuide = computed(() => {
+  return `---
+name: smshub
+description: 通过 SMS Hub MCP 管理物理短信卡槽、收发短信、查询验证码、切换 eSIM Profile 与发送 USSD 查询码。
+---
+
+# SMS Hub QQBot 控制规范
+
+1. **查验证码/短信**：调用 \`search_sms\` 或 \`get_overview\`，优先展示最新收到的验证码数字、发件人与所属卡槽。
+2. **查终端与卡槽**：调用 \`list_devices\` 查看在线状态、手机号、运营商与信号强度；调用 \`list_esim_profiles\` 查看 eSIM 列表。
+3. **写操作安全确认**：调用 \`send_sms\`（发短信）或 \`switch_esim_profile\`（切 eSIM 会短暂断网）前，若用户指令未明确指定目标卡槽/号码/内容，先向用户确认后再执行。
+4. **追踪异步结果**：发短信、刷新状态、切 eSIM 会返回 \`commandId\`，等待 2~5 秒后可调用 \`get_command_status\` 向用户汇报最终执行结果。
+5. **收到 Webhook 推送时**：仅整理并转发通知内容给 QQBot，禁止自动回复未知发件人或执行写操作。`
+})
+
+const activeSnippetText = computed(() => {
+  if (setupTab.value === 'yaml') return hermesConfigYaml.value
+  if (setupTab.value === 'cli') return hermesCliCommands.value
+  return hermesSkillGuide.value
+})
+
+async function copySnippet(text: string, label: string) {
+  const ok = await copyText(text)
+  if (ok) toastSuccess(`已复制${label}`)
+  else toastError('复制失败，请手动选中复制')
 }
 
 function localizedRouteStatus(enabled: boolean, status: string): string {
@@ -115,6 +312,7 @@ function localizedRouteStatus(enabled: boolean, status: string): string {
     ready: '已就绪',
     failed: '连接异常',
     error: '连接异常',
+    not_tested: '尚未测试',
     untested: '尚未测试'
   }
   return map[key] || status || '尚未测试'
@@ -123,26 +321,26 @@ function localizedRouteStatus(enabled: boolean, status: string): string {
 function redactInlineTokens(text: string): string {
   if (!text) return ''
   const trimmed = text.trim()
-  if (trimmed.toLowerCase() === 'connected') return '服务网关连接正常'
-  if (trimmed.toLowerCase() === 'configured') return '已完成基础配置'
+  if (trimmed.toLowerCase() === 'connected') return '网关连接正常'
+  if (trimmed.toLowerCase() === 'sent') return '推送成功'
   const dialMatch = /dial tcp ([^:\s]+:\d+)/i.exec(trimmed)
   if (dialMatch) {
     if (/timeout|deadline/i.test(trimmed)) return `连接网关 ${dialMatch[1]} 超时`
-    return `无法连接服务网关 ${dialMatch[1]}（目标未启动或拒绝连接）`
+    return `无法连接通知网关 ${dialMatch[1]}（请检查服务是否启动及防火墙放行）`
   }
   return text
     .replace(/(key=|token=|secret=)([0-9a-zA-Z_-]{8,})/gi, (_, prefix: string, val: string) =>
       val.length <= 10 ? `${prefix}****` : `${prefix}${val.slice(0, 4)}***${val.slice(-4)}`
     )
-    .replace(/[0-9a-zA-Z_-]{24,}/g, (token) => `${token.slice(0, 5)}***${token.slice(-4)}`)
+    .replace(/[0-9a-zA-Z_-]{28,}/g, (token) => `${token.slice(0, 6)}***${token.slice(-4)}`)
 }
 
-function syncTargetServiceFields() {
-  if (isOpenILinkService(appriseForm.value.serviceId)) {
-    if (appriseForm.value.configKey === 'default') appriseForm.value.configKey = ''
-    return
-  }
-  if (!appriseForm.value.configKey) appriseForm.value.configKey = 'default'
+function serviceSecretSummary(service: AppriseService): string {
+  const spec = providerMap.value.get(service.type)
+  const secretFields = (spec?.serviceFields || []).filter((f) => f.type === 'password')
+  if (secretFields.length === 0) return ''
+  const configured = secretFields.some((f) => Boolean(service.hasSecrets?.[f.key] || (f.key === 'secret' && service.hasHermesWebhookSecret)))
+  return configured ? '已配置密钥认证' : '未配置密钥'
 }
 
 function routingRuleConditions(rule: RoutingRule) {
@@ -177,74 +375,71 @@ function toggleRuleTarget(targetId: string) {
   routingRuleForm.value.targetIds = Array.from(cur)
 }
 
-async function copyOpenILinkWebhookURL() {
-  const ok = await copyText(openILinkWebhookURL.value)
-  if (ok) toastSuccess('已复制 OpeniLink Webhook 地址')
-  else toastError('复制失败，请手动选中复制')
-}
-
-function resetAppriseServiceForm() {
-  editingAppriseServiceId.value = ''
-  editingServiceHasSecret.value = false
-  appriseServiceForm.value = {
-    type: 'apprise',
-    name: '备用 Apprise API',
-    baseUrl: 'http://localhost:8000',
+function openCreateServiceForm() {
+  const defaultSpec = providers.value[0]
+  const defaultType = defaultSpec?.type || 'hermes'
+  editingServiceId.value = ''
+  editingServiceSecrets.value = {}
+  serviceForm.value = {
+    type: defaultType,
+    name: appriseServices.value.length === 0 ? `${defaultSpec?.name || 'Hermes Agent'} 主机` : `${defaultSpec?.name || '通知'} 网关 ${appriseServices.value.length + 1}`,
+    baseUrl: defaultSpec?.defaultBaseUrl || 'http://192.168.1.50:8644',
+    config: initFieldConfig(defaultSpec?.serviceFields || []),
     notifyTimeoutSeconds: 15,
-    enabled: true,
-    openilinkInboundEnabled: false,
-    openilinkWebhookSecret: '',
-    openilinkInstallationIdsText: '',
-    openilinkCapabilities: [...allOpenILinkCapabilities]
+    enabled: true
   }
-  showAppriseServiceForm.value = false
+  showServiceForm.value = true
 }
 
-function editAppriseService(service: AppriseService) {
-  editingAppriseServiceId.value = service.id
-  editingServiceHasSecret.value = Boolean(service.hasOpenilinkWebhookSecret || service.openilinkWebhookSecret)
-  appriseServiceForm.value = {
-    type: service.type || 'apprise',
+function resetServiceForm() {
+  editingServiceId.value = ''
+  editingServiceSecrets.value = {}
+  showServiceForm.value = false
+}
+
+function editService(service: AppriseService) {
+  const spec = providerSpec(service.type)
+  editingServiceId.value = service.id
+  editingServiceSecrets.value = {
+    ...(service.hasSecrets || {}),
+    ...(service.hasHermesWebhookSecret ? { secret: true } : {})
+  }
+  serviceForm.value = {
+    type: service.type || spec?.type || 'hermes',
     name: service.name,
     baseUrl: service.baseUrl,
+    config: initFieldConfig(spec?.serviceFields || [], service.config),
     notifyTimeoutSeconds: service.notifyTimeoutSeconds || 15,
-    enabled: service.enabled,
-    openilinkInboundEnabled: service.openilinkInboundEnabled || false,
-    openilinkWebhookSecret: '',
-    openilinkInstallationIdsText: (service.openilinkInstallationIds || []).join(','),
-    openilinkCapabilities: [...(service.openilinkCapabilities?.length ? service.openilinkCapabilities : allOpenILinkCapabilities)]
+    enabled: service.enabled
   }
-  showAppriseServiceForm.value = true
+  showServiceForm.value = true
 }
 
-async function saveAppriseService() {
+async function saveService() {
   if (serviceBusy.value) return
   serviceBusy.value = true
   const payload: CreateAppriseServiceRequest = {
-    type: appriseServiceForm.value.type,
-    name: appriseServiceForm.value.name.trim(),
-    baseUrl: appriseServiceForm.value.baseUrl.trim(),
-    notifyTimeoutSeconds: appriseServiceForm.value.notifyTimeoutSeconds,
-    enabled: appriseServiceForm.value.enabled,
-    openilinkInboundEnabled: appriseServiceForm.value.type === 'openilink' && appriseServiceForm.value.openilinkInboundEnabled,
-    openilinkWebhookSecret: appriseServiceForm.value.openilinkWebhookSecret.trim(),
-    openilinkInstallationIds: appriseServiceForm.value.openilinkInstallationIdsText.split(',').map((v) => v.trim()).filter(Boolean),
-    openilinkCapabilities: appriseServiceForm.value.openilinkCapabilities
+    type: serviceForm.value.type,
+    name: serviceForm.value.name.trim(),
+    baseUrl: serviceForm.value.baseUrl.trim(),
+    config: { ...serviceForm.value.config },
+    notifyTimeoutSeconds: serviceForm.value.notifyTimeoutSeconds,
+    enabled: serviceForm.value.enabled
   }
   try {
-    if (editingAppriseServiceId.value) {
-      const service = await api.put<AppriseService>(`/api/admin/apprise-services/${editingAppriseServiceId.value}`, payload)
+    if (editingServiceId.value) {
+      const service = await api.put<AppriseService>(`/api/admin/apprise-services/${editingServiceId.value}`, payload)
       appriseServices.value = await api.get<AppriseService[]>('/api/admin/apprise-services')
       channels.value = await api.get<AppriseTarget[]>('/api/admin/apprise-targets')
-      toastSuccess(`已更新服务「${service.name}」`)
-      resetAppriseServiceForm()
+      toastSuccess(`已更新通知服务「${service.name}」`)
+      resetServiceForm()
       return
     }
     const service = await api.post<AppriseService>('/api/admin/apprise-services', payload)
     appriseServices.value = await api.get<AppriseService[]>('/api/admin/apprise-services')
-    appriseForm.value.serviceId = service.id
-    toastSuccess(`已添加服务「${service.name}」`)
-    resetAppriseServiceForm()
+    targetForm.value.serviceId = service.id
+    toastSuccess(`已添加通知服务「${service.name}」`)
+    resetServiceForm()
   } catch (err) {
     toastError(err instanceof Error ? `保存服务失败：${err.message}` : '保存服务失败')
   } finally {
@@ -252,11 +447,11 @@ async function saveAppriseService() {
   }
 }
 
-async function deleteAppriseService(service: AppriseService) {
+async function deleteService(service: AppriseService) {
   if (serviceBusy.value) return
   const ok = await confirmDialog({
     title: '删除通知服务',
-    message: `确认删除通知服务「${service.name}」吗？关联该服务的 Target 将无法继续推送。`,
+    message: `确认删除通知服务「${service.name}」吗？请先确保其下没有关联的推送渠道。`,
     confirmText: '确认删除',
     danger: true
   })
@@ -267,13 +462,13 @@ async function deleteAppriseService(service: AppriseService) {
     appriseServices.value = await api.get<AppriseService[]>('/api/admin/apprise-services')
     toastSuccess(`已删除服务「${service.name}」`)
   } catch (err) {
-    toastError(err instanceof Error ? `删除服务失败：${err.message}` : '删除服务失败')
+    toastError(err instanceof Error ? `删除失败：${err.message}` : '删除失败')
   } finally {
     serviceBusy.value = false
   }
 }
 
-async function testAppriseService(serviceId: string) {
+async function testService(serviceId: string) {
   if (serviceBusy.value) return
   serviceBusy.value = true
   try {
@@ -282,87 +477,85 @@ async function testAppriseService(serviceId: string) {
       { serviceId }
     )
     appriseServices.value = appriseServices.value.map((item) => (item.id === response.service.id ? response.service : item))
-    if (response.result.ok) toastSuccess(`${response.service.name} 连接测试成功`)
-    else toastError(`${response.service.name} 连接失败：${redactInlineTokens(response.result.message)}`)
+    if (response.result.ok) toastSuccess(`${response.service.name} 连通性检测通过`)
+    else toastError(`${response.service.name} 不可达：${redactInlineTokens(response.result.message)}`)
   } catch (err) {
-    toastError(err instanceof Error ? `测试服务失败：${err.message}` : '测试服务失败')
+    toastError(err instanceof Error ? `测试连接失败：${err.message}` : '测试连接失败')
   } finally {
     serviceBusy.value = false
   }
 }
 
-function openAppriseTargetForm(serviceId = '') {
-  editingAppriseTargetId.value = ''
-  const selectedServiceId = serviceId || appriseForm.value.serviceId || appriseServices.value[0]?.id || ''
-  appriseForm.value = {
+function openCreateTargetForm(serviceId = '') {
+  editingTargetId.value = ''
+  editingTargetSecrets.value = {}
+  const selectedServiceId = serviceId || targetForm.value.serviceId || appriseServices.value[0]?.id || ''
+  const selectedService = appriseServices.value.find((s) => s.id === selectedServiceId)
+  const spec = providerSpec(selectedService?.type || 'hermes')
+  targetForm.value = {
     serviceId: selectedServiceId,
-    name: '',
-    configKey: isOpenILinkService(selectedServiceId) ? '' : 'default',
-    recipient: '',
+    name: channels.value.length === 0 ? 'QQBot 短信通知' : '',
+    config: initFieldConfig(spec?.targetFields || []),
     tagsText: 'all',
     enabled: true,
     titleTemplate: '短信来自 {{sender}}',
     bodyTemplate: '{{body}}\n\n终端: {{device}}\n时间: {{timestamp}}'
   }
-  showAppriseForm.value = true
+  showTargetForm.value = true
 }
 
-function editAppriseTarget(target: AppriseTarget) {
-  editingAppriseTargetId.value = target.id
-  appriseForm.value = {
+function editTarget(target: AppriseTarget) {
+  editingTargetId.value = target.id
+  editingTargetSecrets.value = { ...(target.hasSecrets || {}) }
+  const svc = serviceOfTarget(target)
+  const spec = providerSpec(svc?.type || 'hermes')
+  const existingConfig: Record<string, string> = {
+    ...(target.config || {}),
+    ...(target.configKey && !target.config?.route ? { route: target.configKey } : {}),
+    ...(target.recipient && !target.config?.recipient ? { recipient: target.recipient } : {})
+  }
+  targetForm.value = {
     serviceId: target.serviceId,
     name: target.name,
-    configKey: isOpenILinkService(target.serviceId) ? '' : target.configKey,
-    recipient: target.recipient || '',
+    config: initFieldConfig(spec?.targetFields || [], existingConfig),
     tagsText: target.tags.join(','),
     enabled: target.enabled,
     titleTemplate: target.titleTemplate,
     bodyTemplate: target.bodyTemplate
   }
-  showAppriseForm.value = true
+  showTargetForm.value = true
 }
 
-function resetAppriseTargetForm() {
-  editingAppriseTargetId.value = ''
-  const defaultServiceId = appriseServices.value[0]?.id || ''
-  appriseForm.value = {
-    serviceId: defaultServiceId,
-    name: '',
-    configKey: isOpenILinkService(defaultServiceId) ? '' : 'default',
-    recipient: '',
-    tagsText: 'all',
-    enabled: true,
-    titleTemplate: '短信来自 {{sender}}',
-    bodyTemplate: '{{body}}\n\n终端: {{device}}\n时间: {{timestamp}}'
-  }
-  showAppriseForm.value = false
+function resetTargetForm() {
+  editingTargetId.value = ''
+  editingTargetSecrets.value = {}
+  showTargetForm.value = false
 }
 
-async function createAppriseTarget() {
+async function saveTarget() {
   if (targetBusy.value) return
   targetBusy.value = true
   const payload: CreateAppriseTargetRequest = {
-    serviceId: appriseForm.value.serviceId,
-    name: appriseForm.value.name.trim(),
-    configKey: appriseForm.value.configKey.trim(),
-    recipient: appriseForm.value.recipient.trim(),
-    tags: appriseForm.value.tagsText.split(',').map((tag) => tag.trim()).filter(Boolean),
-    enabled: appriseForm.value.enabled,
-    titleTemplate: appriseForm.value.titleTemplate,
-    bodyTemplate: appriseForm.value.bodyTemplate
+    serviceId: targetForm.value.serviceId,
+    name: targetForm.value.name.trim(),
+    config: { ...targetForm.value.config },
+    tags: targetForm.value.tagsText.split(',').map((tag) => tag.trim()).filter(Boolean),
+    enabled: targetForm.value.enabled,
+    titleTemplate: targetForm.value.titleTemplate,
+    bodyTemplate: targetForm.value.bodyTemplate
   }
   try {
-    if (editingAppriseTargetId.value) {
-      const target = await api.put<AppriseTarget>(`/api/admin/apprise-targets/${editingAppriseTargetId.value}`, payload)
+    if (editingTargetId.value) {
+      const target = await api.put<AppriseTarget>(`/api/admin/apprise-targets/${editingTargetId.value}`, payload)
       channels.value = await api.get<AppriseTarget[]>('/api/admin/apprise-targets')
-      toastSuccess(`已更新接收渠道「${target.name}」`)
-      resetAppriseTargetForm()
+      toastSuccess(`已更新推送渠道「${target.name}」`)
+      resetTargetForm()
       return
     }
     const target = await api.post<AppriseTarget>('/api/admin/apprise-targets', payload)
     channels.value = await api.get<AppriseTarget[]>('/api/admin/apprise-targets')
-    toastSuccess(`已添加接收渠道「${target.name}」`)
-    resetAppriseTargetForm()
+    toastSuccess(`已添加推送渠道「${target.name}」`)
+    resetTargetForm()
   } catch (err) {
     toastError(err instanceof Error ? `保存渠道失败：${err.message}` : '保存渠道失败')
   } finally {
@@ -370,11 +563,11 @@ async function createAppriseTarget() {
   }
 }
 
-async function deleteAppriseTarget(target: AppriseTarget) {
+async function deleteTarget(target: AppriseTarget) {
   if (targetBusy.value) return
   const ok = await confirmDialog({
-    title: '删除通知渠道 Target',
-    message: `确认删除接收渠道「${target.name}」吗？`,
+    title: '删除推送渠道',
+    message: `确认删除推送渠道「${target.name}」吗？`,
     confirmText: '确认删除',
     danger: true
   })
@@ -391,33 +584,20 @@ async function deleteAppriseTarget(target: AppriseTarget) {
   }
 }
 
-async function testAppriseTarget(target: AppriseTarget) {
+async function testTarget(target: AppriseTarget) {
   if (targetBusy.value) return
   targetBusy.value = true
   try {
     const result = await api.post<{ ok: boolean; message: string }>('/api/admin/notify-test', {
       targetId: target.id,
-      title: 'SMS Hub test',
-      body: 'Notification target test'
+      title: 'SMS Hub 联动测试',
+      body: '你好！这是一条来自 SMS Hub 的测试推送，通知通道工作正常。'
     })
     channels.value = await api.get<AppriseTarget[]>('/api/admin/apprise-targets')
-    if (result.ok) toastSuccess(`测试通知已送达「${target.name}」`)
+    if (result.ok) toastSuccess(`测试推送已送达「${target.name}」`)
     else toastError(`${target.name} 推送失败：${redactInlineTokens(result.message)}`)
   } catch (err) {
-    toastError(err instanceof Error ? `测试通知失败：${err.message}` : '测试通知失败')
-  } finally {
-    targetBusy.value = false
-  }
-}
-
-async function syncOpenILinkTools(target: AppriseTarget) {
-  if (targetBusy.value) return
-  targetBusy.value = true
-  try {
-    await api.post(`/api/admin/openilink-targets/${target.id}/sync-tools`, {})
-    toastSuccess(`已同步「${target.name}」的 OpeniLink 命令与 AI 工具`)
-  } catch (err) {
-    toastError(err instanceof Error ? `Tools 同步失败：${err.message}` : 'Tools 同步失败')
+    toastError(err instanceof Error ? `测试推送失败：${err.message}` : '测试推送失败')
   } finally {
     targetBusy.value = false
   }
@@ -508,8 +688,8 @@ async function deleteRoutingRule(rule: RoutingRule) {
   <section class="page routes-page">
     <div class="page-head">
       <div>
-        <h1>消息分发与集成</h1>
-        <p>按「1. 通知服务 → 2. 接收渠道 Target → 3. 短信路由规则」三步完成外部机器人或邮箱分发。</p>
+        <h1>通知与 Hermes 双向联动</h1>
+        <p>采用插件化 Provider 通知架构（当前内置 Hermes Agent，可按需扩展更多通道）；入站通过 MCP 让 QQBot 直接控制短信与 eSIM。</p>
       </div>
     </div>
 
@@ -517,104 +697,207 @@ async function deleteRoutingRule(rule: RoutingRule) {
       <div class="card metric">
         <span>步骤 1 · 通知服务</span>
         <b>{{ appriseServices.filter((item) => item.enabled).length }} <small class="metric-denom">/ {{ appriseServices.length }}</small></b>
-        <small>Apprise API 或 OpeniLink Hub</small>
+        <small>已注册 {{ providers.length }} 种 Provider（{{ providers.map((p) => p.name).join(' / ') || 'Hermes Agent' }}）</small>
       </div>
       <div class="card metric">
-        <span>步骤 2 · 接收渠道 Target</span>
+        <span>步骤 2 · 推送渠道</span>
         <b>{{ channels.filter((item) => item.enabled).length }} <small class="metric-denom">/ {{ channels.length }}</small></b>
-        <small>具体机器人、Webhook 与正文模板</small>
+        <small>{{ rules.some((item) => item.enabled) ? `${rules.filter((item) => item.enabled).length} 条路由规则生效中` : '未设规则时默认推送全部启用渠道' }}</small>
       </div>
       <div class="card metric">
-        <span>步骤 3 · 路由规则</span>
-        <b>{{ rules.filter((item) => item.enabled).length }} <small class="metric-denom">/ {{ rules.length }}</small></b>
-        <small>{{ rules.some((item) => item.enabled) ? '按条件精准匹配分发' : '未设规则时默认推送全部启用渠道' }}</small>
+        <span>入站 · QQBot 反向控制 (MCP)</span>
+        <b>{{ mcpForm.enabled ? (mcpForm.allowWrite ? '读写就绪' : '仅只读') : '未开启' }}</b>
+        <small>{{ mcpForm.enabled ? `已开放 ${activeMcpToolsCount} 项 MCP 控制工具` : '开启后可在 QQBot 对话直接操控 SMS Hub' }}</small>
       </div>
     </div>
 
+    <!-- Bidirectional Control Card: QQBot -> Hermes -> SMS Hub MCP -->
+    <section class="card hermes-mcp-panel top-gap">
+      <div class="card-head">
+        <div>
+          <b>QQBot 反向控制（SMS Hub MCP Server）</b>
+          <small>在 Hermes 电脑配置下方 MCP 地址与 Token，即可直接在 QQBot 对话里查验证码、发短信、切换 eSIM 或发 USSD</small>
+        </div>
+        <span :class="['status', mcpForm.enabled ? 'ok' : 'gray']">
+          {{ mcpForm.enabled ? (mcpForm.allowWrite ? '双向控制 · 读写开放' : '双向控制 · 只读模式') : '未启用' }}
+        </span>
+      </div>
+
+      <div class="hermes-mcp-grid">
+        <div class="hermes-mcp-controls">
+          <div class="hermes-switch-box">
+            <label class="checkbox-row">
+              <input v-model="mcpForm.enabled" type="checkbox">
+              <span><b>启用 MCP 反向控制服务</b>（<code>POST /mcp</code>，修改后立即热生效）</span>
+            </label>
+            <label class="checkbox-row">
+              <input v-model="mcpForm.allowWrite" type="checkbox" :disabled="!mcpForm.enabled">
+              <span><b>允许写操作控制</b>（开放发短信、切换 eSIM Profile、刷新终端状态、发送 USSD）</span>
+            </label>
+          </div>
+
+          <div class="form-section">
+            <label>MCP 接入地址（推荐填给另一台 Hermes 电脑）</label>
+            <div class="webhook-url-row">
+              <input class="field mono" :value="activeMcpEndpoint" readonly>
+              <button class="btn small" type="button" @click="copySnippet(activeMcpEndpoint, ' MCP 地址')">复制地址</button>
+            </div>
+            <small v-if="mcpSettings?.lanEndpointUrl && mcpSettings.lanEndpointUrl !== mcpSettings.endpointUrl">
+              已自动识别本机局域网地址；若跨公网或使用 Tailscale，请替换为你实际可达的 IP / 域名。
+            </small>
+          </div>
+
+          <div class="form-section">
+            <label>Bearer 访问令牌（Token）</label>
+            <div class="webhook-url-row">
+              <input
+                class="field mono"
+                :type="showMcpToken ? 'text' : 'password'"
+                :value="mcpSettings?.token || ''"
+                placeholder="启用并保存后将自动生成安全随机 Token"
+                readonly
+              >
+              <div class="toolbar">
+                <button class="btn small" type="button" :disabled="!mcpSettings?.token" @click="showMcpToken = !showMcpToken">
+                  {{ showMcpToken ? '隐藏' : '显示' }}
+                </button>
+                <button class="btn small" type="button" :disabled="!mcpSettings?.token" @click="copySnippet(mcpSettings?.token || '', ' MCP Token')">
+                  复制
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <button class="btn primary small" type="button" :disabled="mcpBusy" @click="saveMcpSettings(false)">
+              {{ mcpBusy ? '保存中...' : '保存并热生效' }}
+            </button>
+            <button class="btn small" type="button" :disabled="mcpBusy || !mcpForm.enabled" @click="saveMcpSettings(true)">
+              重新生成 Token
+            </button>
+          </div>
+
+          <div v-if="mcpSettings?.tools?.length" class="hermes-tool-wrap">
+            <label>开放给 Hermes Agent 的工具清单（共 {{ mcpSettings.tools.length }} 项）</label>
+            <div class="hermes-tool-grid">
+              <div
+                v-for="tool in mcpSettings.tools"
+                :key="tool.name"
+                :class="['hermes-tool-pill', { 'is-write': tool.write, 'is-disabled': !mcpForm.enabled || (tool.write && !mcpForm.allowWrite) }]"
+                :title="tool.description"
+              >
+                <span class="mono">{{ tool.name }}</span>
+                <small>{{ tool.title }} · {{ tool.write ? '写' : '读' }}</small>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="hermes-snippet-col">
+          <div class="hermes-tab-bar">
+            <button :class="['hermes-tab', { active: setupTab === 'yaml' }]" type="button" @click="setupTab = 'yaml'">config.yaml 完整配置</button>
+            <button :class="['hermes-tab', { active: setupTab === 'cli' }]" type="button" @click="setupTab = 'cli'">CLI 订阅命令</button>
+            <button :class="['hermes-tab', { active: setupTab === 'skill' }]" type="button" @click="setupTab = 'skill'">SKILL.md 推荐规范</button>
+            <button class="btn small" type="button" style="margin-left: auto" @click="copySnippet(activeSnippetText, '配置片段')">一键复制</button>
+          </div>
+          <pre class="hermes-code-box mono">{{ activeSnippetText }}</pre>
+        </div>
+      </div>
+    </section>
+
     <div class="grid routes-config-grid top-gap">
-      <!-- Panel 1: Services -->
+      <!-- Panel 1: Notification Services (Schema-driven) -->
       <section class="card routes-panel">
         <div class="card-head">
-          <div><b>通知服务</b><small>底层推送网关连接</small></div>
-          <button class="btn small" type="button" @click="showAppriseServiceForm = true">+ 添加服务</button>
+          <div>
+            <b>步骤 1 · 通知服务（Provider 实例）</b>
+            <small>配置下游推送网关地址、密钥与超时参数</small>
+          </div>
+          <button class="btn small" type="button" @click="openCreateServiceForm">+ 添加通知服务</button>
         </div>
         <div v-if="appriseServices.length" class="routes-item-list">
           <div v-for="service in appriseServices" :key="service.id" class="routes-item">
             <div class="routes-item-main">
               <div class="routes-item-title">
                 <b>{{ service.name }}</b>
-                <span class="status info">{{ notificationServiceLabel(service) }}</span>
+                <span class="status info">{{ providerName(service.type) }}</span>
                 <span :class="['status', service.enabled ? statusClass(service.lastStatus) : 'gray']">
                   {{ localizedRouteStatus(service.enabled, service.lastStatus) }}
                 </span>
               </div>
-              <small class="mono">{{ service.baseUrl }} · 超时 {{ service.notifyTimeoutSeconds || 15 }}s</small>
-              <small v-if="service.type === 'openilink'">
-                反向控制：{{ service.openilinkInboundEnabled ? `已开放 ${service.openilinkCapabilities.length} 项工具` : '未开启' }}
+              <small class="mono">
+                {{ service.baseUrl }} · 超时 {{ service.notifyTimeoutSeconds || 15 }}s
+                <template v-if="serviceSecretSummary(service)"> · {{ serviceSecretSummary(service) }}</template>
               </small>
               <small v-if="service.lastMessage" class="routes-diag-line" :title="redactInlineTokens(service.lastMessage)">
                 {{ redactInlineTokens(service.lastMessage) }}
               </small>
             </div>
             <div class="routes-item-actions">
-              <button class="btn small" type="button" :disabled="serviceBusy" @click="testAppriseService(service.id)">测试连接</button>
-              <button v-if="service.type === 'openilink'" class="btn small" type="button" @click="copyOpenILinkWebhookURL">复制 Webhook</button>
-              <button v-if="service.type === 'openilink'" class="btn small" type="button" @click="openAppriseTargetForm(service.id)">配 Token</button>
-              <button class="btn small" type="button" :disabled="serviceBusy" @click="editAppriseService(service)">编辑</button>
-              <button class="btn small ghost-danger" type="button" :disabled="serviceBusy" @click="deleteAppriseService(service)">删除</button>
+              <button class="btn small" type="button" :disabled="serviceBusy" @click="testService(service.id)">测试连接</button>
+              <button class="btn small" type="button" @click="openCreateTargetForm(service.id)">+ 配推送渠道</button>
+              <button class="btn small" type="button" :disabled="serviceBusy" @click="editService(service)">编辑</button>
+              <button class="btn small ghost-danger" type="button" :disabled="serviceBusy" @click="deleteService(service)">删除</button>
             </div>
           </div>
         </div>
-        <div v-else class="empty"><b>暂无通知服务</b><small>请先添加 Apprise API 或 OpeniLink Hub 服务地址。</small></div>
+        <div v-else class="empty">
+          <b>尚未配置通知服务</b>
+          <small>点击右上角添加通知服务（如 Hermes Agent 网关）。</small>
+        </div>
       </section>
 
-      <!-- Panel 2: Targets -->
+      <!-- Panel 2: Notification Targets (Schema-driven) -->
       <section class="card routes-panel">
         <div class="card-head">
-          <div><b>接收渠道 Target</b><small>绑定推送接收方与变量模板</small></div>
-          <button class="btn small" type="button" :disabled="appriseServices.length === 0" @click="openAppriseTargetForm()">+ 添加渠道</button>
+          <div>
+            <b>步骤 2 · 推送渠道（Target）</b>
+            <small>绑定具体路由、接收方与短信正文模板</small>
+          </div>
+          <button class="btn small" type="button" :disabled="appriseServices.length === 0" @click="openCreateTargetForm()">+ 添加推送渠道</button>
         </div>
         <div v-if="channels.length" class="routes-item-list">
           <div v-for="ch in channels" :key="ch.id" class="routes-item">
             <div class="routes-item-main">
               <div class="routes-item-title">
                 <b>{{ ch.name }}</b>
+                <span class="status info">{{ providerName(serviceOfTarget(ch)?.type || '') }}</span>
                 <span :class="['status', ch.enabled ? statusClass(ch.lastStatus) : 'gray']">
                   {{ localizedRouteStatus(ch.enabled, ch.lastStatus) }}
                 </span>
               </div>
-              <small v-if="isOpenILinkService(ch.serviceId)">
-                {{ ch.serviceName }} · {{ ch.recipient || '默认接收人' }}
-              </small>
-              <small v-else>
-                {{ ch.serviceName }} · key={{ redactInlineTokens(ch.configKey) }}
-                <template v-if="ch.tags?.length"> · 标签: {{ ch.tags.map((t) => (t === 'all' ? '全部' : t)).join(', ') }}</template>
+              <small class="mono">
+                {{ ch.serviceName }}
+                <template v-if="ch.config?.route || ch.configKey"> · route: {{ ch.config?.route || ch.configKey }}</template>
+                <template v-if="ch.config?.recipient || ch.recipient"> · 目标: {{ ch.config?.recipient || ch.recipient }}</template>
               </small>
               <small v-if="ch.description" class="routes-diag-line" :title="redactInlineTokens(ch.description)">
                 {{ redactInlineTokens(ch.description) }}
               </small>
             </div>
             <div class="routes-item-actions">
-              <button class="btn small" type="button" :disabled="targetBusy" @click="testAppriseTarget(ch)">发测试通知</button>
-              <button v-if="isOpenILinkInboundEnabled(ch.serviceId)" class="btn small" type="button" :disabled="targetBusy" @click="syncOpenILinkTools(ch)">同步 Tools</button>
-              <button class="btn small" type="button" :disabled="targetBusy" @click="editAppriseTarget(ch)">编辑</button>
-              <button class="btn small ghost-danger" type="button" :disabled="targetBusy" @click="deleteAppriseTarget(ch)">删除</button>
+              <button class="btn small" type="button" :disabled="targetBusy" @click="testTarget(ch)">发测试推送</button>
+              <button class="btn small" type="button" :disabled="targetBusy" @click="editTarget(ch)">编辑</button>
+              <button class="btn small ghost-danger" type="button" :disabled="targetBusy" @click="deleteTarget(ch)">删除</button>
             </div>
           </div>
         </div>
-        <div v-else class="empty"><b>暂无接收渠道</b><small>添加渠道绑定具体机器人与通知正文模板。</small></div>
+        <div v-else class="empty">
+          <b>暂无推送渠道</b>
+          <small>先添加左侧通知服务，再创建一个推送渠道即可接收短信和保活提醒。</small>
+        </div>
       </section>
     </div>
 
     <!-- Panel 3: Routing Rules -->
     <section class="card routes-rules-panel top-gap">
-        <div class="card-head">
-          <div>
-            <b>短信路由规则</b>
-            <small>规则内字段为 AND 关系，关键词为 OR 关系；多条命中自动去重合并渠道</small>
-          </div>
-          <button class="btn small primary" type="button" :disabled="channels.length === 0" @click="showRoutingRuleForm = true">+ 新增规则</button>
+      <div class="card-head">
+        <div>
+          <b>步骤 3 · 短信路由规则（可选）</b>
+          <small>规则内字段为 AND 关系，关键词为 OR 关系；未设置启用规则时，全部短信将自动推送至所有已启用渠道</small>
         </div>
+        <button class="btn small primary" type="button" :disabled="channels.length === 0" @click="showRoutingRuleForm = true">+ 新增规则</button>
+      </div>
       <div v-if="rules.length > 0" class="routes-table-wrap">
         <table>
           <thead>
@@ -626,7 +909,7 @@ async function deleteRoutingRule(rule: RoutingRule) {
               <td class="routes-condition">{{ routingRuleConditions(rule) }}</td>
               <td>
                 <span v-if="routingRuleTargets(rule)">{{ routingRuleTargets(rule) }}</span>
-                <span v-else class="status warn">未绑定接收渠道</span>
+                <span v-else class="status warn">未绑定推送渠道</span>
               </td>
               <td><span :class="['status', rule.enabled ? 'ok' : 'gray']">{{ rule.enabled ? '启用中' : '已停用' }}</span></td>
               <td>
@@ -641,128 +924,109 @@ async function deleteRoutingRule(rule: RoutingRule) {
       </div>
       <div v-else class="empty">
         <b>尚未设置定制路由规则</b>
-        <small>当前默认策略：所有新收到的短信将自动推送至全部已启用的接收渠道 Target。</small>
+        <small>当前默认策略：所有新收到的短信将自动推送至全部已启用的推送渠道。</small>
       </div>
     </section>
 
-    <!-- Service Modal -->
-    <div v-if="showAppriseServiceForm" class="modal-backdrop" @click.self="resetAppriseServiceForm">
-      <form class="card form modal" @submit.prevent="saveAppriseService">
+    <!-- Schema-Driven Service Modal -->
+    <div v-if="showServiceForm" class="modal-backdrop" @click.self="resetServiceForm">
+      <form class="card form modal" @submit.prevent="saveService">
         <div class="card-head">
-          <div><b>{{ editingAppriseServiceId ? '编辑通知服务' : '新增通知服务' }}</b><small>配置 Apprise API 或 OpeniLink Hub</small></div>
-          <button class="btn small" type="button" @click="resetAppriseServiceForm">关闭</button>
-        </div>
-        <label>服务类型</label>
-        <select v-model="appriseServiceForm.type" class="field">
-          <option value="apprise">Apprise API</option>
-          <option value="openilink">OpeniLink Hub</option>
-        </select>
-        <label>服务名称</label>
-        <input v-model="appriseServiceForm.name" class="field" :placeholder="appriseServiceForm.type === 'openilink' ? '例如：家庭微信机器人' : '例如：主 Apprise API'" required>
-        <label>{{ appriseServiceForm.type === 'openilink' ? 'OpeniLink Hub 地址' : 'Apprise API 地址' }}</label>
-        <input v-model="appriseServiceForm.baseUrl" class="field" type="url" :placeholder="appriseServiceForm.type === 'openilink' ? 'http://openilink-hub:9800' : 'http://apprise:8000'" required>
-        <template v-if="appriseServiceForm.type === 'openilink'">
-          <small>Hub 地址用于连接测试；安装实例 App Token 在保存服务后通过“配 Token”添加。</small>
-          <label>Webhook 接收地址</label>
-          <div class="webhook-url-row">
-            <input class="field mono" :value="openILinkWebhookURL" readonly>
-            <button class="btn" type="button" @click="copyOpenILinkWebhookURL">复制</button>
+          <div>
+            <b>{{ editingServiceId ? '编辑通知服务' : '新增通知服务' }}</b>
+            <small>{{ activeServiceProvider?.description || '配置通知网关参数' }}</small>
           </div>
-          <label class="checkbox-row"><input v-model="appriseServiceForm.openilinkInboundEnabled" type="checkbox"> 启用 OpeniLink 反向控制</label>
-          <template v-if="appriseServiceForm.openilinkInboundEnabled">
-            <label>Webhook Secret</label>
-            <input
-              v-model="appriseServiceForm.openilinkWebhookSecret"
-              class="field"
-              type="password"
-              autocomplete="new-password"
-              :placeholder="editingAppriseServiceId && editingServiceHasSecret ? '已配置密钥，留空保持不变' : '输入 Webhook 签名密钥'"
-              :required="!editingAppriseServiceId || !editingServiceHasSecret"
-            >
-            <label>允许的 Installation ID（逗号分隔）</label>
-            <input v-model="appriseServiceForm.openilinkInstallationIdsText" class="field" placeholder="inst_xxx" required>
-            <label>开放功能</label>
-            <div class="form-grid-2">
-              <label v-for="capability in openILinkCapabilityOptions" :key="capability.value" class="checkbox-row">
-                <input v-model="appriseServiceForm.openilinkCapabilities" type="checkbox" :value="capability.value"> {{ capability.label }}
-              </label>
-            </div>
-          </template>
+          <button class="btn small" type="button" @click="resetServiceForm">关闭</button>
+        </div>
+
+        <template v-if="providers.length > 1">
+          <label>通知类型（Provider）</label>
+          <select v-model="serviceForm.type" class="field" :disabled="!!editingServiceId" @change="onServiceProviderChange">
+            <option v-for="p in providers" :key="p.type" :value="p.type">{{ p.name }}</option>
+          </select>
         </template>
-        <label>通知超时（秒）</label>
-        <input v-model.number="appriseServiceForm.notifyTimeoutSeconds" class="field" type="number" min="3" max="120" step="1" required>
-        <label class="checkbox-row"><input v-model="appriseServiceForm.enabled" type="checkbox"> 启用通知分发</label>
-        <div class="toolbar" style="justify-content: flex-end">
-          <button class="btn" type="button" @click="resetAppriseServiceForm">取消</button>
-          <button
-            class="btn primary"
-            type="submit"
-            :disabled="serviceBusy || (appriseServiceForm.type === 'openilink' && appriseServiceForm.openilinkInboundEnabled && appriseServiceForm.openilinkCapabilities.length === 0)"
+
+        <label>服务名称</label>
+        <input v-model="serviceForm.name" class="field" placeholder="例如：Hermes Agent 主机" required>
+
+        <label>{{ activeServiceProvider?.baseUrlLabel || '服务地址' }}</label>
+        <input
+          v-model="serviceForm.baseUrl"
+          class="field mono"
+          type="url"
+          :placeholder="activeServiceProvider?.defaultBaseUrl || 'http://192.168.1.50:8644'"
+          required
+        >
+        <small v-if="activeServiceProvider?.baseUrlHelp">{{ activeServiceProvider.baseUrlHelp }}</small>
+
+        <template v-for="field in activeServiceProvider?.serviceFields || []" :key="field.key">
+          <label>{{ field.label }}</label>
+          <input
+            v-model="serviceForm.config[field.key]"
+            class="field mono"
+            :type="field.type === 'password' ? 'password' : field.type === 'url' ? 'url' : 'text'"
+            :autocomplete="field.type === 'password' ? 'new-password' : 'off'"
+            :placeholder="field.type === 'password' && editingServiceId && editingServiceSecrets[field.key] ? '已配置密钥，留空保持不变' : (field.placeholder || '')"
+            :required="field.required && !(field.type === 'password' && editingServiceId && editingServiceSecrets[field.key])"
           >
-            {{ serviceBusy ? '保存中...' : (editingAppriseServiceId ? '保存修改' : '添加服务') }}
+          <small v-if="field.help">{{ field.help }}</small>
+        </template>
+
+        <label>通知超时（秒）</label>
+        <input v-model.number="serviceForm.notifyTimeoutSeconds" class="field" type="number" min="3" max="120" step="1" required>
+        <label class="checkbox-row"><input v-model="serviceForm.enabled" type="checkbox"> 启用此通知服务</label>
+        <div class="toolbar" style="justify-content: flex-end">
+          <button class="btn" type="button" @click="resetServiceForm">取消</button>
+          <button class="btn primary" type="submit" :disabled="serviceBusy">
+            {{ serviceBusy ? '保存中...' : (editingServiceId ? '保存修改' : '添加服务') }}
           </button>
         </div>
       </form>
     </div>
 
-    <!-- Target Modal -->
-    <div v-if="showAppriseForm" class="modal-backdrop" @click.self="resetAppriseTargetForm">
-      <form class="card form modal routes-target-modal" @submit.prevent="createAppriseTarget">
+    <!-- Schema-Driven Target Modal -->
+    <div v-if="showTargetForm" class="modal-backdrop" @click.self="resetTargetForm">
+      <form class="card form modal routes-target-modal" @submit.prevent="saveTarget">
         <div class="card-head">
-          <div><b>{{ editingAppriseTargetId ? '编辑接收渠道 Target' : '新增接收渠道 Target' }}</b><small>配置接收方与短信模板</small></div>
-          <button class="btn small" type="button" @click="resetAppriseTargetForm">关闭</button>
+          <div><b>{{ editingTargetId ? '编辑推送渠道' : '新增推送渠道' }}</b><small>绑定通知服务、目标参数与正文模板</small></div>
+          <button class="btn small" type="button" @click="resetTargetForm">关闭</button>
         </div>
         <div class="form-grid-2">
           <div class="form-section">
             <label>所属通知服务</label>
-            <select v-model="appriseForm.serviceId" class="field" required @change="syncTargetServiceFields">
+            <select v-model="targetForm.serviceId" class="field" required @change="onTargetServiceChange">
               <option v-for="service in appriseServices" :key="service.id" :value="service.id">
-                {{ service.name }} / {{ notificationServiceLabel(service) }}
+                {{ service.name }} / {{ providerName(service.type) }}
               </option>
             </select>
           </div>
           <div class="form-section">
             <label>渠道名称</label>
-            <input v-model="appriseForm.name" class="field" placeholder="例如：微信验证码机器人" required>
+            <input v-model="targetForm.name" class="field" placeholder="例如：QQBot 短信通知" required>
           </div>
-          <template v-if="isOpenILinkService(appriseForm.serviceId)">
-            <div class="form-section">
-              <label>安装实例 App Token</label>
-              <input
-                v-model="appriseForm.configKey"
-                class="field"
-                type="password"
-                autocomplete="new-password"
-                :placeholder="editingAppriseTargetId ? '已配置 App Token，留空保持不变' : '粘贴 OpeniLink App Token'"
-                :required="!editingAppriseTargetId"
-              >
-            </div>
-            <div class="form-section">
-              <label>接收人</label>
-              <input v-model="appriseForm.recipient" class="field" placeholder="留空使用默认接收人">
-            </div>
-          </template>
-          <template v-else>
-            <div class="form-section">
-              <label>Config Key</label>
-              <input v-model="appriseForm.configKey" class="field" placeholder="default" required>
-            </div>
-            <div class="form-section">
-              <label>Tags（逗号分隔）</label>
-              <input v-model="appriseForm.tagsText" class="field" placeholder="all,verification">
-            </div>
-          </template>
+          <div v-for="field in activeTargetProvider?.targetFields || []" :key="field.key" class="form-section">
+            <label>{{ field.label }}</label>
+            <input
+              v-model="targetForm.config[field.key]"
+              class="field mono"
+              :type="field.type === 'password' ? 'password' : field.type === 'url' ? 'url' : 'text'"
+              :autocomplete="field.type === 'password' ? 'new-password' : 'off'"
+              :placeholder="field.type === 'password' && editingTargetId && editingTargetSecrets[field.key] ? '已配置密钥，留空保持不变' : (field.placeholder || '')"
+              :required="field.required && !(field.type === 'password' && editingTargetId && editingTargetSecrets[field.key])"
+            >
+            <small v-if="field.help">{{ field.help }}</small>
+          </div>
         </div>
         <label>标题模板</label>
-        <input v-model="appriseForm.titleTemplate" class="field" placeholder="短信来自 {{sender}}">
+        <input v-model="targetForm.titleTemplate" class="field" placeholder="短信来自 {{sender}}">
         <label>内容模板</label>
-        <textarea v-model="appriseForm.bodyTemplate" placeholder="{{body}}"></textarea>
-        <small v-pre>支持变量：{{sender}}、{{body}}、{{device}}、{{timestamp}}</small>
-        <label class="checkbox-row"><input v-model="appriseForm.enabled" type="checkbox"> 启用该渠道</label>
+        <textarea v-model="targetForm.bodyTemplate" placeholder="{{body}}"></textarea>
+        <small v-pre>支持变量：{{sender}}、{{body}}、{{device}}、{{timestamp}}、{{tag}}</small>
+        <label class="checkbox-row"><input v-model="targetForm.enabled" type="checkbox"> 启用该推送渠道</label>
         <div class="toolbar" style="justify-content: flex-end">
-          <button class="btn" type="button" @click="resetAppriseTargetForm">取消</button>
+          <button class="btn" type="button" @click="resetTargetForm">取消</button>
           <button class="btn primary" type="submit" :disabled="targetBusy">
-            {{ targetBusy ? '保存中...' : (editingAppriseTargetId ? '保存修改' : '保存渠道') }}
+            {{ targetBusy ? '保存中...' : (editingTargetId ? '保存修改' : '保存渠道') }}
           </button>
         </div>
       </form>
@@ -818,7 +1082,7 @@ async function deleteRoutingRule(rule: RoutingRule) {
           </div>
 
           <div class="form-section">
-            <label>推送至渠道 Target（至少点选 1 个已启用渠道）</label>
+            <label>推送至渠道（至少点选 1 个已启用渠道）</label>
             <div class="multi-check-grid">
               <button
                 v-for="target in channels"

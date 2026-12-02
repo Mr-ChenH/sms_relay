@@ -22,14 +22,11 @@ func TestSecurityBlocksCrossOriginAndRedactsSecrets(t *testing.T) {
 	defer st.Close()
 
 	_, err = st.CreateAppriseService(model.CreateAppriseServiceRequest{
-		Type:                     "openilink",
-		Name:                     "OpeniLink",
-		BaseURL:                  "http://openilink.local",
-		Enabled:                  true,
-		OpenILinkInboundEnabled:  true,
-		OpenILinkWebhookSecret:   "top-secret-webhook-key",
-		OpenILinkInstallationIDs: []string{"inst-1"},
-		OpenILinkCapabilities:    []string{"get_overview"},
+		Type:    "hermes",
+		Name:    "Hermes Agent",
+		BaseURL: "http://hermes.local:8644",
+		Config:  map[string]string{"secret": "top-secret-webhook-key"},
+		Enabled: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -51,7 +48,7 @@ func TestSecurityBlocksCrossOriginAndRedactsSecrets(t *testing.T) {
 		t.Fatalf("unexpected CORS header for evil origin: %q", gotCORS)
 	}
 
-	// 2. Same-origin request succeeds and redacts OpeniLink webhook secret
+	// 2. Same-origin request succeeds and redacts provider password fields generically
 	sameReq := httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/admin/apprise-services", nil)
 	sameReq.Header.Set("Origin", "http://localhost:8080")
 	sameRes := httptest.NewRecorder()
@@ -62,8 +59,16 @@ func TestSecurityBlocksCrossOriginAndRedactsSecrets(t *testing.T) {
 	if strings.Contains(sameRes.Body.String(), "top-secret-webhook-key") {
 		t.Fatalf("plaintext webhook secret leaked in response: %s", sameRes.Body.String())
 	}
-	if !strings.Contains(sameRes.Body.String(), `"hasOpenilinkWebhookSecret":true`) {
-		t.Fatalf("expected hasOpenilinkWebhookSecret=true in response: %s", sameRes.Body.String())
+	if !strings.Contains(sameRes.Body.String(), `"hasSecrets":{"secret":true}`) {
+		t.Fatalf("expected hasSecrets.secret=true in response: %s", sameRes.Body.String())
+	}
+
+	// 3. Provider metadata endpoint advertises registered providers
+	provReq := httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/admin/notify-providers", nil)
+	provRes := httptest.NewRecorder()
+	handler.ServeHTTP(provRes, provReq)
+	if provRes.Code != http.StatusOK || !strings.Contains(provRes.Body.String(), `"type":"hermes"`) {
+		t.Fatalf("notify-providers response = %d %s", provRes.Code, provRes.Body.String())
 	}
 }
 

@@ -2,102 +2,165 @@ package notify
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 )
 
-func TestNotifyAllowsSlowUpstreamWithinConfiguredTimeout(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestHermesSendAllowsSlowUpstreamWithinConfiguredTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		time.Sleep(80 * time.Millisecond)
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
 
 	client := NewClient()
-	result := client.NotifyAt(context.Background(), server.URL, 250*time.Millisecond, Message{Key: "test", Body: "hello"})
-	if !result.OK || result.StatusCode != http.StatusOK {
-		t.Fatalf("NotifyAt() = %+v", result)
+	result := client.Send(context.Background(), "hermes", server.URL, 250*time.Millisecond, nil, map[string]string{"route": "smshub"}, Message{Body: "hello"})
+	if !result.OK || result.StatusCode != http.StatusAccepted {
+		t.Fatalf("Send() = %+v", result)
 	}
 }
 
-func TestNotifyStopsAtConfiguredTimeout(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestHermesSendStopsAtConfiguredTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		time.Sleep(150 * time.Millisecond)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
 
 	client := NewClient()
-	result := client.NotifyAt(context.Background(), server.URL, 30*time.Millisecond, Message{Key: "test", Body: "hello"})
+	result := client.Send(context.Background(), "hermes", server.URL, 30*time.Millisecond, nil, map[string]string{"route": "smshub"}, Message{Body: "hello"})
 	if result.OK || result.Message == "" {
-		t.Fatalf("NotifyAt() = %+v, want timeout failure", result)
+		t.Fatalf("Send() = %+v, want timeout failure", result)
 	}
 }
 
-func TestNotifyOpenILinkAtUsesAppriseEndpointAndBasicAuth(t *testing.T) {
-	var got openILinkMessage
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/bot/v1/apprise" || r.URL.Query().Get("to") != "user@im.wechat" {
-			t.Errorf("request URL = %s", r.URL.String())
-		}
-		username, password, ok := r.BasicAuth()
-		if !ok || username != "app-token" || password != "" {
-			t.Errorf("basic auth = %q, %q, %v", username, password, ok)
-		}
-		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
-			t.Fatal(err)
-		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
+func TestHermesSendIncludesHMACGitlabTokenAndSMSContext(t *testing.T) {
+	secret := "hermes-super-secret"
+	var gotPayload HermesPayload
+	var gotBody []byte
+	var gotHubSig, gotWebhookSig, gotGitlabToken, gotEvent, gotReqID string
 
-	client := NewClient()
-	result := client.NotifyOpenILinkAt(context.Background(), server.URL, time.Second, Message{
-		Key: "app-token", Recipient: "user@im.wechat", Title: "SMS from 10086", Body: "hello", Type: "info",
-	})
-	if !result.OK || result.StatusCode != http.StatusOK {
-		t.Fatalf("NotifyOpenILinkAt() = %+v", result)
-	}
-	if got.Version != "1.0" || got.Title != "SMS from 10086" || got.Message != "hello" || got.Type != "info" {
-		t.Fatalf("payload = %+v", got)
-	}
-}
-
-func TestUpdateOpenILinkToolsAt(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPut || r.URL.Path != "/bot/v1/installation/tools" {
+		if r.Method != http.MethodPost || r.URL.Path != "/webhooks/smshub" {
 			t.Errorf("request = %s %s", r.Method, r.URL.Path)
 		}
-		if r.Header.Get("Authorization") != "Bearer app-token" {
-			t.Errorf("authorization = %q", r.Header.Get("Authorization"))
-		}
-		var payload struct {
-			Tools []OpenILinkTool `json:"tools"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		gotHubSig = r.Header.Get("X-Hub-Signature-256")
+		gotWebhookSig = r.Header.Get("X-Webhook-Signature")
+		gotGitlabToken = r.Header.Get("X-Gitlab-Token")
+		gotEvent = r.Header.Get("X-Webhook-Event")
+		gotReqID = r.Header.Get("X-Request-ID")
+		var err error
+		gotBody, err = io.ReadAll(r.Body)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if len(payload.Tools) != 1 || payload.Tools[0].Name != "send_sms" || payload.Tools[0].Command != "send_sms" {
-			t.Errorf("tools = %#v", payload.Tools)
+		if err := json.Unmarshal(gotBody, &gotPayload); err != nil {
+			t.Fatal(err)
 		}
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
 
-	result := NewClient().UpdateOpenILinkToolsAt(context.Background(), server.URL, time.Second, "app-token", []OpenILinkTool{{
-		Name: "send_sms", Command: "send_sms", Description: "send",
-	}})
-	if !result.OK || result.StatusCode != http.StatusOK {
-		t.Fatalf("UpdateOpenILinkToolsAt() = %+v", result)
+	result := NewClient().Send(
+		context.Background(),
+		"hermes",
+		server.URL,
+		time.Second,
+		map[string]string{"secret": secret},
+		map[string]string{"route": "smshub", "recipient": "qq-openid-123"},
+		Message{
+			Event:     "sms.received",
+			RequestID: "sms-42-tgt-1",
+			Title:     "短信来自 10086",
+			Body:      "您的验证码是 654321",
+			SMS: &SMSContext{
+				ID:         "sms-42",
+				DeviceID:   "dev-1",
+				DeviceName: "槽1",
+				Sender:     "10086",
+				Body:       "您的验证码是 654321",
+			},
+		},
+	)
+	if !result.OK || result.StatusCode != http.StatusAccepted {
+		t.Fatalf("Send() = %+v", result)
+	}
+
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(gotBody)
+	expectedSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if gotHubSig != expectedSig || gotWebhookSig != expectedSig || gotGitlabToken != secret {
+		t.Fatalf("signatures mismatch: hub=%q webhook=%q gitlab=%q wantSig=%q wantSecret=%q", gotHubSig, gotWebhookSig, gotGitlabToken, expectedSig, secret)
+	}
+	if gotEvent != "sms.received" || gotReqID != "sms-42-tgt-1" {
+		t.Fatalf("headers mismatch: event=%q reqId=%q", gotEvent, gotReqID)
+	}
+	if gotPayload.Source != "sms-hub" || gotPayload.Recipient != "qq-openid-123" || gotPayload.SMS == nil || gotPayload.SMS.Sender != "10086" {
+		t.Fatalf("payload = %+v", gotPayload)
 	}
 }
 
-func TestNotifyOpenILinkAtRequiresToken(t *testing.T) {
-	result := NewClient().NotifyOpenILinkAt(context.Background(), "http://example.test", time.Second, Message{Body: "hello"})
-	if result.OK || result.Message != "OpeniLink app token is required" {
-		t.Fatalf("NotifyOpenILinkAt() = %+v", result)
+func TestHermesCheckProbesHealthEndpoint(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/health" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok","platform":"webhook"}`))
+	}))
+	defer server.Close()
+
+	res := NewClient().CheckService(context.Background(), "hermes", server.URL, nil)
+	if !res.OK || res.StatusCode != http.StatusOK {
+		t.Fatalf("CheckService() = %+v", res)
+	}
+}
+
+type mockCustomProvider struct {
+	sentBody string
+}
+
+func (m *mockCustomProvider) Spec() ProviderSpec {
+	return ProviderSpec{
+		Type:         "custom_demo",
+		Name:         "Custom Demo",
+		BaseURLLabel: "Endpoint",
+	}
+}
+func (m *mockCustomProvider) ValidateService(string, map[string]string) error { return nil }
+func (m *mockCustomProvider) ValidateTarget(map[string]string) error          { return nil }
+func (m *mockCustomProvider) FormatTargetSummary(name string, _ map[string]string) string {
+	return name + " / custom"
+}
+func (m *mockCustomProvider) Check(context.Context, *http.Client, string, map[string]string) Result {
+	return Result{OK: true, StatusCode: 200, Message: "ok"}
+}
+func (m *mockCustomProvider) Send(_ context.Context, _ *http.Client, _ string, _ time.Duration, _, _ map[string]string, msg Message) Result {
+	m.sentBody = msg.Body
+	return Result{OK: true, StatusCode: 200, Message: "sent"}
+}
+
+func TestClientSupportsPluggableProviderRegistration(t *testing.T) {
+	client := NewClient()
+	custom := &mockCustomProvider{}
+	client.Register(custom)
+
+	if len(client.Providers()) < 2 {
+		t.Fatalf("Providers() = %+v, want >= 2", client.Providers())
+	}
+	res := client.Send(context.Background(), "custom_demo", "http://demo.local", time.Second, nil, nil, Message{Body: "extensible!"})
+	if !res.OK || custom.sentBody != "extensible!" {
+		t.Fatalf("custom provider send failed: res=%+v body=%q", res, custom.sentBody)
+	}
+	unknown := client.Send(context.Background(), "unknown_type", "http://demo.local", time.Second, nil, nil, Message{Body: "x"})
+	if unknown.OK {
+		t.Fatalf("expected unknown provider failure, got %+v", unknown)
 	}
 }

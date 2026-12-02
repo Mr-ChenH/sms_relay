@@ -1234,6 +1234,51 @@ td small { display: block; margin-top: 3px; }
 .routes-multi-select { min-height: 104px; padding: 6px 8px; }
 .webhook-url-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 
+.hermes-mcp-panel { overflow: hidden; }
+.hermes-mcp-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 18px; padding: 16px; align-items: start; }
+.hermes-mcp-controls { display: grid; gap: 12px; min-width: 0; }
+.hermes-switch-box { display: grid; gap: 8px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-subtle); }
+.hermes-tool-wrap { display: grid; gap: 8px; }
+.hermes-tool-wrap > label { font-size: 12px; font-weight: 600; color: var(--muted); }
+.hermes-tool-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.hermes-tool-pill { padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); display: grid; gap: 2px; font-size: 12px; }
+.hermes-tool-pill.is-write { border-color: #fde68a; background: #fffbeb; }
+.hermes-tool-pill.is-disabled { opacity: 0.45; }
+.hermes-tool-pill small { color: var(--muted); font-size: 11px; }
+.hermes-snippet-col { display: grid; gap: 8px; min-width: 0; }
+.hermes-tab-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.hermes-tab { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 8px; padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.hermes-tab.active { border-color: var(--brand); color: var(--brand); background: var(--brand-soft, #eef2ff); }
+.hermes-code-box { margin: 0; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line); background: #0f172a; color: #e2e8f0; font-size: 12px; line-height: 1.55; overflow-x: auto; max-height: 360px; white-space: pre; }
+
+/* ---- Data Backup & Migration ---- */
+.backup-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; }
+.backup-panel { display: flex; flex-direction: column; min-width: 0; }
+.backup-panel-body { padding: 16px; display: grid; gap: 14px; flex: 1; align-content: start; }
+.backup-actions-col { display: grid; gap: 10px; }
+.backup-note-box { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel-subtle); font-size: 12.5px; color: var(--muted); display: grid; gap: 6px; }
+.backup-note-box b { color: var(--ink); }
+.backup-note-box ul { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
+.backup-dropzone { border: 1.5px dashed var(--line-strong, #cbd5e1); border-radius: 12px; padding: 24px 16px; text-align: center; cursor: pointer; display: grid; gap: 6px; background: var(--panel-subtle); transition: border-color .15s ease, background .15s ease; }
+.backup-dropzone:hover, .backup-dropzone.is-drag { border-color: var(--brand); background: var(--brand-soft, #eef2ff); }
+.backup-dropzone.has-file { border-style: solid; border-color: var(--ok); background: #f0fdf4; }
+.backup-dropzone b { font-size: 13.5px; color: var(--ink); word-break: break-all; }
+.backup-dropzone small { color: var(--muted); }
+.backup-preview-box { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel-subtle); display: grid; gap: 10px; }
+.backup-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.backup-preview-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.backup-preview-grid > div { padding: 8px 10px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); display: grid; gap: 2px; }
+.backup-preview-grid span { font-size: 11px; color: var(--muted); }
+.backup-preview-grid b { font-size: 13px; color: var(--ink); }
+.backup-mode-group { display: grid; gap: 8px; }
+.backup-mode-option { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; cursor: pointer; background: var(--panel); }
+.backup-mode-option input { margin-top: 3px; }
+.backup-mode-option b { display: block; font-size: 13px; }
+.backup-mode-option small { display: block; color: var(--muted); margin-top: 2px; }
+.backup-steps-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; padding: 16px; }
+.backup-step { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel-subtle); display: grid; gap: 6px; align-content: start; }
+.backup-step small { color: var(--muted); line-height: 1.5; }
+
 /* ---- Tools, Logs & Audit ---- */
 .offline-guard-bar { padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; border-color: #fde68a; background: #fffbeb; }
 .offline-guard-bar b { display: block; font-size: 13px; color: var(--warn); }
@@ -1451,6 +1496,9 @@ td small { display: block; margin-top: 3px; }
   .overview-cockpit-grid,
   .dialer-workspace,
   .routes-config-grid,
+  .hermes-mcp-grid,
+  .backup-grid,
+  .backup-steps-grid,
   .tools-control-grid,
   .audit-workspace {
     grid-template-columns: 1fr;

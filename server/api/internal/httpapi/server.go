@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"sms-forwarding/server/api/internal/lpa"
 	"sms-forwarding/server/api/internal/model"
@@ -49,12 +48,10 @@ type Server struct {
 	lpaRunner        *lpa.Runner
 	bridges          BridgeController
 	vowifi           VoWiFiController
-	events           *eventHub
-	smsNotifySem     chan struct{}
-	bgCtx            context.Context
-	bgCancel         context.CancelFunc
-	openILinkMu      sync.Mutex
-	openILinkReplies map[string]openILinkCachedReply
+	events          *eventHub
+	smsNotifySem    chan struct{}
+	bgCtx           context.Context
+	bgCancel        context.CancelFunc
 }
 
 func parseCommaOrigins(raw string) []string {
@@ -83,11 +80,10 @@ func New(s *store.Store, notifier *notify.Client, runners ...*lpa.Runner) *Serve
 		adminToken:       adminToken,
 		sessionValue:     deriveSessionToken(adminToken),
 		allowedOrigins:   parseCommaOrigins(os.Getenv("SMS_HUB_CORS_ORIGINS")),
-		events:           newEventHub(),
-		smsNotifySem:     make(chan struct{}, 8),
-		bgCtx:            bgCtx,
-		bgCancel:         bgCancel,
-		openILinkReplies: make(map[string]openILinkCachedReply),
+		events:          newEventHub(),
+		smsNotifySem:    make(chan struct{}, 8),
+		bgCtx:           bgCtx,
+		bgCancel:        bgCancel,
 	}
 	if len(runners) > 0 {
 		server.lpaRunner = runners[0]
@@ -122,7 +118,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/auth/status", s.authStatus)
 	mux.HandleFunc("POST /api/auth/login", s.authLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.authLogout)
-	mux.HandleFunc("POST /api/integrations/openilink/webhook", s.openILinkWebhook)
 
 	mux.HandleFunc("GET /api/ws/events", s.streamEvents)
 
@@ -138,6 +133,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/admin/outbound-sms", s.sendSMS)
 	mux.HandleFunc("GET /api/admin/commands", s.commands)
 	mux.HandleFunc("POST /api/admin/commands", s.createCommand)
+	mux.HandleFunc("GET /api/admin/notify-providers", s.notifyProviders)
 	mux.HandleFunc("GET /api/admin/apprise-services", s.appriseServices)
 	mux.HandleFunc("POST /api/admin/apprise-services", s.createAppriseService)
 	mux.HandleFunc("PUT /api/admin/apprise-services/{id}", s.updateAppriseService)
@@ -148,7 +144,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/admin/apprise-targets/{id}", s.updateAppriseTarget)
 	mux.HandleFunc("DELETE /api/admin/apprise-targets/{id}", s.deleteAppriseTarget)
 	mux.HandleFunc("POST /api/admin/notify-test", s.notifyTest)
-	mux.HandleFunc("POST /api/admin/openilink-targets/{id}/sync-tools", s.syncOpenILinkTools)
+	mux.HandleFunc("GET /api/admin/mcp-settings", s.mcpSettings)
+	mux.HandleFunc("PUT /api/admin/mcp-settings", s.updateMCPSettings)
 	mux.HandleFunc("GET /api/admin/routing-rules", s.rules)
 	mux.HandleFunc("POST /api/admin/routing-rules", s.createRule)
 	mux.HandleFunc("PUT /api/admin/routing-rules/{id}", s.updateRule)
@@ -165,6 +162,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/admin/logs", s.logs)
 	mux.HandleFunc("DELETE /api/admin/logs", s.clearLogs)
 	mux.HandleFunc("GET /api/admin/audit", s.audit)
+	mux.HandleFunc("GET /api/admin/backup/summary", s.backupSummary)
+	mux.HandleFunc("GET /api/admin/backup/export", s.exportBackupJSON)
+	mux.HandleFunc("GET /api/admin/backup/sqlite", s.exportBackupSQLite)
+	mux.HandleFunc("POST /api/admin/backup/import", s.importBackupJSON)
 
 	mux.HandleFunc("GET /api/admin/vowifi", s.vowifiOverview)
 	mux.HandleFunc("PUT /api/admin/vowifi/{deviceId}", s.updateVoWiFiConfig)

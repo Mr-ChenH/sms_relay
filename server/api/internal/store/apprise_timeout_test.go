@@ -7,112 +7,85 @@ import (
 	"sms-forwarding/server/api/internal/model"
 )
 
-func TestAppriseServiceNotificationTimeout(t *testing.T) {
+func TestNotificationServiceTimeoutAndSecretPreservation(t *testing.T) {
 	s := newEsimTaskTestStore(t)
 	service, err := s.CreateAppriseService(model.CreateAppriseServiceRequest{
-		Name: "Apprise", BaseURL: "http://apprise:8000", NotifyTimeoutSeconds: 30, Enabled: true,
+		Type:                 "hermes",
+		Name:                 "Hermes",
+		BaseURL:              "http://hermes.local:8644/",
+		Config:               map[string]string{"secret": "my-hermes-secret"},
+		NotifyTimeoutSeconds: 30,
+		Enabled:              true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if service.NotifyTimeoutSeconds != 30 {
-		t.Fatalf("timeout = %d, want 30", service.NotifyTimeoutSeconds)
+	if service.Type != "hermes" || service.BaseURL != "http://hermes.local:8644" || service.NotifyTimeoutSeconds != 30 {
+		t.Fatalf("service = %+v", service)
+	}
+	if service.Config["secret"] != "my-hermes-secret" {
+		t.Fatalf("secret = %q, want preserved", service.Config["secret"])
 	}
 
+	// Updating without re-sending secret must preserve the stored secret and clamp 0 timeout to default 15s
 	updated, err := s.UpdateAppriseService(service.ID, model.UpdateAppriseServiceRequest{
-		Name: "Apprise", BaseURL: "http://apprise:8000", NotifyTimeoutSeconds: 0, Enabled: true,
+		Type:                 "hermes",
+		Name:                 "Hermes",
+		BaseURL:              "http://hermes.local:8644",
+		Config:               map[string]string{"secret": ""},
+		NotifyTimeoutSeconds: 0,
+		Enabled:              true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if updated.NotifyTimeoutSeconds != 15 {
-		t.Fatalf("legacy/default timeout = %d, want 15", updated.NotifyTimeoutSeconds)
+		t.Fatalf("default timeout = %d, want 15", updated.NotifyTimeoutSeconds)
+	}
+	if updated.Config["secret"] != "my-hermes-secret" {
+		t.Fatalf("secret lost on update: %+v", updated.Config)
 	}
 }
 
-func TestOpenILinkServiceAndTargetConfiguration(t *testing.T) {
-	s := newEsimTaskTestStore(t)
-	service, err := s.CreateAppriseService(model.CreateAppriseServiceRequest{
-		Type: "openilink", Name: "WeChat", BaseURL: "http://openilink-hub:9800/", Enabled: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if service.Type != "openilink" || service.BaseURL != "http://openilink-hub:9800" {
-		t.Fatalf("service = %+v", service)
-	}
-
-	target, err := s.CreateAppriseTarget(model.CreateAppriseTargetRequest{
-		ServiceID: service.ID, Name: "Family", ConfigKey: "app-token", Recipient: "user@im.wechat", Enabled: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if target.Recipient != "user@im.wechat" {
-		t.Fatalf("recipient = %q", target.Recipient)
-	}
-	if target.Description != "WeChat / OpeniLink / recipient: user@im.wechat" {
-		t.Fatalf("description = %q", target.Description)
-	}
-	if strings.Contains(target.Description, "app-token") {
-		t.Fatal("target description leaks the OpeniLink app token")
-	}
-}
-
-func TestOpenILinkTargetRejectsDefaultToken(t *testing.T) {
-	s := newEsimTaskTestStore(t)
-	service, err := s.CreateAppriseService(model.CreateAppriseServiceRequest{
-		Type: "openilink", Name: "WeChat", BaseURL: "http://openilink-hub:9800", Enabled: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	_, err = s.CreateAppriseTarget(model.CreateAppriseTargetRequest{
-		ServiceID: service.ID, Name: "Invalid", ConfigKey: "default", Enabled: true,
-	})
-	if err == nil || !strings.Contains(err.Error(), "App Token") {
-		t.Fatalf("create error = %v", err)
-	}
-
-	target, err := s.CreateAppriseTarget(model.CreateAppriseTargetRequest{
-		ServiceID: service.ID, Name: "Valid", ConfigKey: "app-token", Enabled: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = s.UpdateAppriseTarget(target.ID, model.CreateAppriseTargetRequest{
-		ServiceID: service.ID, Name: "Invalid", ConfigKey: "DEFAULT", Enabled: true,
-	})
-	if err == nil || !strings.Contains(err.Error(), "App Token") {
-		t.Fatalf("update error = %v", err)
-	}
-}
-
-func TestOpenILinkInboundConfigurationRequiresSecurityFields(t *testing.T) {
+func TestNotificationServiceRejectsUnsupportedProvider(t *testing.T) {
 	s := newEsimTaskTestStore(t)
 	_, err := s.CreateAppriseService(model.CreateAppriseServiceRequest{
-		Type: "openilink", Name: "WeChat", BaseURL: "http://openilink-hub:9800", Enabled: true,
-		OpenILinkInboundEnabled: true,
+		Type:    "legacy_removed",
+		Name:    "Old",
+		BaseURL: "http://example.local",
+		Enabled: true,
 	})
-	if err == nil || !strings.Contains(err.Error(), "webhook secret") {
-		t.Fatalf("error = %v", err)
+	if err == nil || !strings.Contains(err.Error(), "unsupported notification provider") {
+		t.Fatalf("error = %v, want unsupported provider error", err)
 	}
+}
 
+func TestHermesTargetConfigAndSummary(t *testing.T) {
+	s := newEsimTaskTestStore(t)
 	service, err := s.CreateAppriseService(model.CreateAppriseServiceRequest{
-		Type: "openilink", Name: "WeChat", BaseURL: "http://openilink-hub:9800", Enabled: true,
-		OpenILinkInboundEnabled: true, OpenILinkWebhookSecret: "secret",
-		OpenILinkInstallationIDs: []string{" inst-1 ", "inst-1"},
-		OpenILinkCapabilities:    []string{"send_sms", "unknown", "get_overview"},
+		Type:    "hermes",
+		Name:    "Hermes 主机",
+		BaseURL: "http://hermes.local:8644",
+		Enabled: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(service.OpenILinkInstallationIDs) != 1 || len(service.OpenILinkCapabilities) != 2 {
-		t.Fatalf("service = %+v", service)
+
+	target, err := s.CreateAppriseTarget(model.CreateAppriseTargetRequest{
+		ServiceID: service.ID,
+		Name:      "QQBot 通知",
+		Config:    map[string]string{"route": "smshub", "recipient": "qq-123"},
+		Enabled:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if service.OpenILinkCapabilities[0] != "get_overview" || service.OpenILinkCapabilities[1] != "send_sms" {
-		t.Fatalf("capabilities = %#v", service.OpenILinkCapabilities)
+	if target.Config["route"] != "smshub" || target.Config["recipient"] != "qq-123" {
+		t.Fatalf("target.Config = %+v", target.Config)
+	}
+	if !strings.Contains(target.Description, "/webhooks/smshub") || !strings.Contains(target.Description, "qq-123") {
+		t.Fatalf("description = %q", target.Description)
 	}
 }
 

@@ -1,4 +1,4 @@
-export type Page = 'overview' | 'devices' | 'dialer' | 'sms' | 'send' | 'routes' | 'esim' | 'esim-profiles' | 'esim-subscriptions' | 'tools' | 'logs' | 'audit'
+export type Page = 'overview' | 'devices' | 'dialer' | 'sms' | 'send' | 'routes' | 'esim' | 'esim-profiles' | 'esim-subscriptions' | 'tools' | 'logs' | 'audit' | 'backup'
 
 export interface PublicConfig {
   apiBaseUrl: string
@@ -26,6 +26,7 @@ export interface Device {
   deviceId: string
   name: string
   status: string
+  adminDisabled?: boolean
   hardwareModel: string
   serialPort?: string
   slot?: number
@@ -85,32 +86,72 @@ export interface Dashboard {
   esimSubscriptions: EsimSubscription[]
 }
 
+export interface NotifyFieldSpec {
+  key: string
+  label: string
+  type: 'text' | 'password' | 'url'
+  required: boolean
+  default?: string
+  placeholder?: string
+  help?: string
+}
+
+export interface NotifyProviderSpec {
+  type: string
+  name: string
+  description: string
+  defaultBaseUrl?: string
+  baseUrlLabel: string
+  baseUrlHelp?: string
+  serviceFields: NotifyFieldSpec[]
+  targetFields: NotifyFieldSpec[]
+}
+
 export interface AppriseService {
   id: string
-  type: 'apprise' | 'openilink'
+  type: string
   name: string
   baseUrl: string
   notifyTimeoutSeconds: number
   enabled: boolean
-  openilinkInboundEnabled: boolean
-  openilinkWebhookSecret: string
-  hasOpenilinkWebhookSecret?: boolean
-  openilinkInstallationIds: string[]
-  openilinkCapabilities: string[]
+  config?: Record<string, string>
+  hasSecrets?: Record<string, boolean>
+  hasHermesWebhookSecret?: boolean
   lastStatus: string
   lastMessage: string
 }
 
 export interface CreateAppriseServiceRequest {
-  type: 'apprise' | 'openilink'
+  type: string
   name: string
   baseUrl: string
   notifyTimeoutSeconds: number
   enabled: boolean
-  openilinkInboundEnabled: boolean
-  openilinkWebhookSecret: string
-  openilinkInstallationIds: string[]
-  openilinkCapabilities: string[]
+  config?: Record<string, string>
+}
+
+export interface MCPToolInfo {
+  name: string
+  title: string
+  description: string
+  write: boolean
+}
+
+export interface MCPSettings {
+  enabled: boolean
+  allowWrite: boolean
+  token: string
+  hasToken: boolean
+  endpointUrl: string
+  lanEndpointUrl?: string
+  tools: MCPToolInfo[]
+}
+
+export interface UpdateMCPSettingsRequest {
+  enabled: boolean
+  allowWrite: boolean
+  token?: string
+  regenerateToken?: boolean
 }
 
 export interface AppriseTarget {
@@ -118,6 +159,8 @@ export interface AppriseTarget {
   serviceId: string
   serviceName: string
   name: string
+  config?: Record<string, string>
+  hasSecrets?: Record<string, boolean>
   configKey: string
   recipient: string
   tags: string[]
@@ -131,8 +174,9 @@ export interface AppriseTarget {
 export interface CreateAppriseTargetRequest {
   serviceId: string
   name: string
-  configKey: string
-  recipient: string
+  config?: Record<string, string>
+  configKey?: string
+  recipient?: string
   tags: string[]
   enabled: boolean
   titleTemplate: string
@@ -351,6 +395,28 @@ export interface USSDResponse {
   channel: string
   text: string
   waitingReply: boolean
+}
+
+export interface BackupSummary {
+  schemaVersion: number
+  dbSizeBytes: number
+  devices: number
+  sms: number
+  notifyServices: number
+  notifyTargets: number
+  routingRules: number
+  esimProfiles: number
+  esimTasks: number
+  esimSubscriptions: number
+  keepaliveRuns: number
+  vowifiConfigs: number
+  callRecords: number
+  logs: number
+  audit: number
+  commands: number
+  mcpEnabled: boolean
+  mcpAllowWrite: boolean
+  generatedAt: string
 }
 
 export interface AuthStatus {

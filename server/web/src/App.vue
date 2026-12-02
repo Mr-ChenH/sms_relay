@@ -50,6 +50,7 @@ const EsimSubscriptionsPage = defineAsyncComponent(() => import('./pages/EsimSub
 const ToolsPage = defineAsyncComponent(() => import('./pages/ToolsPage.vue'))
 const LogsPage = defineAsyncComponent(() => import('./pages/LogsPage.vue'))
 const AuditPage = defineAsyncComponent(() => import('./pages/AuditPage.vue'))
+const BackupPage = defineAsyncComponent(() => import('./pages/BackupPage.vue'))
 
 const { toastSuccess, toastError, toastInfo } = useToast()
 
@@ -839,7 +840,16 @@ async function loadPageData(target: Page) {
       applyDeviceDefaults(devs)
       break
     }
+    case 'backup': {
+      await loadDevices()
+      break
+    }
   }
+}
+
+async function onBackupRestored() {
+  loadedPages.value = new Set()
+  await loadAll({ background: false })
 }
 
 watch(selectedDeviceId, (deviceId) => {
@@ -1364,6 +1374,9 @@ onBeforeUnmount(() => {
       <button :class="['subnav-tab', { active: page === 'audit' }]" type="button" @click="page = 'audit'">
         安全操作审计 ({{ audit.length }})
       </button>
+      <button :class="['subnav-tab', { active: page === 'backup' }]" type="button" @click="page = 'backup'">
+        数据备份与迁移
+      </button>
     </div>
 
     <div v-if="error" class="alert danger" style="display: flex; align-items: center; justify-content: space-between; gap: 12px">
@@ -1515,6 +1528,8 @@ onBeforeUnmount(() => {
     <LogsPage v-else-if="page === 'logs'" :logs="logs" :devices="devices" @clear="logs = []" />
 
     <AuditPage v-else-if="page === 'audit'" :audit="audit" :commands="commands" />
+
+    <BackupPage v-else-if="page === 'backup'" @restored="onBackupRestored" />
 
     <!-- Global Slide-Over Compose SMS Drawer -->
     <ComposeSmsDrawer

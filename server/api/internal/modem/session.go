@@ -34,6 +34,11 @@ type StoreBackend interface {
 	ActiveProfileSMSC(deviceID, iccid string) string
 }
 
+type adminDisableBackend interface {
+	SetTerminalAdminDisabled(deviceID string, disabled bool) error
+	IsTerminalAdminDisabled(deviceID string) bool
+}
+
 type concatKey struct {
 	Sender     string
 	Ref        int
@@ -365,7 +370,55 @@ func NewSlotSession(bridge *serialmux.Bridge, slot *serialmux.SlotPort, slotInde
 	s.wire = newWireEngine(slot, s.handleURCLine)
 	s.esimClient = esim.NewClient(s.wire)
 	s.apduSession = esim.NewAPDUSession(s.wire)
+	// Immediately stop workerLoop self-healing if PowerOff is invoked directly on SlotPort or synced from HELLO_ACK.
+	slot.SetPowerOffListener(func() {
+		s.Stop()
+	})
 	return s
+}
+
+func (s *SlotSession) isAdminDisabled() bool {
+	if adm, ok := s.store.(adminDisableBackend); ok {
+		return adm.IsTerminalAdminDisabled(s.deviceID)
+	}
+	return false
+}
+
+func (s *SlotSession) setAdminDisabled(disabled bool) {
+	if adm, ok := s.store.(adminDisableBackend); ok {
+		_ = adm.SetTerminalAdminDisabled(s.deviceID, disabled)
+	}
+}
+
+// PowerOffSlot powers off the hardware slot first, then persists manual disable state and stops the session.
+// Even when NVS persistence on the bridge fails (ErrPowerNVSPersist), EN/TX are physically pulled LOW now,
+// so the active session is stopped while ErrPowerNVSPersist is returned to surface the save warning/failure.
+func (s *SlotSession) PowerOffSlot(ctx context.Context) error {
+	err := s.slot.PowerOff(ctx)
+	if err == nil || errors.Is(err, serialmux.ErrPowerNVSPersist) {
+		s.setAdminDisabled(true)
+		s.Stop()
+	}
+	return err
+}
+
+// PowerOnAndStart issues explicit PowerOn to the bridge first, clears manual disable state only
+// after the bridge physically enables the slot, and starts the session.
+func (s *SlotSession) PowerOnAndStart(runCtx, cmdCtx context.Context) error {
+	pwrErr := s.slot.PowerOn(cmdCtx)
+	if pwrErr != nil && !errors.Is(pwrErr, serialmux.ErrPowerNVSPersist) {
+		return pwrErr
+	}
+	s.setAdminDisabled(false)
+	select {
+	case <-time.After(750 * time.Millisecond):
+	case <-cmdCtx.Done():
+		return cmdCtx.Err()
+	}
+	if !s.Start(runCtx) {
+		return errors.New("槽位上电后未检测到模组 AT 响应")
+	}
+	return pwrErr
 }
 
 func (s *SlotSession) DeviceID() string { return s.deviceID }
@@ -423,6 +476,20 @@ func (s *SlotSession) TryQuickStart(ctx context.Context) bool {
 }
 
 func (s *SlotSession) startWithMode(ctx context.Context, allowPowerPulse bool) bool {
+	if s.isAdminDisabled() {
+		s.opMu.Lock()
+		if s.slot.IsDesiredPowerOn() {
+			_ = s.slot.PowerOff(ctx)
+		}
+		s.opMu.Unlock()
+		log.Printf("modem slot %s skipped startup: admin_disabled=true", s.deviceID)
+		return false
+	}
+	if !s.slot.IsDesiredPowerOn() {
+		log.Printf("modem slot %s skipped startup: desiredPowerOn=false on bridge", s.deviceID)
+		return false
+	}
+
 	s.opMu.Lock()
 	var ok bool
 	if allowPowerPulse {
@@ -683,6 +750,14 @@ func (s *SlotSession) workerLoop(ctx context.Context) {
 }
 
 func (s *SlotSession) probeAndInitLocked(ctx context.Context, forceReset bool) bool {
+	ok, _ := s.probeAndInitWithReasonLocked(ctx, forceReset)
+	return ok
+}
+
+func (s *SlotSession) probeAndInitWithReasonLocked(ctx context.Context, forceReset bool) (bool, error) {
+	if s.isAdminDisabled() || !s.slot.IsDesiredPowerOn() {
+		return false, serialmux.ErrSlotPoweredOff
+	}
 	_ = s.slot.FlushUART(ctx)
 	// Send ESC + CR in case modem UART was left inside a '>' PDU prompt
 	_, _ = s.slot.Write([]byte{0x1B, '\r'})
@@ -704,33 +779,43 @@ func (s *SlotSession) probeAndInitLocked(ctx context.Context, forceReset bool) b
 		return false
 	}
 
-	powerPulseAndPoll := func(holdLowMs uint16) bool {
+	powerPulseAndPoll := func(holdLowMs uint16) (bool, error) {
 		if err := s.slot.PowerReset(ctx, holdLowMs); err != nil {
-			return false
+			return false, err
 		}
 		waitDur := time.Duration(holdLowMs)*time.Millisecond + 5500*time.Millisecond
 		select {
 		case <-time.After(waitDur):
 		case <-ctx.Done():
-			return false
+			return false, ctx.Err()
 		}
 		_ = s.slot.FlushUART(ctx)
-		return pollAT(12, 900*time.Millisecond)
+		if !pollAT(12, 900*time.Millisecond) {
+			return false, errors.New("AT timed out after hardware reset")
+		}
+		return true, nil
 	}
 
 	atOK := false
+	var resetErr error
 	if !forceReset {
 		// Wait up to ~7s passively first so a newly powered ML307R finishes booting naturally
 		// without being interrupted by an unnecessary EN/PWRKEY pulse.
 		atOK = pollAT(8, 700*time.Millisecond)
 	}
 	if !atOK {
-		// Hardware EN/PWRKEY cycle matching proven ML307 timing (1200ms LOW + 6000ms boot settle)
-		atOK = powerPulseAndPoll(1200)
+		// Hardware EN/PWRKEY cycle matching proven ML307 timing (1200ms LOW + 5500ms boot settle)
+		atOK, resetErr = powerPulseAndPoll(1200)
 	}
 	if !atOK {
-		log.Printf("modem slot %s probe: no AT response", s.deviceID)
-		return false
+		// When J1 (MODEM_5V) is unpowered or the slot was manually powered off, preserve desiredPowerOn.
+		// For an unpopulated/unresponsive slot with J1 powered, use PowerPark so TX=LOW, EN=LOW (0.0V)
+		// without setting desiredPowerOn=false (allowing future Rescan / service restarts to re-probe).
+		if !errors.Is(resetErr, serialmux.ErrModemPowerOff) && !errors.Is(resetErr, serialmux.ErrSlotPoweredOff) {
+			_ = s.slot.PowerPark(ctx)
+		}
+		log.Printf("modem slot %s probe: no AT response (err=%v)", s.deviceID, resetErr)
+		return false, resetErr
 	}
 	log.Printf("modem slot %s probe: AT ready", s.deviceID)
 
@@ -761,10 +846,13 @@ func (s *SlotSession) probeAndInitLocked(ctx context.Context, forceReset bool) b
 	s.stateMu.Unlock()
 
 	s.configureSMSModeLocked(ctx)
-	return true
+	return true, nil
 }
 
 func (s *SlotSession) quickProbeAndInitLocked(ctx context.Context) bool {
+	// Passively check if an already-powered slot (e.g. restored after J1 MODEM_5V came up)
+	// is responding to AT WITHOUT toggling PowerOn/PowerOff, so an intentionally PowerOff'd
+	// slot is never turned back on by background polling.
 	resp, err := s.wire.ExecAT(ctx, "AT", 450*time.Millisecond)
 	if err != nil || !strings.Contains(resp, "OK") {
 		return false
@@ -1265,7 +1353,9 @@ func (s *SlotSession) runCommand(ctx context.Context, cmd model.DeviceCommand) {
 		Status:   status,
 		Result:   result,
 	})
-	s.pushHeartbeat()
+	if s.IsActive() {
+		s.pushHeartbeat()
+	}
 }
 
 func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.DeviceCommand) (bool, string) {
@@ -1330,6 +1420,10 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 			return false, err.Error()
 		}
 		_, ok := hasCompleteATFinalResponse(resp)
+		if ok && (strings.HasPrefix(upperCmd, "AT+CPOWD") || strings.HasPrefix(upperCmd, "AT+MSO")) {
+			// User explicitly shut down the modem via AT command: sync manual PowerOff to bridge & DB so self-heal will not reboot it
+			_ = s.PowerOffSlot(ctx)
+		}
 		return ok, strings.TrimSpace(resp)
 
 	case "query_signal":
@@ -1399,8 +1493,41 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 		}
 		return true, summary
 
+	case "modem_poweroff":
+		if err := s.PowerOffSlot(ctx); err != nil {
+			if errors.Is(err, serialmux.ErrPowerNVSPersist) {
+				return false, "已关机 (EN=LOW, TX=LOW)，但跨重启保存失败（桥接器 NVS 写入异常）"
+			}
+			return false, "槽位断电失败: " + err.Error()
+		}
+		return true, "槽位已手动关机断电 (EN=LOW, TX=LOW)，跨 C3/服务重启与断复电均保持关闭"
+
+	case "modem_poweron":
+		var pwrErr error
+		if !s.slot.IsDesiredPowerOn() {
+			pwrErr = s.slot.PowerOn(ctx)
+			if pwrErr != nil && !errors.Is(pwrErr, serialmux.ErrPowerNVSPersist) {
+				return false, "槽位上电失败: " + pwrErr.Error()
+			}
+		}
+		s.setAdminDisabled(false)
+		if errors.Is(pwrErr, serialmux.ErrPowerNVSPersist) {
+			return false, "已开机，但跨重启保存失败（桥接器 NVS 写入异常）"
+		}
+		return true, "槽位已处于开机在线状态"
+
 	case "modem_hardreset":
-		if !s.probeAndInitLocked(ctx, true) {
+		ok, err := s.probeAndInitWithReasonLocked(ctx, true)
+		if !ok {
+			if errors.Is(err, serialmux.ErrModemPowerOff) {
+				return false, "外部模组电源 (J1 MODEM_5V) 已断电，桥接器拒绝执行硬重启"
+			}
+			if errors.Is(err, serialmux.ErrSlotPoweredOff) {
+				return false, "当前槽位已被手动关机，请先执行「槽位上电开机」"
+			}
+			if err != nil {
+				return false, "模组硬重启失败: " + err.Error()
+			}
 			return false, "模组硬重启后 AT 未响应"
 		}
 		s.refreshIdentityLocked(ctx)

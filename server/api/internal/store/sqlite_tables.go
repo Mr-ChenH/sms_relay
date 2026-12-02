@@ -365,6 +365,10 @@ func scanPayloads[T any](ctx context.Context, db *sql.DB, query string) ([]T, er
 
 func (s *Store) loadFromRelationalTables(ctx context.Context) error {
 	_ = s.db.QueryRowContext(ctx, `SELECT int_value FROM store_meta WHERE key = 'next_id'`).Scan(&s.nextID)
+	var mcpRaw string
+	if err := s.db.QueryRowContext(ctx, `SELECT text_value FROM store_meta WHERE key = ?`, mcpSettingsMetaKey).Scan(&mcpRaw); err == nil && mcpRaw != "" {
+		_ = json.Unmarshal([]byte(mcpRaw), &s.mcpSettings)
+	}
 	var err error
 	if s.devices, err = scanPayloads[model.Device](ctx, s.db, `SELECT payload FROM devices ORDER BY id ASC`); err != nil {
 		return err

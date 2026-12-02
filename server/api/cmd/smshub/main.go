@@ -104,17 +104,26 @@ func main() {
 	api.SetBridgeController(modemMgr)
 	api.SetVoWiFiController(vowifiMgr)
 
+	s.EnsureMCPDefaults(os.Getenv("SMS_HUB_MCP_TOKEN"), os.Getenv("SMS_HUB_MCP_ALLOW_WRITE") == "true")
 	mcpAPI := mcpserver.New(s, mcpserver.Config{
-		Token:      os.Getenv("SMS_HUB_MCP_TOKEN"),
-		AllowWrite: os.Getenv("SMS_HUB_MCP_ALLOW_WRITE") == "true",
+		ConfigProvider: func() mcpserver.Config {
+			cfg := s.MCPSettings()
+			if !cfg.Enabled {
+				return mcpserver.Config{}
+			}
+			return mcpserver.Config{
+				Token:      cfg.Token,
+				AllowWrite: cfg.AllowWrite,
+			}
+		},
+		USSD: vowifiMgr,
 	})
-	rootHandler := api.Handler()
-	if mcpAPI.Enabled() {
-		mux := http.NewServeMux()
-		mux.Handle("/mcp", mcpAPI.Handler())
-		mux.Handle("/", rootHandler)
-		rootHandler = mux
-		log.Printf("MCP enabled at /mcp (write=%t)", os.Getenv("SMS_HUB_MCP_ALLOW_WRITE") == "true")
+	rootMux := http.NewServeMux()
+	rootMux.Handle("/mcp", mcpAPI.Handler())
+	rootMux.Handle("/", api.Handler())
+	rootHandler := http.Handler(rootMux)
+	if cfg := s.MCPSettings(); cfg.Enabled && cfg.Token != "" {
+		log.Printf("MCP enabled at /mcp (write=%t)", cfg.AllowWrite)
 	}
 
 	go runSubscriptionReminders(ctx, s, notifier)
@@ -229,14 +238,15 @@ func notifySubscription(ctx context.Context, s *store.Store, notifier *notify.Cl
 		if !ok || !service.Enabled {
 			continue
 		}
-		message := notify.Message{Key: target.ConfigKey, Recipient: target.Recipient, Tag: strings.Join(target.Tags, ","), Title: title, Body: body, Type: "info"}
-		timeout := time.Duration(service.NotifyTimeoutSeconds) * time.Second
-		var result notify.Result
-		if strings.EqualFold(service.Type, "openilink") {
-			result = notifier.NotifyOpenILinkAt(ctx, service.BaseURL, timeout, message)
-		} else {
-			result = notifier.NotifyAt(ctx, service.BaseURL, timeout, message)
+		message := notify.Message{
+			Event: "esim.subscription",
+			Tags:  target.Tags,
+			Title: title,
+			Body:  body,
+			Type:  "info",
 		}
+		timeout := time.Duration(service.NotifyTimeoutSeconds) * time.Second
+		result := notifier.Send(ctx, service.Type, service.BaseURL, timeout, service.Config, target.Config, message)
 		notified = notified || result.OK
 		status := "failed"
 		if result.OK {

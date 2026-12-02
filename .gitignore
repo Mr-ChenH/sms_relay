@@ -6,3 +6,7 @@ build/
 NUL
 /server/smshub
 server/tools/lpac/
+.easyeda/
+__pycache__/
+*.pyc
+*.eext

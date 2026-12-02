@@ -211,13 +211,14 @@ export const VALID_PAGES: Page[] = [
   'routes',
   'tools',
   'logs',
-  'audit'
+  'audit',
+  'backup'
 ]
 
 export function primaryNavPage(page: Page): Page {
   if (page === 'send') return 'sms'
   if (page === 'esim-profiles' || page === 'esim-subscriptions') return 'esim'
-  if (page === 'logs' || page === 'audit') return 'tools'
+  if (page === 'logs' || page === 'audit' || page === 'backup') return 'tools'
   return page
 }
 
@@ -236,7 +237,7 @@ export const navItems: NavItemSpec[] = [
   { page: 'dialer', icon: 'phone', label: '电话与 VoWiFi', shortLabel: '电话', group: '核心工作台' },
   { page: 'esim', icon: 'sim', label: 'eSIM 与保号', shortLabel: 'eSIM', group: '核心工作台' },
   { page: 'devices', icon: 'cpu', label: '终端与桥接', shortLabel: '终端', group: '核心工作台' },
-  { page: 'routes', icon: 'route', label: '消息分发', shortLabel: '分发', group: '系统与运维', section: '系统与运维' },
+  { page: 'routes', icon: 'route', label: 'Hermes 联动', shortLabel: '联动', group: '系统与运维', section: '系统与运维' },
   { page: 'tools', icon: 'terminal', label: '诊断与审计', shortLabel: '运维', group: '系统与运维' }
 ]
 

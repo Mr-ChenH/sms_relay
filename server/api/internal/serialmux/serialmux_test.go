@@ -3,7 +3,9 @@ package serialmux
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 )
@@ -126,5 +128,319 @@ func TestBridgeHandshakeAndDualSlotData(t *testing.T) {
 	got1 := <-bridge.Slot(ChannelSlot1).RxChan()
 	if string(got0) != "SLOT0:AT\r" || string(got1) != "SLOT1:ATI\r" {
 		t.Fatalf("unexpected slot replies: %q / %q", string(got0), string(got1))
+	}
+}
+
+func TestPowerOffRetentionAcrossJ1CycleAndNoRailResetFailure(t *testing.T) {
+	hostSide, mcuSide := net.Pipe()
+	defer hostSide.Close()
+	defer mcuSide.Close()
+
+	// Mirror v2.2.1-usb-bridge firmware state machine (desiredPowerOn + modemRailPresent)
+	var mu sync.Mutex
+	modemRailPresent := true
+	desiredPowerOn := [2]bool{true, true}
+	enLevelHigh := [2]bool{true, true}
+
+	setRail := func(present bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		modemRailPresent = present
+		if !present {
+			enLevelHigh[0] = false
+			enLevelHigh[1] = false
+		} else {
+			for i := 0; i < 2; i++ {
+				enLevelHigh[i] = desiredPowerOn[i]
+			}
+		}
+	}
+
+	go func() {
+		var dec Decoder
+		buf := make([]byte, 512)
+		var frames []Frame
+		for {
+			n, err := mcuSide.Read(buf)
+			if err != nil {
+				return
+			}
+			frames = dec.Feed(buf[:n], frames[:0])
+			for _, f := range frames {
+				switch {
+				case f.Channel == ChannelControl && f.Type == TypeHello:
+					mu.Lock()
+					railStr := "false"
+					if modemRailPresent {
+						railStr = "true"
+					}
+					d0, d1 := "false", "false"
+					if desiredPowerOn[0] {
+						d0 = "true"
+					}
+					if desiredPowerOn[1] {
+						d1 = "true"
+					}
+					mu.Unlock()
+					ack, _ := EncodeFrame(Frame{
+						Channel: ChannelControl,
+						Type:    TypeHelloAck,
+						Payload: []byte(`{"bridgeId":"c3-v222","proto":1,"fw":"2.2.2-usb-bridge","slots":2,"railOk":` + railStr + `,"slotDesired":[` + d0 + `,` + d1 + `],"uptimeMs":2000,"freeHeap":260000}`),
+					})
+					_, _ = mcuSide.Write(ack)
+
+				case f.Channel == ChannelControl && f.Type == TypeSlotPower:
+					slotIdx := int(f.Payload[0]) - 1
+					action := f.Payload[1]
+					status := PowerStatusInvalid
+					mu.Lock()
+					if slotIdx >= 0 && slotIdx < 2 {
+						switch action {
+						case PowerOff:
+							desiredPowerOn[slotIdx] = false
+							enLevelHigh[slotIdx] = false
+							status = PowerStatusOK
+						case PowerPark:
+							enLevelHigh[slotIdx] = false
+							status = PowerStatusOK
+						case PowerOn:
+							if !modemRailPresent {
+								enLevelHigh[slotIdx] = false
+								status = PowerStatusNoRail
+							} else {
+								desiredPowerOn[slotIdx] = true
+								enLevelHigh[slotIdx] = true
+								status = PowerStatusOK
+							}
+						case PowerReset:
+							if !modemRailPresent {
+								enLevelHigh[slotIdx] = false
+								status = PowerStatusNoRail
+							} else if !desiredPowerOn[slotIdx] {
+								enLevelHigh[slotIdx] = false
+								status = PowerStatusSlotOff
+							} else {
+								enLevelHigh[slotIdx] = true
+								status = PowerStatusOK
+							}
+						}
+					}
+					mu.Unlock()
+					ack, _ := EncodeFrame(Frame{
+						Channel: ChannelControl,
+						Type:    TypeSlotPowerAck,
+						Payload: []byte{f.Payload[0], action, status},
+					})
+					_, _ = mcuSide.Write(ack)
+				}
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	bridge, err := ConnectBridge(ctx, "COM88", hostSide)
+	if err != nil {
+		t.Fatalf("ConnectBridge failed: %v", err)
+	}
+	defer bridge.Close()
+
+	// 1. Send PowerOff to Slot 2 while J1 is powered
+	if err := bridge.Slot(ChannelSlot1).PowerOff(ctx); err != nil {
+		t.Fatalf("Slot 2 PowerOff failed: %v", err)
+	}
+
+	// 2. Unplug J1 (MODEM_5V drops) -> verify PowerReset and PowerOn both fail with ErrModemPowerOff!
+	setRail(false)
+	if err := bridge.Slot(ChannelSlot0).PowerReset(ctx, 1200); !errors.Is(err, ErrModemPowerOff) {
+		t.Fatalf("expected ErrModemPowerOff on PowerReset while J1 off, got %v", err)
+	}
+	if err := bridge.Slot(ChannelSlot1).PowerOn(ctx); !errors.Is(err, ErrModemPowerOff) {
+		t.Fatalf("expected ErrModemPowerOff on PowerOn while J1 off, got %v", err)
+	}
+
+	// 3. Reconnect J1 -> Slot 1 recovers (EN=HIGH), while Slot 2 preserves PowerOff intent (EN=LOW)!
+	setRail(true)
+	mu.Lock()
+	s1On, s2On := enLevelHigh[0], enLevelHigh[1]
+	mu.Unlock()
+	if !s1On || s2On {
+		t.Fatalf("expected Slot 1 ON and Slot 2 still OFF after J1 restore, got slot1=%v slot2=%v", s1On, s2On)
+	}
+
+	// 4. Even with J1 powered, PowerReset on manually PowerOff'd Slot 2 is rejected with ErrSlotPoweredOff!
+	if err := bridge.Slot(ChannelSlot1).PowerReset(ctx, 1200); !errors.Is(err, ErrSlotPoweredOff) {
+		t.Fatalf("expected ErrSlotPoweredOff on PowerReset of manually disabled Slot 2, got %v", err)
+	}
+	if bridge.Slot(ChannelSlot1).IsDesiredPowerOn() {
+		t.Fatalf("expected Slot 2 IsDesiredPowerOn()=false")
+	}
+
+	// 5. PowerPark on Slot 1 parks pins LOW without marking Slot 1 manually disabled
+	if err := bridge.Slot(ChannelSlot0).PowerPark(ctx); err != nil {
+		t.Fatalf("PowerPark failed: %v", err)
+	}
+	if !bridge.Slot(ChannelSlot0).IsDesiredPowerOn() {
+		t.Fatalf("expected PowerPark to preserve IsDesiredPowerOn()=true")
+	}
+}
+
+func TestLegacyPowerParkFallbackPropagatesAckAndTransportErrors(t *testing.T) {
+	hostSide, mcuSide := net.Pipe()
+	defer hostSide.Close()
+	defer mcuSide.Close()
+
+	var mu sync.Mutex
+	// 0: accept fallback PowerOff; 1: reject fallback PowerOff; 2: drop USB link on fallback PowerOff
+	fallbackMode := 0
+
+	go func() {
+		var dec Decoder
+		buf := make([]byte, 512)
+		var frames []Frame
+		for {
+			n, err := mcuSide.Read(buf)
+			if err != nil {
+				return
+			}
+			frames = dec.Feed(buf[:n], frames[:0])
+			for _, f := range frames {
+				switch {
+				case f.Channel == ChannelControl && f.Type == TypeHello:
+					ack, _ := EncodeFrame(Frame{
+						Channel: ChannelControl,
+						Type:    TypeHelloAck,
+						Payload: []byte(`{"bridgeId":"c3-legacy20","proto":1,"fw":"2.0.0-usb-bridge","slots":2,"uptimeMs":500,"freeHeap":260000}`),
+					})
+					_, _ = mcuSide.Write(ack)
+				case f.Channel == ChannelControl && f.Type == TypeSlotPower:
+					ch := f.Payload[0]
+					act := f.Payload[1]
+					if act == PowerPark {
+						// Legacy < v2.2.2 firmware rejects unknown PowerPark with PowerStatusInvalid (1)
+						ack, _ := EncodeFrame(Frame{
+							Channel: ChannelControl,
+							Type:    TypeSlotPowerAck,
+							Payload: []byte{ch, act, PowerStatusInvalid},
+						})
+						_, _ = mcuSide.Write(ack)
+						continue
+					}
+					if act == PowerOff {
+						mu.Lock()
+						mode := fallbackMode
+						mu.Unlock()
+						if mode == 2 {
+							_ = mcuSide.Close()
+							return
+						}
+						st := PowerStatusOK
+						if mode == 1 {
+							st = PowerStatusInvalid
+						}
+						ack, _ := EncodeFrame(Frame{
+							Channel: ChannelControl,
+							Type:    TypeSlotPowerAck,
+							Payload: []byte{ch, act, st},
+						})
+						_, _ = mcuSide.Write(ack)
+					}
+				}
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	bridge, err := ConnectBridge(ctx, "COM77", hostSide)
+	if err != nil {
+		t.Fatalf("ConnectBridge failed: %v", err)
+	}
+	defer bridge.Close()
+
+	// Case 1: Legacy fallback succeeds and preserves IsDesiredPowerOn()=true
+	if err := bridge.Slot(ChannelSlot0).PowerPark(ctx); err != nil {
+		t.Fatalf("expected legacy PowerPark fallback success, got %v", err)
+	}
+	if !bridge.Slot(ChannelSlot0).IsDesiredPowerOn() {
+		t.Fatalf("legacy PowerPark fallback must not mark slot desiredOff")
+	}
+
+	// Case 2: Legacy fallback receives rejected PowerOff ack -> must return error
+	mu.Lock()
+	fallbackMode = 1
+	mu.Unlock()
+	if err := bridge.Slot(ChannelSlot0).PowerPark(ctx); err == nil {
+		t.Fatalf("expected error when legacy fallback PowerOff ack is rejected, got nil")
+	}
+
+	// Case 3: USB disconnected during legacy fallback -> must propagate transport/closed error
+	mu.Lock()
+	fallbackMode = 2
+	mu.Unlock()
+	if err := bridge.Slot(ChannelSlot0).PowerPark(ctx); err == nil {
+		t.Fatalf("expected error when USB closes during legacy fallback PowerOff, got nil")
+	}
+}
+
+func TestPowerOffNVSPersistFailureUpdatesRAMStateAndReturnsExplicitError(t *testing.T) {
+	hostSide, mcuSide := net.Pipe()
+	defer hostSide.Close()
+	defer mcuSide.Close()
+
+	go func() {
+		var dec Decoder
+		buf := make([]byte, 512)
+		var frames []Frame
+		for {
+			n, err := mcuSide.Read(buf)
+			if err != nil {
+				return
+			}
+			frames = dec.Feed(buf[:n], frames[:0])
+			for _, f := range frames {
+				switch {
+				case f.Channel == ChannelControl && f.Type == TypeHello:
+					ack, _ := EncodeFrame(Frame{
+						Channel: ChannelControl,
+						Type:    TypeHelloAck,
+						Payload: []byte(`{"bridgeId":"c3-nvsfail","proto":1,"fw":"2.2.4-usb-bridge","slots":2,"railOk":true,"slotDesired":[true,true],"uptimeMs":500,"freeHeap":260000}`),
+					})
+					_, _ = mcuSide.Write(ack)
+				case f.Channel == ChannelControl && f.Type == TypeSlotPower:
+					// Simulate nvs_commit() failure during PowerOff: pins pulled LOW, ack = PowerStatusNVSFail (4)
+					ack, _ := EncodeFrame(Frame{
+						Channel: ChannelControl,
+						Type:    TypeSlotPowerAck,
+						Payload: []byte{f.Payload[0], f.Payload[1], PowerStatusNVSFail},
+					})
+					_, _ = mcuSide.Write(ack)
+				}
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	bridge, err := ConnectBridge(ctx, "COM78", hostSide)
+	if err != nil {
+		t.Fatalf("ConnectBridge failed: %v", err)
+	}
+	defer bridge.Close()
+
+	listenerCalled := false
+	bridge.Slot(ChannelSlot1).SetPowerOffListener(func() {
+		listenerCalled = true
+	})
+
+	err = bridge.Slot(ChannelSlot1).PowerOff(ctx)
+	if !errors.Is(err, ErrPowerNVSPersist) {
+		t.Fatalf("expected ErrPowerNVSPersist when NVS commit fails, got %v", err)
+	}
+	if bridge.Slot(ChannelSlot1).IsDesiredPowerOn() || !listenerCalled {
+		t.Fatalf("expected RAM desiredOff=true and PowerOff listener invoked even when NVS commit failed")
 	}
 }

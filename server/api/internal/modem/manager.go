@@ -34,6 +34,7 @@ type Manager struct {
 	listPortFn func() ([]string, error)
 
 	mu                sync.RWMutex
+	runCtx            context.Context
 	bridges           map[string]*managedBridge // keyed by OS portName
 	sessions          map[string]*SlotSession   // keyed by terminal DeviceID (e.g. "c3-xxx-slot1")
 	probing           map[string]struct{}
@@ -64,7 +65,20 @@ func (m *Manager) Enabled() bool {
 	return mode != "none" && mode != "off" && mode != "false"
 }
 
+func (m *Manager) baseContext() context.Context {
+	m.mu.RLock()
+	ctx := m.runCtx
+	m.mu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
 func (m *Manager) Start(ctx context.Context) {
+	m.mu.Lock()
+	m.runCtx = ctx
+	m.mu.Unlock()
 	if !m.Enabled() {
 		log.Printf("serial bridge discovery disabled (SMS_HUB_SERIAL_PORTS=%s)", m.cfg.SerialPorts)
 		return
@@ -173,11 +187,76 @@ func (m *Manager) Bridges() []model.BridgeStatus {
 func (m *Manager) DispatchCommand(command model.DeviceCommand, device model.Device) {
 	m.mu.RLock()
 	session := m.sessions[device.DeviceID]
-	m.mu.RUnlock()
+	var bridgeSlot *SlotSession
 	if session == nil || !session.IsActive() {
+		for _, mb := range m.bridges {
+			for _, ss := range mb.slots {
+				if ss.DeviceID() == device.DeviceID {
+					bridgeSlot = ss
+					break
+				}
+			}
+			if bridgeSlot != nil {
+				break
+			}
+		}
+	}
+	m.mu.RUnlock()
+
+	if session != nil && session.IsActive() {
+		session.EnqueueCommand(command)
 		return
 	}
-	session.EnqueueCommand(command)
+
+	if bridgeSlot != nil && (command.Type == "modem_poweron" || command.Type == "modem_poweroff") {
+		go m.executeOfflineSlotPowerCommand(bridgeSlot, command)
+	}
+}
+
+func (m *Manager) executeOfflineSlotPowerCommand(ss *SlotSession, cmd model.DeviceCommand) {
+	_, _ = m.store.UpdateCommandStatus(cmd.ID, model.TerminalCommandResultRequest{
+		DeviceID: ss.DeviceID(),
+		Status:   "claimed",
+	})
+	cmdCtx, cancel := context.WithTimeout(m.baseContext(), 28*time.Second)
+	defer cancel()
+
+	var err error
+	var msg string
+	if cmd.Type == "modem_poweroff" {
+		err = ss.PowerOffSlot(cmdCtx)
+		msg = "槽位已手动关机断电 (EN=LOW, TX=LOW)，跨 C3/服务重启与断复电均保持关闭"
+	} else {
+		err = ss.PowerOnAndStart(m.baseContext(), cmdCtx)
+		if ss.IsActive() {
+			m.mu.Lock()
+			m.sessions[ss.DeviceID()] = ss
+			m.mu.Unlock()
+		}
+		if err == nil {
+			msg = "槽位已重新上电并恢复在线"
+		}
+	}
+
+	status := "succeeded"
+	if err != nil {
+		status = "failed"
+		switch {
+		case errors.Is(err, serialmux.ErrModemPowerOff):
+			msg = "外部模组电源 (J1 MODEM_5V) 未接通，无法上电开启槽位"
+		case errors.Is(err, serialmux.ErrPowerNVSPersist) && cmd.Type == "modem_poweroff":
+			msg = "已关机 (EN=LOW, TX=LOW)，但跨重启保存失败（桥接器 NVS 写入异常）"
+		case errors.Is(err, serialmux.ErrPowerNVSPersist):
+			msg = "已开机，但跨重启保存失败（桥接器 NVS 写入异常）"
+		default:
+			msg = err.Error()
+		}
+	}
+	_, _ = m.store.CompleteCommand(cmd.ID, model.TerminalCommandResultRequest{
+		DeviceID: ss.DeviceID(),
+		Status:   status,
+		Result:   msg,
+	})
 }
 
 // Exchange implements lpa.Transport directly over the target slot's USB mux session.
@@ -270,6 +349,11 @@ func (m *Manager) SetProfileSwitchedHandler(fn func(deviceID, iccid string)) {
 
 // AttachReadWriteCloser connects an already-opened stream (used in unit/integration tests or custom transports).
 func (m *Manager) AttachReadWriteCloser(ctx context.Context, portName string, rwc io.ReadWriteCloser) error {
+	m.mu.Lock()
+	if m.runCtx == nil {
+		m.runCtx = ctx
+	}
+	m.mu.Unlock()
 	return m.attachPort(ctx, portName, rwc)
 }
 

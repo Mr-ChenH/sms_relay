@@ -136,6 +136,8 @@ function actionLabel(action: string) {
     query_network: '查询网络状态',
     query_status: '全量状态刷新',
     modem_hardreset: '模组硬重启',
+    modem_poweroff: '槽位关机断电',
+    modem_poweron: '槽位上电开机',
     modem_airplane_toggle: '切换飞行模式',
     ping: '模组网络 Ping',
     data_keepalive: '蜂窝流量保活',

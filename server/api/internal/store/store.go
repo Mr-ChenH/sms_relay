@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"sms-forwarding/server/api/internal/model"
+	"sms-forwarding/server/api/internal/notify"
 	"sms-forwarding/server/api/internal/smsc"
 
 	_ "modernc.org/sqlite"
@@ -27,6 +28,7 @@ const (
 type Store struct {
 	mu                sync.Mutex
 	db                *sql.DB
+	dbPath            string
 	devices           []model.Device
 	sms               []model.SMSMessage
 	appriseServices   []model.AppriseService
@@ -41,6 +43,7 @@ type Store struct {
 	logs              []model.LogEntry
 	audit             []model.AuditLog
 	commands          []model.DeviceCommand
+	mcpSettings       model.MCPSettings
 	nextID            int
 	lastDeviceDBSync  map[string]time.Time
 	dirtyDevices      map[string]struct{}
@@ -82,6 +85,7 @@ func NewSQLiteStore(path string) (*Store, error) {
 	}
 	store := &Store{
 		db:               db,
+		dbPath:           path,
 		nextID:           100,
 		lastDeviceDBSync: make(map[string]time.Time),
 		dirtyDevices:     make(map[string]struct{}),
@@ -108,15 +112,31 @@ func (s *Store) normalizeLoadedState() {
 	for i := range s.appriseServices {
 		s.appriseServices[i].Type = normalizeNotificationServiceType(s.appriseServices[i].Type)
 		s.appriseServices[i].NotifyTimeoutSeconds = normalizeNotifyTimeout(s.appriseServices[i].NotifyTimeoutSeconds)
-		if s.appriseServices[i].Type == "openilink" {
-			s.appriseServices[i].OpenILinkWebhookSecret = strings.TrimSpace(s.appriseServices[i].OpenILinkWebhookSecret)
-			s.appriseServices[i].OpenILinkInstallationIDs = cleanStrings(s.appriseServices[i].OpenILinkInstallationIDs)
-			s.appriseServices[i].OpenILinkCapabilities = normalizeOpenILinkCapabilities(s.appriseServices[i].OpenILinkCapabilities)
-		} else {
-			s.appriseServices[i].OpenILinkInboundEnabled = false
-			s.appriseServices[i].OpenILinkWebhookSecret = ""
-			s.appriseServices[i].OpenILinkInstallationIDs = nil
-			s.appriseServices[i].OpenILinkCapabilities = nil
+		s.appriseServices[i].Config = normalizeServiceConfig(
+			s.appriseServices[i].Type,
+			s.appriseServices[i].Config,
+			s.appriseServices[i].HermesWebhookSecret,
+			nil,
+		)
+		s.appriseServices[i].HermesWebhookSecret = s.appriseServices[i].Config["secret"]
+	}
+	for i := range s.appriseTargets {
+		serviceType := notify.DefaultClient().DefaultProviderType()
+		if svc, ok := s.findAppriseServiceLocked(s.appriseTargets[i].ServiceID); ok {
+			serviceType = svc.Type
+		}
+		s.appriseTargets[i].Config = normalizeTargetConfig(
+			serviceType,
+			s.appriseTargets[i].Config,
+			s.appriseTargets[i].ConfigKey,
+			s.appriseTargets[i].Recipient,
+			nil,
+		)
+		if route := s.appriseTargets[i].Config["route"]; route != "" && s.appriseTargets[i].ConfigKey == "" {
+			s.appriseTargets[i].ConfigKey = route
+		}
+		if recipient := s.appriseTargets[i].Config["recipient"]; recipient != "" && s.appriseTargets[i].Recipient == "" {
+			s.appriseTargets[i].Recipient = recipient
 		}
 	}
 	nowBoot := time.Now()
@@ -528,20 +548,27 @@ func (s *Store) CreateAppriseService(req model.CreateAppriseServiceRequest) (mod
 	if baseURL == "" {
 		return model.AppriseService{}, wrapStoreErr(ErrValidation, "baseUrl is required")
 	}
-	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
-		return model.AppriseService{}, wrapStoreErr(ErrValidation, "baseUrl must start with http:// or https://")
-	}
 	serviceType := normalizeNotificationServiceType(req.Type)
-	inboundEnabled, webhookSecret, installationIDs, capabilities, err := normalizeOpenILinkSettings(serviceType, req)
-	if err != nil {
+	provider, ok := notify.DefaultClient().Provider(serviceType)
+	if !ok {
+		return model.AppriseService{}, wrapStoreErr(ErrValidation, fmt.Sprintf("unsupported notification provider: %s", serviceType))
+	}
+	cfg := normalizeServiceConfig(serviceType, req.Config, req.HermesWebhookSecret, nil)
+	if err := provider.ValidateService(baseURL, cfg); err != nil {
 		return model.AppriseService{}, wrapStoreErr(ErrValidation, err.Error())
 	}
 	service := model.AppriseService{
-		ID: s.nextIDStringLocked("apprise-service"), Type: serviceType, Name: name, BaseURL: baseURL,
-		NotifyTimeoutSeconds: normalizeNotifyTimeout(req.NotifyTimeoutSeconds), Enabled: req.Enabled,
-		OpenILinkInboundEnabled: inboundEnabled, OpenILinkWebhookSecret: webhookSecret,
-		OpenILinkInstallationIDs: installationIDs, OpenILinkCapabilities: capabilities,
-		LastStatus: "not_tested", LastMessage: "配置已保存，尚未测试连接", UpdatedAt: time.Now(),
+		ID:                   s.nextIDStringLocked("apprise-service"),
+		Type:                 serviceType,
+		Name:                 name,
+		BaseURL:              baseURL,
+		NotifyTimeoutSeconds: normalizeNotifyTimeout(req.NotifyTimeoutSeconds),
+		Enabled:              req.Enabled,
+		Config:               cfg,
+		HermesWebhookSecret:  cfg["secret"],
+		LastStatus:           "not_tested",
+		LastMessage:          "配置已保存，尚未测试连接",
+		UpdatedAt:            time.Now(),
 	}
 	s.appriseServices = append(s.appriseServices, service)
 	s.dbUpsertAppriseServiceLocked(service)
@@ -562,18 +589,15 @@ func (s *Store) UpdateAppriseService(id string, req model.UpdateAppriseServiceRe
 	if baseURL == "" {
 		return model.AppriseService{}, wrapStoreErr(ErrValidation, "baseUrl is required")
 	}
-	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
-		return model.AppriseService{}, wrapStoreErr(ErrValidation, "baseUrl must start with http:// or https://")
-	}
 	serviceType := normalizeNotificationServiceType(req.Type)
+	provider, ok := notify.DefaultClient().Provider(serviceType)
+	if !ok {
+		return model.AppriseService{}, wrapStoreErr(ErrValidation, fmt.Sprintf("unsupported notification provider: %s", serviceType))
+	}
 	for i := range s.appriseServices {
 		if s.appriseServices[i].ID == id {
-			// Preserve existing webhook secret if caller omitted/masked it during edit
-			if serviceType == "openilink" && strings.TrimSpace(req.OpenILinkWebhookSecret) == "" && s.appriseServices[i].OpenILinkWebhookSecret != "" {
-				req.OpenILinkWebhookSecret = s.appriseServices[i].OpenILinkWebhookSecret
-			}
-			inboundEnabled, webhookSecret, installationIDs, capabilities, err := normalizeOpenILinkSettings(serviceType, req)
-			if err != nil {
+			cfg := normalizeServiceConfig(serviceType, req.Config, req.HermesWebhookSecret, s.appriseServices[i].Config)
+			if err := provider.ValidateService(baseURL, cfg); err != nil {
 				return model.AppriseService{}, wrapStoreErr(ErrValidation, err.Error())
 			}
 			s.appriseServices[i].Type = serviceType
@@ -581,10 +605,8 @@ func (s *Store) UpdateAppriseService(id string, req model.UpdateAppriseServiceRe
 			s.appriseServices[i].BaseURL = baseURL
 			s.appriseServices[i].NotifyTimeoutSeconds = normalizeNotifyTimeout(req.NotifyTimeoutSeconds)
 			s.appriseServices[i].Enabled = req.Enabled
-			s.appriseServices[i].OpenILinkInboundEnabled = inboundEnabled
-			s.appriseServices[i].OpenILinkWebhookSecret = webhookSecret
-			s.appriseServices[i].OpenILinkInstallationIDs = installationIDs
-			s.appriseServices[i].OpenILinkCapabilities = capabilities
+			s.appriseServices[i].Config = cfg
+			s.appriseServices[i].HermesWebhookSecret = cfg["secret"]
 			s.appriseServices[i].LastStatus = "not_tested"
 			s.appriseServices[i].LastMessage = "配置已保存，尚未测试连接"
 			s.appriseServices[i].UpdatedAt = time.Now()
@@ -655,12 +677,8 @@ func (s *Store) CreateAppriseTarget(req model.CreateAppriseTargetRequest) (model
 	defer s.mu.Unlock()
 
 	name := strings.TrimSpace(req.Name)
-	configKey := strings.TrimSpace(req.ConfigKey)
 	if name == "" {
 		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "name is required")
-	}
-	if configKey == "" {
-		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "configKey is required")
 	}
 
 	serviceID := strings.TrimSpace(req.ServiceID)
@@ -669,10 +687,15 @@ func (s *Store) CreateAppriseTarget(req model.CreateAppriseTargetRequest) (model
 	}
 	service, ok := s.findAppriseServiceLocked(serviceID)
 	if !ok {
-		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "apprise service is required")
+		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "notification service is required")
 	}
-	if service.Type == "openilink" && strings.EqualFold(configKey, "default") {
-		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "OpeniLink App Token is required; default is not a valid token")
+	provider, ok := notify.DefaultClient().Provider(service.Type)
+	if !ok {
+		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, fmt.Sprintf("unsupported notification provider: %s", service.Type))
+	}
+	cfg := normalizeTargetConfig(service.Type, req.Config, req.ConfigKey, req.Recipient, nil)
+	if err := provider.ValidateTarget(cfg); err != nil {
+		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, err.Error())
 	}
 	tags := normalizeTags(req.Tags)
 	target := model.AppriseTarget{
@@ -680,14 +703,15 @@ func (s *Store) CreateAppriseTarget(req model.CreateAppriseTargetRequest) (model
 		ServiceID:     service.ID,
 		ServiceName:   service.Name,
 		Name:          name,
-		ConfigKey:     configKey,
-		Recipient:     strings.TrimSpace(req.Recipient),
+		Config:        cfg,
+		ConfigKey:     firstNonEmpty(cfg["route"], strings.TrimSpace(req.ConfigKey)),
+		Recipient:     firstNonEmpty(cfg["recipient"], strings.TrimSpace(req.Recipient)),
 		Tags:          tags,
 		Enabled:       req.Enabled,
 		TitleTemplate: firstNonEmpty(req.TitleTemplate, "短信来自 {{sender}}"),
 		BodyTemplate:  firstNonEmpty(req.BodyTemplate, "{{body}}\n\n终端: {{device}}\n时间: {{timestamp}}"),
 		LastStatus:    "not_tested",
-		Description:   notificationTargetDescription(service, configKey, strings.TrimSpace(req.Recipient), tags),
+		Description:   provider.FormatTargetSummary(service.Name, cfg),
 	}
 	s.appriseTargets = append(s.appriseTargets, target)
 	s.dbUpsertAppriseTargetLocked(target)
@@ -701,36 +725,35 @@ func (s *Store) UpdateAppriseTarget(targetID string, req model.CreateAppriseTarg
 	defer s.mu.Unlock()
 
 	name := strings.TrimSpace(req.Name)
-	configKey := strings.TrimSpace(req.ConfigKey)
 	if name == "" {
 		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "name is required")
 	}
 	service, ok := s.findAppriseServiceLocked(strings.TrimSpace(req.ServiceID))
 	if !ok {
-		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "apprise service is required")
+		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "notification service is required")
+	}
+	provider, ok := notify.DefaultClient().Provider(service.Type)
+	if !ok {
+		return model.AppriseTarget{}, wrapStoreErr(ErrValidation, fmt.Sprintf("unsupported notification provider: %s", service.Type))
 	}
 	for i := range s.appriseTargets {
 		if s.appriseTargets[i].ID == targetID {
-			if configKey == "" || strings.Contains(configKey, "***") {
-				configKey = s.appriseTargets[i].ConfigKey
-			}
-			if configKey == "" {
-				return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "configKey is required")
-			}
-			if service.Type == "openilink" && strings.EqualFold(configKey, "default") {
-				return model.AppriseTarget{}, wrapStoreErr(ErrValidation, "OpeniLink App Token is required; default is not a valid token")
+			cfg := normalizeTargetConfig(service.Type, req.Config, req.ConfigKey, req.Recipient, s.appriseTargets[i].Config)
+			if err := provider.ValidateTarget(cfg); err != nil {
+				return model.AppriseTarget{}, wrapStoreErr(ErrValidation, err.Error())
 			}
 			tags := normalizeTags(req.Tags)
 			s.appriseTargets[i].ServiceID = service.ID
 			s.appriseTargets[i].ServiceName = service.Name
 			s.appriseTargets[i].Name = name
-			s.appriseTargets[i].ConfigKey = configKey
-			s.appriseTargets[i].Recipient = strings.TrimSpace(req.Recipient)
+			s.appriseTargets[i].Config = cfg
+			s.appriseTargets[i].ConfigKey = firstNonEmpty(cfg["route"], strings.TrimSpace(req.ConfigKey))
+			s.appriseTargets[i].Recipient = firstNonEmpty(cfg["recipient"], strings.TrimSpace(req.Recipient))
 			s.appriseTargets[i].Tags = tags
 			s.appriseTargets[i].Enabled = req.Enabled
 			s.appriseTargets[i].TitleTemplate = firstNonEmpty(req.TitleTemplate, "短信来自 {{sender}}")
 			s.appriseTargets[i].BodyTemplate = firstNonEmpty(req.BodyTemplate, "{{body}}\n\n终端: {{device}}\n时间: {{timestamp}}")
-			s.appriseTargets[i].Description = notificationTargetDescription(service, configKey, strings.TrimSpace(req.Recipient), tags)
+			s.appriseTargets[i].Description = provider.FormatTargetSummary(service.Name, cfg)
 			s.dbUpsertAppriseTargetLocked(s.appriseTargets[i])
 			s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "update_apprise_target", ParameterSummary: name, Result: "success", CreatedAt: time.Now()})
 			s.dbSaveNextIDLocked()
@@ -1948,6 +1971,7 @@ func (s *Store) RegisterTerminal(req model.TerminalRegisterRequest) (model.Devic
 	if device, ok := s.findDeviceLocked(req.DeviceID); ok {
 		wasOffline := device.Status != "online" || deviceStatusAt(device, now) == "offline"
 		device.Status = "online"
+		device.AdminDisabled = false
 		device.LastSeenAt = now
 		device.FirmwareVersion = firstNonEmpty(req.FirmwareVersion, device.FirmwareVersion)
 		device.HardwareModel = firstNonEmpty(req.HardwareModel, device.HardwareModel)
@@ -2110,6 +2134,53 @@ func (s *Store) MarkTerminalOffline(deviceID string) error {
 		s.emitEventLocked("device.updated", device)
 	}
 	return nil
+}
+
+func (s *Store) SetTerminalAdminDisabled(deviceID string, disabled bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	device, ok := s.findDeviceLocked(deviceID)
+	if !ok {
+		if !disabled {
+			return nil
+		}
+		device = model.Device{
+			ID:            s.nextIDStringLocked("dev"),
+			DeviceID:      deviceID,
+			Name:          deviceID,
+			Status:        "offline",
+			AdminDisabled: true,
+			LastSeenAt:    time.Now(),
+		}
+		s.devices = append(s.devices, device)
+		s.dbUpsertDeviceLocked(device)
+		s.dbSaveNextIDLocked()
+		s.emitEventLocked("device.updated", device)
+		return nil
+	}
+
+	changed := device.AdminDisabled != disabled
+	device.AdminDisabled = disabled
+	if disabled && device.Status != "offline" {
+		device.Status = "offline"
+		changed = true
+		s.appendDeviceStatusLogLocked(device, "offline", time.Now())
+	}
+	if changed {
+		s.upsertDeviceLocked(device)
+		s.dbUpsertDeviceLocked(device)
+		s.dbSaveNextIDLocked()
+		s.emitEventLocked("device.updated", device)
+	}
+	return nil
+}
+
+func (s *Store) IsTerminalAdminDisabled(deviceID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	device, ok := s.findDeviceLocked(deviceID)
+	return ok && device.AdminDisabled
 }
 
 func (s *Store) StoreTerminalSMS(req model.TerminalSMSRequest) (model.SMSMessage, bool, error) {
@@ -2448,7 +2519,7 @@ func (s *Store) appendDeviceStatusLogLocked(device model.Device, status string, 
 }
 
 func deviceStatusAt(device model.Device, now time.Time) string {
-	if device.LastSeenAt.IsZero() || now.Sub(device.LastSeenAt) > deviceOnlineTimeout {
+	if device.Status == "offline" || device.AdminDisabled || device.LastSeenAt.IsZero() || now.Sub(device.LastSeenAt) > deviceOnlineTimeout {
 		return "offline"
 	}
 	return "online"
@@ -2523,64 +2594,75 @@ func normalizeSubscriptionType(value string) string {
 	}
 }
 
-var openILinkCapabilityOrder = []string{
-	"get_overview",
-	"list_devices",
-	"search_sms",
-	"list_esim_profiles",
-	"get_command_status",
-	"send_sms",
-	"refresh_device_status",
-	"switch_esim_profile",
+func normalizeNotificationServiceType(value string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(value))
+	if trimmed == "" {
+		return notify.DefaultClient().DefaultProviderType()
+	}
+	return trimmed
 }
 
-func normalizeOpenILinkSettings(serviceType string, req model.CreateAppriseServiceRequest) (bool, string, []string, []string, error) {
-	if serviceType != "openilink" {
-		return false, "", nil, nil, nil
-	}
-	secret := strings.TrimSpace(req.OpenILinkWebhookSecret)
-	installationIDs := cleanStrings(req.OpenILinkInstallationIDs)
-	capabilities := normalizeOpenILinkCapabilities(req.OpenILinkCapabilities)
-	if req.OpenILinkInboundEnabled {
-		if secret == "" {
-			return false, "", nil, nil, errors.New("OpeniLink webhook secret is required when inbound control is enabled")
+func normalizeServiceConfig(serviceType string, incoming map[string]string, legacySecret string, existing map[string]string) map[string]string {
+	out := make(map[string]string)
+	for k, v := range incoming {
+		key := strings.TrimSpace(k)
+		if key == "" {
+			continue
 		}
-		if len(installationIDs) == 0 {
-			return false, "", nil, nil, errors.New("at least one OpeniLink installation ID is required")
-		}
-		if len(capabilities) == 0 {
-			return false, "", nil, nil, errors.New("at least one OpeniLink capability is required")
+		if val := strings.TrimSpace(v); val != "" {
+			out[key] = val
 		}
 	}
-	return req.OpenILinkInboundEnabled, secret, installationIDs, capabilities, nil
-}
-
-func normalizeOpenILinkCapabilities(values []string) []string {
-	requested := make(map[string]bool, len(values))
-	for _, value := range values {
-		requested[strings.ToLower(strings.TrimSpace(value))] = true
+	if s := strings.TrimSpace(legacySecret); s != "" && out["secret"] == "" {
+		out["secret"] = s
 	}
-	out := make([]string, 0, len(requested))
-	for _, capability := range openILinkCapabilityOrder {
-		if requested[capability] {
-			out = append(out, capability)
+	if provider, ok := notify.DefaultClient().Provider(serviceType); ok {
+		for _, field := range provider.Spec().ServiceFields {
+			if strings.EqualFold(field.Type, "password") {
+				if val := out[field.Key]; val == "" || strings.Contains(val, "***") {
+					if prev := strings.TrimSpace(existing[field.Key]); prev != "" {
+						out[field.Key] = prev
+					}
+				}
+			} else if out[field.Key] == "" && field.Default != "" {
+				out[field.Key] = field.Default
+			}
 		}
 	}
 	return out
 }
 
-func normalizeNotificationServiceType(value string) string {
-	if strings.EqualFold(strings.TrimSpace(value), "openilink") {
-		return "openilink"
+func normalizeTargetConfig(serviceType string, incoming map[string]string, legacyKey, legacyRecipient string, existing map[string]string) map[string]string {
+	out := make(map[string]string)
+	for k, v := range incoming {
+		key := strings.TrimSpace(k)
+		if key == "" {
+			continue
+		}
+		if val := strings.TrimSpace(v); val != "" {
+			out[key] = val
+		}
 	}
-	return "apprise"
-}
-
-func notificationTargetDescription(service model.AppriseService, configKey, recipient string, tags []string) string {
-	if normalizeNotificationServiceType(service.Type) == "openilink" {
-		return fmt.Sprintf("%s / OpeniLink / recipient: %s", service.Name, firstNonEmpty(recipient, "installation default"))
+	if key := strings.TrimSpace(legacyKey); key != "" && out["route"] == "" {
+		out["route"] = strings.Trim(key, "/")
 	}
-	return fmt.Sprintf("%s / key: %s / tag: %s", service.Name, configKey, firstNonEmpty(strings.Join(tags, ","), "all"))
+	if rec := strings.TrimSpace(legacyRecipient); rec != "" && out["recipient"] == "" {
+		out["recipient"] = rec
+	}
+	if provider, ok := notify.DefaultClient().Provider(serviceType); ok {
+		for _, field := range provider.Spec().TargetFields {
+			if strings.EqualFold(field.Type, "password") {
+				if val := out[field.Key]; val == "" || strings.Contains(val, "***") {
+					if prev := strings.TrimSpace(existing[field.Key]); prev != "" {
+						out[field.Key] = prev
+					}
+				}
+			} else if out[field.Key] == "" && field.Default != "" {
+				out[field.Key] = field.Default
+			}
+		}
+	}
+	return out
 }
 
 func normalizeNotifyTimeout(seconds int) int {

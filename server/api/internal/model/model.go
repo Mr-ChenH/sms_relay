@@ -24,6 +24,7 @@ type Device struct {
 	DeviceID                   string    `json:"deviceId"`
 	Name                       string    `json:"name"`
 	Status                     string    `json:"status"`
+	AdminDisabled              bool      `json:"adminDisabled,omitempty"`
 	FirmwareVersion            string    `json:"firmwareVersion"`
 	HardwareModel              string    `json:"hardwareModel"`
 	SerialPort                 string    `json:"serialPort,omitempty"`
@@ -83,60 +84,74 @@ type SMSList struct {
 }
 
 type AppriseService struct {
-	ID                        string    `json:"id"`
-	Type                      string    `json:"type"`
-	Name                      string    `json:"name"`
-	BaseURL                   string    `json:"baseUrl"`
-	NotifyTimeoutSeconds      int       `json:"notifyTimeoutSeconds"`
-	Enabled                   bool      `json:"enabled"`
-	OpenILinkInboundEnabled   bool      `json:"openilinkInboundEnabled"`
-	OpenILinkWebhookSecret    string    `json:"openilinkWebhookSecret"`
-	HasOpenILinkWebhookSecret bool      `json:"hasOpenilinkWebhookSecret,omitempty"`
-	OpenILinkInstallationIDs  []string  `json:"openilinkInstallationIds"`
-	OpenILinkCapabilities     []string  `json:"openilinkCapabilities"`
-	LastStatus                string    `json:"lastStatus"`
-	LastMessage               string    `json:"lastMessage"`
-	UpdatedAt                 time.Time `json:"updatedAt"`
+	ID                     string            `json:"id"`
+	Type                   string            `json:"type"`
+	Name                   string            `json:"name"`
+	BaseURL                string            `json:"baseUrl"`
+	NotifyTimeoutSeconds   int               `json:"notifyTimeoutSeconds"`
+	Enabled                bool              `json:"enabled"`
+	Config                 map[string]string `json:"config,omitempty"`
+	HasSecrets             map[string]bool   `json:"hasSecrets,omitempty"`
+	HermesWebhookSecret    string            `json:"hermesWebhookSecret,omitempty"`
+	HasHermesWebhookSecret bool              `json:"hasHermesWebhookSecret,omitempty"`
+	LastStatus             string            `json:"lastStatus"`
+	LastMessage            string            `json:"lastMessage"`
+	UpdatedAt              time.Time         `json:"updatedAt"`
 }
 
 type CreateAppriseServiceRequest struct {
-	Type                     string   `json:"type"`
-	Name                     string   `json:"name"`
-	BaseURL                  string   `json:"baseUrl"`
-	NotifyTimeoutSeconds     int      `json:"notifyTimeoutSeconds"`
-	Enabled                  bool     `json:"enabled"`
-	OpenILinkInboundEnabled  bool     `json:"openilinkInboundEnabled"`
-	OpenILinkWebhookSecret   string   `json:"openilinkWebhookSecret"`
-	OpenILinkInstallationIDs []string `json:"openilinkInstallationIds"`
-	OpenILinkCapabilities    []string `json:"openilinkCapabilities"`
+	Type                 string            `json:"type"`
+	Name                 string            `json:"name"`
+	BaseURL              string            `json:"baseUrl"`
+	NotifyTimeoutSeconds int               `json:"notifyTimeoutSeconds"`
+	Enabled              bool              `json:"enabled"`
+	Config               map[string]string `json:"config,omitempty"`
+	HermesWebhookSecret  string            `json:"hermesWebhookSecret,omitempty"`
+}
+
+type MCPSettings struct {
+	Enabled    bool      `json:"enabled"`
+	Token      string    `json:"token"`
+	AllowWrite bool      `json:"allowWrite"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+}
+
+type UpdateMCPSettingsRequest struct {
+	Enabled         bool   `json:"enabled"`
+	Token           string `json:"token,omitempty"`
+	AllowWrite      bool   `json:"allowWrite"`
+	RegenerateToken bool   `json:"regenerateToken,omitempty"`
 }
 
 type UpdateAppriseServiceRequest = CreateAppriseServiceRequest
 
 type AppriseTarget struct {
-	ID            string   `json:"id"`
-	ServiceID     string   `json:"serviceId"`
-	ServiceName   string   `json:"serviceName"`
-	Name          string   `json:"name"`
-	ConfigKey     string   `json:"configKey"`
-	Recipient     string   `json:"recipient"`
-	Tags          []string `json:"tags"`
-	Enabled       bool     `json:"enabled"`
-	TitleTemplate string   `json:"titleTemplate"`
-	BodyTemplate  string   `json:"bodyTemplate"`
-	LastStatus    string   `json:"lastStatus"`
-	Description   string   `json:"description"`
+	ID            string            `json:"id"`
+	ServiceID     string            `json:"serviceId"`
+	ServiceName   string            `json:"serviceName"`
+	Name          string            `json:"name"`
+	Config        map[string]string `json:"config,omitempty"`
+	HasSecrets    map[string]bool   `json:"hasSecrets,omitempty"`
+	ConfigKey     string            `json:"configKey"`
+	Recipient     string            `json:"recipient"`
+	Tags          []string          `json:"tags"`
+	Enabled       bool              `json:"enabled"`
+	TitleTemplate string            `json:"titleTemplate"`
+	BodyTemplate  string            `json:"bodyTemplate"`
+	LastStatus    string            `json:"lastStatus"`
+	Description   string            `json:"description"`
 }
 
 type CreateAppriseTargetRequest struct {
-	ServiceID     string   `json:"serviceId"`
-	Name          string   `json:"name"`
-	ConfigKey     string   `json:"configKey"`
-	Recipient     string   `json:"recipient"`
-	Tags          []string `json:"tags"`
-	Enabled       bool     `json:"enabled"`
-	TitleTemplate string   `json:"titleTemplate"`
-	BodyTemplate  string   `json:"bodyTemplate"`
+	ServiceID     string            `json:"serviceId"`
+	Name          string            `json:"name"`
+	Config        map[string]string `json:"config,omitempty"`
+	ConfigKey     string            `json:"configKey"`
+	Recipient     string            `json:"recipient"`
+	Tags          []string          `json:"tags"`
+	Enabled       bool              `json:"enabled"`
+	TitleTemplate string            `json:"titleTemplate"`
+	BodyTemplate  string            `json:"bodyTemplate"`
 }
 
 type RoutingRule struct {

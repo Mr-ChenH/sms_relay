@@ -63,8 +63,8 @@ func TestMCPListsAndCallsReadOnlyTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools.Tools) != 8 {
-		t.Fatalf("got %d tools, want 8", len(tools.Tools))
+	if len(tools.Tools) != 11 {
+		t.Fatalf("got %d tools, want 11", len(tools.Tools))
 	}
 
 	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "get_overview"})
@@ -155,6 +155,55 @@ func TestSwitchEsimProfileRequiresWriteOptIn(t *testing.T) {
 	_, _, err := server.switchEsimProfile(context.Background(), nil, switchProfileInput{DeviceID: "device", ICCID: "iccid"})
 	if err == nil {
 		t.Fatal("expected write-disabled error")
+	}
+}
+
+type stubUSSD struct {
+	lastReq model.USSDRequest
+}
+
+func (u *stubUSSD) SendUSSD(_ context.Context, req model.USSDRequest) (model.USSDResponse, error) {
+	u.lastReq = req
+	return model.USSDResponse{DeviceID: req.DeviceID, Channel: req.Channel, Text: "Balance: 12.50 GBP", Closed: true}, nil
+}
+
+func TestMCPDynamicConfigHotReloadAndSendUSSD(t *testing.T) {
+	s := newTestStore(t)
+	ussd := &stubUSSD{}
+	current := Config{}
+	srv := New(s, Config{
+		ConfigProvider: func() Config { return current },
+		USSD:           ussd,
+	})
+
+	// Disabled initially -> 404
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mcp", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("disabled status = %d, want 404", rec.Code)
+	}
+
+	// Enable token dynamically without rebuilding server -> unauthorized without token
+	current = Config{Token: "dyn-token", AllowWrite: false}
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mcp", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing bearer status = %d, want 401", rec.Code)
+	}
+
+	// Write tool blocked when AllowWrite=false
+	if _, _, err := srv.sendUSSD(context.Background(), nil, sendUSSDInput{DeviceID: "dev-1", Code: "*100#"}); err == nil {
+		t.Fatal("expected write-disabled error for send_ussd")
+	}
+
+	// Enable AllowWrite dynamically -> send_ussd succeeds immediately
+	current.AllowWrite = true
+	_, resp, err := srv.sendUSSD(context.Background(), nil, sendUSSDInput{DeviceID: "dev-1", Code: "*100#"})
+	if err != nil {
+		t.Fatalf("sendUSSD() error = %v", err)
+	}
+	if resp.Text != "Balance: 12.50 GBP" || ussd.lastReq.Channel != "auto" {
+		t.Fatalf("unexpected USSD response/req: %+v / %+v", resp, ussd.lastReq)
 	}
 }
 

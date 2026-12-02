@@ -101,6 +101,8 @@ function commandLabel(type: string) {
     data_keepalive: '流量 Ping 保活',
     modem_airplane_toggle: '切换飞行模式',
     modem_hardreset: '模组硬重启',
+    modem_poweroff: '槽位关机断电',
+    modem_poweron: '槽位上电开机',
     esim_enable_profile: '启用 eSIM Profile',
     esim_disable_profile: '停用 eSIM Profile',
     esim_delete_profile: '删除 eSIM Profile',
@@ -288,6 +290,30 @@ async function copyCommand(command: DeviceCommand) {
           >
             硬重启模组
           </button>
+        </div>
+        <div>
+          <b>槽位独立电源开关（保持关机意图）</b>
+          <span>手动关断后 EN/TX 归零，服务重连、后台自愈或 J1 断复电均不会自动拉起，直至手动点击上电开机。</span>
+          <div class="toolbar">
+            <button
+              v-if="!selectedDevice?.adminDisabled && !offline"
+              class="btn ghost-danger"
+              type="button"
+              :disabled="!selectedDevice"
+              @click="confirmDanger('modem_poweroff', '手动关闭当前槽位', '确认将该槽位 EN 与 TX 拉低关机吗？关闭后不会自动恢复，可随时点击「上电开机」唤醒。')"
+            >
+              槽位关机断电
+            </button>
+            <button
+              v-else
+              class="btn primary"
+              type="button"
+              :disabled="!selectedDevice"
+              @click="emit('runCommand', 'modem_poweron')"
+            >
+              槽位上电开机
+            </button>
+          </div>
         </div>
       </div>
     </section>

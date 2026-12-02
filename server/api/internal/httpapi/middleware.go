@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"sms-forwarding/server/api/internal/model"
+	"sms-forwarding/server/api/internal/notify"
 	"sms-forwarding/server/api/internal/store"
 )
 
@@ -193,36 +194,63 @@ func writeStoreError(w http.ResponseWriter, err error) {
 	writeJSON(w, status, model.APIResponse{Success: false, Error: msg})
 }
 
-func redactAppriseService(svc model.AppriseService) model.AppriseService {
-	if svc.OpenILinkWebhookSecret != "" {
-		svc.HasOpenILinkWebhookSecret = true
-		svc.OpenILinkWebhookSecret = ""
+func (s *Server) redactAppriseService(svc model.AppriseService) model.AppriseService {
+	if len(svc.Config) > 0 {
+		copied := make(map[string]string, len(svc.Config))
+		for k, v := range svc.Config {
+			copied[k] = v
+		}
+		svc.Config = copied
+	}
+	hasSecrets := make(map[string]bool)
+	if provider, ok := s.notifier.Provider(svc.Type); ok {
+		for _, key := range notify.SecretKeys(provider.Spec().ServiceFields) {
+			if strings.TrimSpace(svc.Config[key]) != "" {
+				hasSecrets[key] = true
+				delete(svc.Config, key)
+			}
+		}
+	}
+	if svc.HermesWebhookSecret != "" || hasSecrets["secret"] {
+		svc.HasHermesWebhookSecret = true
+		hasSecrets["secret"] = true
+		svc.HermesWebhookSecret = ""
+	}
+	if len(hasSecrets) > 0 {
+		svc.HasSecrets = hasSecrets
 	}
 	return svc
 }
 
-func redactAppriseServices(items []model.AppriseService) []model.AppriseService {
+func (s *Server) redactAppriseServices(items []model.AppriseService) []model.AppriseService {
 	out := make([]model.AppriseService, len(items))
 	for i, item := range items {
-		out[i] = redactAppriseService(item)
+		out[i] = s.redactAppriseService(item)
 	}
 	return out
 }
 
-func maskSecretToken(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	if len(raw) <= 8 {
-		return "****"
-	}
-	return raw[:4] + "***" + raw[len(raw)-4:]
-}
-
 func (s *Server) redactAppriseTarget(target model.AppriseTarget) model.AppriseTarget {
-	if svc, ok := s.store.FindAppriseService(target.ServiceID); ok && strings.EqualFold(svc.Type, "openilink") {
-		target.ConfigKey = maskSecretToken(target.ConfigKey)
+	if len(target.Config) > 0 {
+		copied := make(map[string]string, len(target.Config))
+		for k, v := range target.Config {
+			copied[k] = v
+		}
+		target.Config = copied
+	}
+	if svc, ok := s.store.FindAppriseService(target.ServiceID); ok {
+		if provider, ok := s.notifier.Provider(svc.Type); ok {
+			hasSecrets := make(map[string]bool)
+			for _, key := range notify.SecretKeys(provider.Spec().TargetFields) {
+				if strings.TrimSpace(target.Config[key]) != "" {
+					hasSecrets[key] = true
+					delete(target.Config, key)
+				}
+			}
+			if len(hasSecrets) > 0 {
+				target.HasSecrets = hasSecrets
+			}
+		}
 	}
 	return target
 }

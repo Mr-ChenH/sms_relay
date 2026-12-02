@@ -7,8 +7,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"sms-forwarding/server/api/internal/model"
+	"sms-forwarding/server/api/internal/notify"
 	"sms-forwarding/server/api/internal/store"
 )
 
@@ -77,8 +79,18 @@ func (s *Server) dispatchSMS(parent context.Context, sms model.SMSMessage) {
 		wg.Add(1)
 		go func(svc model.AppriseService, tgt model.AppriseTarget) {
 			defer wg.Done()
-			title, body, tag := store.RenderAppriseMessage(tgt, sms)
-			res := s.notifyTarget(parent, svc, tgt, title, body, tag)
+			title, body, _ := store.RenderAppriseMessage(tgt, sms)
+			smsCtx := &notify.SMSContext{
+				ID:         sms.ID,
+				DeviceID:   sms.DeviceID,
+				DeviceName: sms.DeviceName,
+				Sender:     sms.Sender,
+				Recipient:  sms.Recipient,
+				Body:       sms.Body,
+				Tag:        sms.Tag,
+				Timestamp:  sms.Timestamp.In(time.Local).Format(time.RFC3339),
+			}
+			res := s.notifyTargetWithEvent(parent, svc, tgt, title, body, "sms.received", smsCtx)
 			status := "success"
 			if !res.OK {
 				status = "failed"

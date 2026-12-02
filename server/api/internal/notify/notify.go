@@ -1,13 +1,11 @@
 package notify
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -16,37 +14,25 @@ const (
 	defaultCheckTimeout   = 5 * time.Second
 )
 
+// Client manages registered notification Providers and dispatches health checks & deliveries.
 type Client struct {
-	http *http.Client
+	http          *http.Client
+	mu            sync.RWMutex
+	providers     map[string]Provider
+	providerOrder []string
 }
 
-type Message struct {
-	Key       string `json:"-"`
-	Recipient string `json:"-"`
-	Tag       string `json:"tag,omitempty"`
-	Title     string `json:"title,omitempty"`
-	Body      string `json:"body"`
-	Type      string `json:"type,omitempty"`
-}
+var (
+	defaultRegistryOnce sync.Once
+	defaultRegistry     *Client
+)
 
-type OpenILinkTool struct {
-	Name        string                 `json:"name"`
-	Description string                 `json:"description"`
-	Command     string                 `json:"command,omitempty"`
-	Parameters  map[string]interface{} `json:"parameters,omitempty"`
-}
-
-type openILinkMessage struct {
-	Version string `json:"version"`
-	Title   string `json:"title,omitempty"`
-	Message string `json:"message"`
-	Type    string `json:"type,omitempty"`
-}
-
-type Result struct {
-	OK         bool   `json:"ok"`
-	StatusCode int    `json:"statusCode"`
-	Message    string `json:"message"`
+// DefaultClient returns a shared registry instance with all built-in providers registered.
+func DefaultClient() *Client {
+	defaultRegistryOnce.Do(func() {
+		defaultRegistry = NewClient()
+	})
+	return defaultRegistry
 }
 
 func NewClient() *Client {
@@ -58,7 +44,7 @@ func NewClient() *Client {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
-	return &Client{
+	c := &Client{
 		http: &http.Client{
 			Transport: transport,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -71,148 +57,82 @@ func NewClient() *Client {
 				return nil
 			},
 		},
+		providers: make(map[string]Provider),
 	}
+
+	// Built-in notification providers.
+	// To add a new provider in the future (e.g. Webhook, Bark, Telegram, Feishu, DingTalk, Email),
+	// implement Provider in provider_<name>.go and register it here.
+	c.Register(NewHermesProvider())
+	return c
 }
 
-func (c *Client) NotifyAt(ctx context.Context, baseURL string, timeout time.Duration, msg Message) Result {
-	baseURL = normalizeBaseURL(baseURL)
-	if timeout <= 0 {
-		timeout = defaultRequestTimeout
+// Register adds or replaces a notification provider by its canonical type key.
+func (c *Client) Register(provider Provider) {
+	if provider == nil {
+		return
 	}
-	key := strings.TrimSpace(msg.Key)
-	if key == "" {
-		return Result{OK: false, Message: "apprise key is required"}
+	kind := strings.ToLower(strings.TrimSpace(provider.Spec().Type))
+	if kind == "" {
+		return
 	}
-	if strings.TrimSpace(msg.Body) == "" {
-		return Result{OK: false, Message: "notification body is required"}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.providers[kind]; !exists {
+		c.providerOrder = append(c.providerOrder, kind)
 	}
-
-	payload, err := json.Marshal(msg)
-	if err != nil {
-		return Result{OK: false, Message: err.Error()}
-	}
-
-	requestContext, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	endpoint := baseURL + "/notify/" + url.PathEscape(key)
-	req, err := http.NewRequestWithContext(requestContext, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return Result{OK: false, Message: err.Error()}
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-
-	res, err := c.http.Do(req)
-	if err != nil {
-		return Result{OK: false, Message: err.Error()}
-	}
-	defer res.Body.Close()
-
-	if res.StatusCode >= 200 && res.StatusCode < 300 {
-		return Result{OK: true, StatusCode: res.StatusCode, Message: "sent"}
-	}
-	return Result{OK: false, StatusCode: res.StatusCode, Message: fmt.Sprintf("apprise returned HTTP %d", res.StatusCode)}
+	c.providers[kind] = provider
 }
 
-func (c *Client) NotifyOpenILinkAt(ctx context.Context, baseURL string, timeout time.Duration, msg Message) Result {
-	baseURL = normalizeBaseURL(baseURL)
-	if timeout <= 0 {
-		timeout = defaultRequestTimeout
-	}
-	token := strings.TrimSpace(msg.Key)
-	if token == "" {
-		return Result{OK: false, Message: "OpeniLink app token is required"}
-	}
-	if strings.TrimSpace(msg.Body) == "" {
-		return Result{OK: false, Message: "notification body is required"}
-	}
-
-	payload, err := json.Marshal(openILinkMessage{Version: "1.0", Title: msg.Title, Message: msg.Body, Type: msg.Type})
-	if err != nil {
-		return Result{OK: false, Message: err.Error()}
-	}
-
-	requestContext, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	endpoint := baseURL + "/bot/v1/apprise"
-	if recipient := strings.TrimSpace(msg.Recipient); recipient != "" {
-		endpoint += "?to=" + url.QueryEscape(recipient)
-	}
-	req, err := http.NewRequestWithContext(requestContext, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return Result{OK: false, Message: err.Error()}
-	}
-	req.SetBasicAuth(token, "")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-
-	res, err := c.http.Do(req)
-	if err != nil {
-		return Result{OK: false, Message: err.Error()}
-	}
-	defer res.Body.Close()
-	if res.StatusCode >= 200 && res.StatusCode < 300 {
-		return Result{OK: true, StatusCode: res.StatusCode, Message: "sent"}
-	}
-	return Result{OK: false, StatusCode: res.StatusCode, Message: fmt.Sprintf("OpeniLink returned HTTP %d", res.StatusCode)}
+// Provider looks up a registered provider by type.
+func (c *Client) Provider(kind string) (Provider, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	p, ok := c.providers[strings.ToLower(strings.TrimSpace(kind))]
+	return p, ok
 }
 
-func (c *Client) UpdateOpenILinkToolsAt(ctx context.Context, baseURL string, timeout time.Duration, token string, tools []OpenILinkTool) Result {
-	baseURL = normalizeBaseURL(baseURL)
-	if timeout <= 0 {
-		timeout = defaultRequestTimeout
+// Providers returns metadata & form schemas for all registered providers in registration order.
+func (c *Client) Providers() []ProviderSpec {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]ProviderSpec, 0, len(c.providerOrder))
+	for _, kind := range c.providerOrder {
+		if p, ok := c.providers[kind]; ok {
+			out = append(out, p.Spec())
+		}
 	}
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return Result{OK: false, Message: "OpeniLink app token is required"}
-	}
-	payload, err := json.Marshal(map[string]interface{}{"tools": tools})
-	if err != nil {
-		return Result{OK: false, Message: err.Error()}
-	}
-	requestContext, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(requestContext, http.MethodPut, baseURL+"/bot/v1/installation/tools", bytes.NewReader(payload))
-	if err != nil {
-		return Result{OK: false, Message: err.Error()}
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	res, err := c.http.Do(req)
-	if err != nil {
-		return Result{OK: false, Message: err.Error()}
-	}
-	defer res.Body.Close()
-	if res.StatusCode >= 200 && res.StatusCode < 300 {
-		return Result{OK: true, StatusCode: res.StatusCode, Message: "tools synchronized"}
-	}
-	return Result{OK: false, StatusCode: res.StatusCode, Message: fmt.Sprintf("OpeniLink returned HTTP %d", res.StatusCode)}
+	return out
 }
 
-func (c *Client) Check(ctx context.Context, baseURL string) Result {
-	baseURL = normalizeBaseURL(baseURL)
-	requestContext, cancel := context.WithTimeout(ctx, defaultCheckTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(requestContext, http.MethodGet, baseURL+"/", nil)
-	if err != nil {
-		return Result{OK: false, Message: err.Error()}
+// DefaultProviderType returns the first registered provider type (currently "hermes").
+func (c *Client) DefaultProviderType() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.providerOrder) == 0 {
+		return ""
 	}
-	res, err := c.http.Do(req)
-	if err != nil {
-		return Result{OK: false, Message: err.Error()}
+	return c.providerOrder[0]
+}
+
+// CheckService runs the provider's connectivity check for a configured service.
+func (c *Client) CheckService(ctx context.Context, serviceType, baseURL string, serviceConfig map[string]string) Result {
+	provider, ok := c.Provider(serviceType)
+	if !ok {
+		return Result{OK: false, Message: fmt.Sprintf("unsupported notification provider: %s", serviceType)}
 	}
-	defer res.Body.Close()
-	if res.StatusCode >= 200 && res.StatusCode < 400 {
-		return Result{OK: true, StatusCode: res.StatusCode, Message: "connected"}
+	return provider.Check(ctx, c.http, baseURL, serviceConfig)
+}
+
+// Send dispatches a notification through the registered provider matching serviceType.
+func (c *Client) Send(ctx context.Context, serviceType, baseURL string, timeout time.Duration, serviceConfig, targetConfig map[string]string, msg Message) Result {
+	provider, ok := c.Provider(serviceType)
+	if !ok {
+		return Result{OK: false, Message: fmt.Sprintf("unsupported notification provider: %s", serviceType)}
 	}
-	return Result{OK: false, StatusCode: res.StatusCode, Message: fmt.Sprintf("apprise returned HTTP %d", res.StatusCode)}
+	return provider.Send(ctx, c.http, baseURL, timeout, serviceConfig, targetConfig, msg)
 }
 
 func normalizeBaseURL(baseURL string) string {
-	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if baseURL == "" {
-		return "http://localhost:8000"
-	}
-	return baseURL
+	return strings.TrimRight(strings.TrimSpace(baseURL), "/")
 }
