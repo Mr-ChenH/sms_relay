@@ -38,16 +38,16 @@ type VoWiFiController interface {
 }
 
 type Server struct {
-	store            *store.Store
-	notifier         *notify.Client
-	publicBaseURL    string
-	serialPortsSpec  string
-	adminToken       string
-	sessionValue     string
-	allowedOrigins   []string
-	lpaRunner        *lpa.Runner
-	bridges          BridgeController
-	vowifi           VoWiFiController
+	store           *store.Store
+	notifier        *notify.Client
+	publicBaseURL   string
+	serialPortsSpec string
+	adminToken      string
+	sessionValue    string
+	allowedOrigins  []string
+	lpaRunner       *lpa.Runner
+	bridges         BridgeController
+	vowifi          VoWiFiController
 	events          *eventHub
 	smsNotifySem    chan struct{}
 	bgCtx           context.Context
@@ -73,13 +73,13 @@ func New(s *store.Store, notifier *notify.Client, runners ...*lpa.Runner) *Serve
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 
 	server := &Server{
-		store:            s,
-		notifier:         notifier,
-		publicBaseURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("SMS_HUB_PUBLIC_BASE_URL")), "/"),
-		serialPortsSpec:  serialSpec,
-		adminToken:       adminToken,
-		sessionValue:     deriveSessionToken(adminToken),
-		allowedOrigins:   parseCommaOrigins(os.Getenv("SMS_HUB_CORS_ORIGINS")),
+		store:           s,
+		notifier:        notifier,
+		publicBaseURL:   strings.TrimRight(strings.TrimSpace(os.Getenv("SMS_HUB_PUBLIC_BASE_URL")), "/"),
+		serialPortsSpec: serialSpec,
+		adminToken:      adminToken,
+		sessionValue:    deriveSessionToken(adminToken),
+		allowedOrigins:  parseCommaOrigins(os.Getenv("SMS_HUB_CORS_ORIGINS")),
 		events:          newEventHub(),
 		smsNotifySem:    make(chan struct{}, 8),
 		bgCtx:           bgCtx,

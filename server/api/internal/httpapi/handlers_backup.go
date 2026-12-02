@@ -88,7 +88,7 @@ func (s *Server) importBackupJSON(w http.ResponseWriter, r *http.Request) {
 
 	mode := strings.TrimSpace(r.URL.Query().Get("mode"))
 	var wrapper struct {
-		Mode   string             `json:"mode"`
+		Mode   string              `json:"mode"`
 		Bundle *store.BackupBundle `json:"bundle"`
 	}
 	var bundle store.BackupBundle

@@ -44,7 +44,11 @@ COPY --from=lpac-build /src/lpac/build/output/lpac /usr/local/bin/lpac
 COPY --from=api-build /out/smshub /usr/local/bin/smshub
 COPY api/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --from=web-build --chown=smshub:smshub /src/web/dist/ /app/web/
-RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh \
+    && chmod 0755 /usr/local/bin/docker-entrypoint.sh
+
+LABEL org.opencontainers.image.title="SMS Hub" \
+      org.opencontainers.image.description="Dual-slot USB bridge SMS, eSIM, VoWiFi, and Hermes/MCP server"
 
 WORKDIR /app
 ENV SMS_HUB_API_ADDR=:8080 \
