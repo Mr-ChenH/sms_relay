@@ -1,4 +1,4 @@
-import type { Device, Page } from '../types'
+import type { Device, EsimProfile, Page } from '../types'
 
 const shortDateTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
   month: '2-digit',
@@ -127,6 +127,19 @@ export function shortSlotTitle(device?: Device | null, fallbackName?: string, fa
   const hasSlotInName = /插槽\s*\d+|槽\s*\d+|slot\s*\d+/i.test(base)
   const withSlot = !hasSlotInName && device.slot ? `${base} · 槽 ${device.slot}` : base
   return withSlot.length <= 22 ? withSlot : `${withSlot.slice(0, 21)}…`
+}
+
+export function trustedDetectedPhone(profile?: EsimProfile | null): string {
+  if (!profile) return ''
+  if (profile.phoneNumberConflict || profile.phoneNumberSource === 'stale_modem_cache') {
+    return ''
+  }
+  return (profile.detectedPhoneNumber || '').trim()
+}
+
+export function profileDisplayPhone(profile?: EsimProfile | null): string {
+  if (!profile) return ''
+  return (profile.phoneNumber || '').trim() || trustedDetectedPhone(profile)
 }
 
 export interface DeviceSelectOptionItem {

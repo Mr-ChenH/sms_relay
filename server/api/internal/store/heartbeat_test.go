@@ -144,8 +144,8 @@ func TestHeartbeatStoresDetectedPhoneWithoutTrustingIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if device.PhoneNumber != "" || s.esimProfiles[0].PhoneNumberSource != "stale_modem_cache" || s.esimProfiles[0].PhoneNumberConflict == "" {
-		t.Fatalf("stale candidate was not rejected: device=%+v profile=%+v", device, s.esimProfiles[0])
+	if device.PhoneNumber != "" || s.esimProfiles[0].DetectedPhoneNumber != "" || s.esimProfiles[0].PhoneNumberSource != "stale_modem_cache" || s.esimProfiles[0].PhoneNumberConflict == "" {
+		t.Fatalf("stale candidate was not rejected and cleared: device=%+v profile=%+v", device, s.esimProfiles[0])
 	}
 
 	s.esimProfiles[0].PhoneNumber = "+31123"
@@ -209,5 +209,70 @@ func TestHeartbeatKeepsIdentityFieldsWhenNotYetReported(t *testing.T) {
 	}
 	if device.Operator != "new-operator" || device.PhoneNumber != "new-number" {
 		t.Fatalf("identity was not updated: operator=%q phone=%q", device.Operator, device.PhoneNumber)
+	}
+}
+
+func TestSwitchToInvalidEsimClearsPreviousPhoneAndRejectsStaleCache(t *testing.T) {
+	s := newEsimTaskTestStore(t)
+	s.devices = []model.Device{{
+		ID:          "dev-1",
+		DeviceID:    "esp32-test",
+		ICCID:       "8901000000000000001",
+		IMSI:        "204080590246885",
+		Operator:    "OldCarrier",
+		PhoneNumber: "+1931682018604",
+	}}
+	s.esimProfiles = []model.EsimProfile{
+		{
+			ID:                  "profile-valid",
+			DeviceID:            "dev-1",
+			ICCID:               "8901000000000000001",
+			State:               "enabled",
+			Available:           true,
+			DetectedPhoneNumber: "+1931682018604",
+			PhoneNumberSource:   "cnum_candidate",
+		},
+		{
+			ID:        "profile-invalid",
+			DeviceID:  "dev-1",
+			ICCID:     "8901000000000000002",
+			State:     "disabled",
+			Available: true,
+		},
+	}
+
+	// Step 1: eUICC ListProfiles now reports profile-invalid enabled and profile-valid disabled.
+	_, err := s.ReplaceTerminalEsimProfiles(model.TerminalEsimProfilesRequest{
+		DeviceID: "esp32-test",
+		Profiles: []model.TerminalEsimProfileInput{
+			{ICCID: "8901000000000000001", State: "disabled"},
+			{ICCID: "8901000000000000002", State: "enabled"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReplaceTerminalEsimProfiles() error = %v", err)
+	}
+	if s.devices[0].ICCID != "8901000000000000002" || s.devices[0].PhoneNumber != "" || s.devices[0].Operator != "" || s.devices[0].IMSI != "" {
+		t.Fatalf("ReplaceTerminalEsimProfiles did not clear old device SIM identity: %+v", s.devices[0])
+	}
+	if s.esimProfiles[0].State != "disabled" || s.esimProfiles[1].State != "enabled" {
+		t.Fatalf("profile states not preserved after switch: %+v", s.esimProfiles)
+	}
+
+	// Step 2: Modem heartbeat still carries stale CNUM from previous profile-valid (even though it was only DetectedPhoneNumber).
+	dev, err := s.Heartbeat(model.TerminalHeartbeatRequest{
+		DeviceID:            "esp32-test",
+		ICCID:               "8901000000000000002",
+		DetectedPhoneNumber: "+1931682018604",
+	})
+	if err != nil {
+		t.Fatalf("Heartbeat() error = %v", err)
+	}
+	invalidProfile := s.esimProfiles[1]
+	if dev.PhoneNumber != "" || invalidProfile.PhoneNumber != "" || invalidProfile.DetectedPhoneNumber != "" {
+		t.Fatalf("invalid eSIM inherited previous profile phone: device=%+v profile=%+v", dev, invalidProfile)
+	}
+	if invalidProfile.PhoneNumberSource != "stale_modem_cache" || invalidProfile.PhoneNumberConflict == "" {
+		t.Fatalf("expected stale_modem_cache conflict on invalid profile, got %+v", invalidProfile)
 	}
 }

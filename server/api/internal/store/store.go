@@ -1138,12 +1138,36 @@ func (s *Store) ReplaceTerminalEsimProfiles(req model.TerminalEsimProfilesReques
 			profile.MissingSince = now
 		}
 	}
-	// The modem can briefly report every profile as disabled after a switch.
-	// Heartbeat ICCID represents the active SIM identity and is authoritative.
-	s.updateEnabledProfileLocked(device)
+	enabledICCID := ""
+	for _, item := range req.Profiles {
+		if normalizeProfileState(item.State) == "enabled" && strings.TrimSpace(item.ICCID) != "" {
+			enabledICCID = strings.TrimSpace(item.ICCID)
+			break
+		}
+	}
+	deviceUpdated := false
+	if enabledICCID != "" {
+		if normalizeICCID(enabledICCID) != normalizeICCID(device.ICCID) {
+			// Authoritative eUICC ListProfiles reports a newly enabled profile; immediately invalidate old SIM identity.
+			device.ICCID = enabledICCID
+			device.IMSI = ""
+			device.SMSC = ""
+			device.Operator = ""
+			device.PhoneNumber = ""
+			deviceUpdated = true
+		}
+	} else {
+		// The modem can briefly report every profile as disabled after a switch.
+		// Heartbeat ICCID represents the active SIM identity and is authoritative in that transient state.
+		s.updateEnabledProfileLocked(device)
+	}
 	if s.applyProfilePhoneNumberLocked(&device) {
+		deviceUpdated = true
+	}
+	if deviceUpdated {
 		s.upsertDeviceLocked(device)
 		s.dbUpsertDeviceLocked(device)
+		s.emitEventLocked("device.updated", device)
 	}
 	profiles = profiles[:0]
 	for _, profile := range s.esimProfiles {
@@ -2038,7 +2062,7 @@ func (s *Store) Heartbeat(req model.TerminalHeartbeatRequest) (model.Device, err
 		device.PhoneNumber = ""
 	} else {
 		newICCID := strings.TrimSpace(req.ICCID)
-		if newICCID != "" && newICCID != device.ICCID {
+		if newICCID != "" && normalizeICCID(newICCID) != normalizeICCID(device.ICCID) {
 			// A new profile invalidates the old operator and phone number.
 			device.ICCID = newICCID
 			device.IMSI = strings.TrimSpace(req.IMSI)
@@ -2326,7 +2350,15 @@ func (s *Store) updateDetectedProfilePhoneAtLocked(device model.Device, detected
 		conflict := ""
 		if detected != "" {
 			for _, other := range s.esimProfiles {
-				if other.ID != profile.ID && strings.TrimSpace(other.PhoneNumber) != "" && detected == strings.TrimSpace(other.PhoneNumber) {
+				if other.ID == profile.ID {
+					continue
+				}
+				otherPhone := strings.TrimSpace(other.PhoneNumber)
+				otherDetected := ""
+				if other.PhoneNumberConflict == "" && other.PhoneNumberSource != "stale_modem_cache" {
+					otherDetected = strings.TrimSpace(other.DetectedPhoneNumber)
+				}
+				if (otherPhone != "" && detected == otherPhone) || (otherDetected != "" && detected == otherDetected) {
 					conflict = "candidate belongs to profile " + other.ICCID
 					break
 				}
@@ -2334,8 +2366,10 @@ func (s *Store) updateDetectedProfilePhoneAtLocked(device model.Device, detected
 		}
 
 		if detected == "" || conflict != "" {
-			changed := profile.DetectedPhoneNumber != detected || profile.DetectedPhoneCount != 0 || profile.PhoneNumberConflict != conflict
-			profile.DetectedPhoneNumber = detected
+			// Never persist a conflicting stale modem-cache number onto the new profile's DetectedPhoneNumber.
+			nextDetected := ""
+			changed := profile.DetectedPhoneNumber != nextDetected || profile.DetectedPhoneCount != 0 || profile.PhoneNumberConflict != conflict
+			profile.DetectedPhoneNumber = nextDetected
 			profile.DetectedPhoneCount = 0
 			profile.DetectedPhoneFirstSeenAt = time.Time{}
 			profile.DetectedPhoneLastSeenAt = now

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, watch } from 'vue'
 import type { AppriseTarget, Device, EsimProfile, EsimSubscription } from '../types'
-import { sortDevices, toDeviceSelectOptions } from '../utils/ui'
+import { profileDisplayPhone, sortDevices, toDeviceSelectOptions } from '../utils/ui'
 import AppIcon from './AppIcon.vue'
 import UiSelect, { type UiSelectOption } from './UiSelect.vue'
 
@@ -50,11 +50,8 @@ const enabledTargets = computed(() => props.channels.filter((item) => item.enabl
 
 function profileOptionLabel(profile: EsimProfile) {
   const name = profile.nickname || profile.profileName || profile.provider || '未命名 Profile'
-  const phone = profile.phoneNumber
-    ? ` · ${profile.phoneNumber}`
-    : profile.state === 'enabled' && dialogDevice.value?.phoneNumber
-      ? ` · ${dialogDevice.value.phoneNumber}`
-      : ''
+  const resolvedPhone = profileDisplayPhone(profile)
+  const phone = resolvedPhone ? ` · ${resolvedPhone}` : ''
   const state = profile.state === 'enabled' ? '[启用中] ' : ''
   return `${state}${name}${phone} (${profile.iccid.slice(-6)})`
 }
@@ -152,7 +149,7 @@ const keepaliveDataOptions: UiSelectOption[] = [
 
         <div v-if="selectedProfile" class="subscription-profile-summary">
           <div><span>运营商</span><b>{{ selectedProfile.provider || '-' }}</b></div>
-          <div><span>本机号码</span><b class="mono">{{ selectedProfile.phoneNumber || selectedProfile.detectedPhoneNumber || '待设置' }}</b></div>
+          <div><span>本机号码</span><b class="mono">{{ profileDisplayPhone(selectedProfile) || '待设置' }}</b></div>
           <div style="grid-column: 1 / -1"><span>ICCID</span><b class="mono">{{ selectedProfile.iccid }}</b></div>
         </div>
 

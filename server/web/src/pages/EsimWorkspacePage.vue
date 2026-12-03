@@ -16,7 +16,7 @@ import type {
   LogEntry,
   Page
 } from '../types'
-import { copyText, formatLogTime, formatTime, shortDeviceName, statusClass } from '../utils/ui'
+import { copyText, formatLogTime, formatTime, profileDisplayPhone, shortDeviceName, statusClass, trustedDetectedPhone } from '../utils/ui'
 
 const props = defineProps<{
   devices: Device[]
@@ -93,7 +93,7 @@ const visibleProfiles = computed(() => {
       profile.provider,
       profile.country,
       profile.phoneNumber,
-      profile.detectedPhoneNumber,
+      trustedDetectedPhone(profile),
       profile.smsc,
       profile.iccid
     ]
@@ -134,7 +134,7 @@ function secondaryProfileSubtitle(profile: EsimProfile): string {
 function startCardEdit(profile: EsimProfile) {
   cardDrafts[profile.id] = {
     country: profile.country || '',
-    phoneNumber: profile.phoneNumber || profile.detectedPhoneNumber || '',
+    phoneNumber: profileDisplayPhone(profile),
     smsc: profile.smsc || ''
   }
   editingCardId.value = profile.id
@@ -571,15 +571,15 @@ async function createEsimTask() {
 
           <!-- Hero Phone Number Strip (when not editing) -->
           <div v-if="!(editingCardId === profile.id && cardDrafts[profile.id])" class="sim-card-phone-hero">
-            <b :class="['mono', { 'is-unset': !(profile.phoneNumber || profile.detectedPhoneNumber) }]">
-              {{ profile.phoneNumber || profile.detectedPhoneNumber || '待填写本机号码' }}
+            <b :class="['mono', { 'is-unset': !profileDisplayPhone(profile) }]">
+              {{ profileDisplayPhone(profile) || '待填写本机号码' }}
             </b>
             <button
-              v-if="profile.phoneNumber || profile.detectedPhoneNumber"
+              v-if="profileDisplayPhone(profile)"
               class="btn small"
               type="button"
               title="复制本机号码"
-              @click="copyField(profile.phoneNumber || profile.detectedPhoneNumber, `num-${profile.id}`, '已复制本机号码')"
+              @click="copyField(profileDisplayPhone(profile), `num-${profile.id}`, '已复制本机号码')"
             >
               <AppIcon :name="copiedKey === `num-${profile.id}` ? 'check' : 'copy'" :size="12" />
               <span>{{ copiedKey === `num-${profile.id}` ? '已复制' : '复制号码' }}</span>
@@ -608,12 +608,12 @@ async function createEsimTask() {
             </div>
             <div class="sim-edit-actions">
               <button
-                v-if="profile.detectedPhoneNumber && cardDrafts[profile.id].phoneNumber !== profile.detectedPhoneNumber"
+                v-if="trustedDetectedPhone(profile) && cardDrafts[profile.id].phoneNumber !== trustedDetectedPhone(profile)"
                 class="link-btn"
                 type="button"
-                @click="cardDrafts[profile.id].phoneNumber = profile.detectedPhoneNumber"
+                @click="cardDrafts[profile.id].phoneNumber = trustedDetectedPhone(profile)"
               >
-                填入读卡号 {{ profile.detectedPhoneNumber }}
+                填入读卡号 {{ trustedDetectedPhone(profile) }}
               </button>
               <span v-else></span>
               <div class="toolbar">

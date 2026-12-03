@@ -234,6 +234,8 @@ export interface EsimProfile {
   phoneNumber: string
   smsc?: string
   detectedPhoneNumber: string
+  phoneNumberSource?: string
+  phoneNumberConflict?: string
   profileName: string
   state: string
   available: boolean

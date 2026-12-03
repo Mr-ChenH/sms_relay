@@ -2,7 +2,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
 import type { Device, EsimProfile, EsimSubscription } from '../types'
-import { formatTime, shortDeviceName, sortDevices, statusClass, toDeviceSelectOptions } from '../utils/ui'
+import { formatTime, shortDeviceName, sortDevices, statusClass, toDeviceSelectOptions, trustedDetectedPhone } from '../utils/ui'
 
 const props = defineProps<{
   profiles: EsimProfile[]
@@ -133,14 +133,16 @@ function saveEdit(profile: EsimProfile) {
 }
 
 function quickAdoptPhone(profile: EsimProfile) {
-  if (!profile.detectedPhoneNumber) return
-  emit('save', profile, profile.country || '', profile.detectedPhoneNumber, profile.smsc || '')
+  const detected = trustedDetectedPhone(profile)
+  if (!detected) return
+  emit('save', profile, profile.country || '', detected, profile.smsc || '')
 }
 
 function useDetectedPhoneInDraft(profile: EsimProfile) {
-  if (!profile.detectedPhoneNumber) return
+  const detected = trustedDetectedPhone(profile)
+  if (!detected) return
   if (!drafts[profile.id]) startEdit(profile)
-  drafts[profile.id].phoneNumber = profile.detectedPhoneNumber
+  drafts[profile.id].phoneNumber = detected
 }
 
 function hasChanges(profile: EsimProfile) {
@@ -292,20 +294,20 @@ function profileLabel(profile: EsimProfile) {
                       @keydown.esc="cancelEdit(profile)"
                     />
                     <button
-                      v-if="profile.detectedPhoneNumber && drafts[profile.id].phoneNumber !== profile.detectedPhoneNumber"
+                      v-if="trustedDetectedPhone(profile) && drafts[profile.id].phoneNumber !== trustedDetectedPhone(profile)"
                       class="link-btn"
                       type="button"
                       @click="useDetectedPhoneInDraft(profile)"
                     >
-                      填入读卡号 {{ profile.detectedPhoneNumber }}
+                      填入读卡号 {{ trustedDetectedPhone(profile) }}
                     </button>
                   </div>
                 </template>
                 <template v-else>
                   <b :class="['mono nowrap', { muted: !profile.phoneNumber }]">{{ profile.phoneNumber || '号码未填' }}</b>
                   <small class="mono nowrap">SMSC: {{ effectiveSmscLabel(profile) }}</small>
-                  <div v-if="profile.detectedPhoneNumber && profile.detectedPhoneNumber !== profile.phoneNumber" class="adopt-phone-row nowrap">
-                    <small class="mono">读卡号: {{ profile.detectedPhoneNumber }}</small>
+                  <div v-if="trustedDetectedPhone(profile) && trustedDetectedPhone(profile) !== profile.phoneNumber" class="adopt-phone-row nowrap">
+                    <small class="mono">读卡号: {{ trustedDetectedPhone(profile) }}</small>
                     <button class="link-btn" type="button" :disabled="savingId === profile.id" @click="quickAdoptPhone(profile)">
                       一键采纳
                     </button>

@@ -913,6 +913,7 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 	needIMEI := s.imei == "" && !s.imeiProbed
 	s.imeiProbed = true
 	esimActive := s.esimSupported
+	expectedEsimICCID := strings.TrimRight(strings.TrimSpace(s.iccid), "Ff")
 	s.stateMu.Unlock()
 
 	imei := ""
@@ -923,14 +924,18 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 	}
 
 	cpinResp, cpinErr := s.wire.ExecAT(ctx, "AT+CPIN?", 2*time.Second)
+	cpinReady := cpinErr == nil && strings.Contains(strings.ToUpper(cpinResp), "READY")
 	simRemoved := cpinErr == nil && isSIMAbsentResponse(cpinResp) && !esimActive
+	// On an eUICC, switching to an invalid/expired/uninitialized profile can leave AT+CPIN? non-READY
+	// while the modem still serves stale AT+MCCID / AT+CNUM values from the previous profile.
+	esimSimUnavailable := esimActive && !cpinReady
 
 	iccid := ""
 	imsi := ""
 	oper := ""
 	cnum := ""
 	csca := ""
-	if !simRemoved {
+	if !simRemoved && !esimSimUnavailable {
 		if r, err := s.wire.ExecAT(ctx, "AT+MCCID", 2500*time.Millisecond); err == nil {
 			iccid = parseICCID(r)
 		}
@@ -939,17 +944,25 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 				iccid = parseICCID(r)
 			}
 		}
-		if r, err := s.wire.ExecAT(ctx, "AT+CIMI", 2500*time.Millisecond); err == nil {
-			imsi = parseIMSI(r)
-		}
-		if r, err := s.wire.ExecAT(ctx, "AT+COPS?", 4*time.Second); err == nil {
-			oper = parseOperator(r)
-		}
-		if r, err := s.wire.ExecAT(ctx, "AT+CNUM", 2500*time.Millisecond); err == nil {
-			cnum = parseCNUM(r)
-		}
-		if r, err := s.wire.ExecAT(ctx, "AT+CSCA?", 2500*time.Millisecond); err == nil {
-			csca = parseCSCA(r)
+		// When eUICC already reported an authoritative active ICCID, only trust AT+CNUM/IMSI/COPS/CSCA
+		// if AT+MCCID confirms the modem SIM stack is actually reading that same profile.
+		normICCID := strings.TrimRight(strings.TrimSpace(iccid), "Ff")
+		esimICCIDMismatch := esimActive && expectedEsimICCID != "" && (normICCID == "" || !strings.EqualFold(normICCID, expectedEsimICCID))
+		if !esimICCIDMismatch {
+			if r, err := s.wire.ExecAT(ctx, "AT+CIMI", 2500*time.Millisecond); err == nil {
+				imsi = parseIMSI(r)
+			}
+			if r, err := s.wire.ExecAT(ctx, "AT+COPS?", 4*time.Second); err == nil {
+				oper = parseOperator(r)
+			}
+			if r, err := s.wire.ExecAT(ctx, "AT+CNUM", 2500*time.Millisecond); err == nil {
+				cnum = parseCNUM(r)
+			}
+			if r, err := s.wire.ExecAT(ctx, "AT+CSCA?", 2500*time.Millisecond); err == nil {
+				csca = parseCSCA(r)
+			}
+		} else {
+			iccid = ""
 		}
 	}
 	csq := 99
@@ -974,10 +987,10 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 		s.detectedPhone = ""
 	} else {
 		s.simAbsent = false
-		if iccid != "" && s.iccid != "" && iccid != s.iccid {
+		if iccid != "" && s.iccid != "" && !strings.EqualFold(strings.TrimRight(iccid, "Ff"), strings.TrimRight(s.iccid, "Ff")) {
 			s.detectedPhone = ""
 		}
-		if iccid != "" {
+		if iccid != "" && (!esimActive || expectedEsimICCID == "") {
 			s.iccid = iccid
 		}
 		s.imsi = imsi
@@ -1034,9 +1047,17 @@ func (s *SlotSession) syncEsimProfilesLocked(ctx context.Context) error {
 	}
 	s.esimInfo = info
 	if activeICCID != "" {
+		iccidChanged := !strings.EqualFold(strings.TrimRight(s.iccid, "Ff"), strings.TrimRight(activeICCID, "Ff"))
 		s.simAbsent = false
 		s.iccid = activeICCID
 		s.activeProfileHint = activeHint
+		if iccidChanged {
+			// Clear previous profile's cached identity before any concurrent heartbeat fires.
+			s.imsi = ""
+			s.operator = ""
+			s.csca = ""
+			s.detectedPhone = ""
+		}
 		if s.operator == "" && activeProvider != "" {
 			s.operator = activeProvider
 		}
@@ -1589,14 +1610,15 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 
 		// Always re-apply PDU/CNMI mode and refresh CSCA/IMSI/operator after UICC refresh
 		s.configureSMSModeLocked(ctx)
-		_ = s.syncEsimProfilesLocked(ctx)
 		s.stateMu.Lock()
 		s.csca = ""
 		s.imsi = ""
 		s.detectedPhone = ""
 		s.operator = ""
 		s.stateMu.Unlock()
+		_ = s.syncEsimProfilesLocked(ctx)
 		s.refreshIdentityLocked(ctx)
+		s.pushHeartbeat()
 		s.stateMu.RLock()
 		switchedHook := s.onProfileSwitched
 		newICCID := s.iccid
