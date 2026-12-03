@@ -108,6 +108,27 @@ export function shortDeviceName(name: string, maxLen = 20): string {
   return `${normalized.slice(0, maxLen - 1)}…`
 }
 
+export function formatDeviceSlotLabel(device?: Device | null, fallbackName?: string, fallbackId?: string): string {
+  if (!device) {
+    return fallbackName ? displayDeviceName(fallbackName) : fallbackId || '未选择终端'
+  }
+  const base = displayDeviceName(device.name || device.deviceId)
+  const hasSlotInName = /插槽\s*\d+|槽\s*\d+|slot\s*\d+/i.test(base)
+  const slotTag = !hasSlotInName && device.slot ? ` · 槽 ${device.slot}` : ''
+  const portTag = device.serialPort ? ` (${device.serialPort}${device.slot ? `#${device.slot}` : ''})` : ''
+  return `${base}${slotTag}${portTag}`
+}
+
+export function shortSlotTitle(device?: Device | null, fallbackName?: string, fallbackId?: string): string {
+  if (!device) {
+    return fallbackName ? shortDeviceName(fallbackName, 16) : fallbackId || '未选择终端'
+  }
+  const base = displayDeviceName(device.name || device.deviceId)
+  const hasSlotInName = /插槽\s*\d+|槽\s*\d+|slot\s*\d+/i.test(base)
+  const withSlot = !hasSlotInName && device.slot ? `${base} · 槽 ${device.slot}` : base
+  return withSlot.length <= 22 ? withSlot : `${withSlot.slice(0, 21)}…`
+}
+
 export async function copyText(value: string): Promise<boolean> {
   if (!value) return false
   if (navigator.clipboard && window.isSecureContext) {
@@ -153,7 +174,6 @@ export function statusClass(status: string) {
 }
 
 export function localizedDeliveryLabel(status: string, summary?: string): string {
-  if (summary && !/^[a-z_]+$/i.test(summary)) return summary
   const labels: Record<string, string> = {
     none: '仅本地入库',
     pending: '推送队列中',
@@ -162,7 +182,15 @@ export function localizedDeliveryLabel(status: string, summary?: string): string
     retrying: '重试中',
     failed: '推送失败'
   }
-  return labels[status] || summary || status || '已入库'
+  const cleanSummary = (summary || '').trim()
+  if (cleanSummary && !/^[a-z_]+$/i.test(cleanSummary)) {
+    // Keep status pill compact; full diagnostic text stays in SMS detail receipt & tooltip
+    const shortPart = cleanSummary.split('·')[0].trim()
+    if (shortPart.length > 0 && shortPart.length <= 18) {
+      return shortPart
+    }
+  }
+  return labels[status] || status || '已入库'
 }
 
 const otpKeywordRe = /验证码|校验码|动态码|确认码|激活码|安全码|登录码|提取码|verification|activation|security\s*code|passcode|one-time|\botp\b|\bcode\b|\bpin\b/i
@@ -218,7 +246,7 @@ export const VALID_PAGES: Page[] = [
 export function primaryNavPage(page: Page): Page {
   if (page === 'send') return 'sms'
   if (page === 'esim-profiles' || page === 'esim-subscriptions') return 'esim'
-  if (page === 'logs' || page === 'audit' || page === 'backup') return 'tools'
+  if (page === 'logs' || page === 'audit') return 'tools'
   return page
 }
 
@@ -238,7 +266,8 @@ export const navItems: NavItemSpec[] = [
   { page: 'esim', icon: 'sim', label: 'eSIM 与保号', shortLabel: 'eSIM', group: '核心工作台' },
   { page: 'devices', icon: 'cpu', label: '终端与桥接', shortLabel: '终端', group: '核心工作台' },
   { page: 'routes', icon: 'route', label: 'Hermes 联动', shortLabel: '联动', group: '系统与运维', section: '系统与运维' },
-  { page: 'tools', icon: 'terminal', label: '诊断与审计', shortLabel: '运维', group: '系统与运维' }
+  { page: 'tools', icon: 'terminal', label: '诊断与审计', shortLabel: '运维', group: '系统与运维' },
+  { page: 'backup', icon: 'database', label: '备份与迁移', shortLabel: '备份', group: '系统与运维' }
 ]
 
 export const mobileBottomNavItems: NavItemSpec[] = [

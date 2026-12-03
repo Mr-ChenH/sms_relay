@@ -176,12 +176,6 @@ function profileLabel(profile: EsimProfile) {
 
 <template>
   <section class="page profile-management-page">
-    <div class="page-head">
-      <div>
-        <h1>号码与 SMSC 台账</h1>
-        <p>集中维护全部 eSIM Profile 的国家/地区、本机号码与自定义短信中心（SMSC），留空时自动按 IMSI 字典兜底。</p>
-      </div>
-    </div>
 
     <div class="card inbox-toolbar-card">
       <div class="filter-pills">
@@ -252,16 +246,16 @@ function profileLabel(profile: EsimProfile) {
                 <small>{{ profile.provider || '运营商未知' }}</small>
                 <small class="mono nowrap">ICCID {{ profile.iccid || '-' }}</small>
               </td>
-              <td>
+              <td class="nowrap">
                 <b>{{ shortDeviceName(deviceFor(profile)?.name || '未知终端', 18) }}</b>
                 <small class="mono">{{ deviceFor(profile)?.serialPort || deviceFor(profile)?.deviceId || profile.deviceId }}</small>
               </td>
-              <td>
+              <td class="nowrap">
                 <span :class="['status', profile.available ? statusClass(profile.state) : 'gray']">
                   {{ profile.available ? (profile.state === 'enabled' ? '● 当前启用' : '卡内待机') : '已不在卡内' }}
                 </span>
               </td>
-              <td>
+              <td class="nowrap">
                 <template v-if="editingId === profile.id">
                   <input
                     v-model="drafts[profile.id].country"
@@ -273,7 +267,7 @@ function profileLabel(profile: EsimProfile) {
                 </template>
                 <span v-else>{{ profile.country || '未填写' }}</span>
               </td>
-              <td>
+              <td class="nowrap">
                 <template v-if="editingId === profile.id">
                   <div class="stack-fields">
                     <input
@@ -302,8 +296,8 @@ function profileLabel(profile: EsimProfile) {
                 </template>
                 <template v-else>
                   <b :class="['mono nowrap', { muted: !profile.phoneNumber }]">{{ profile.phoneNumber || '号码未填' }}</b>
-                  <small class="mono">SMSC: {{ effectiveSmscLabel(profile) }}</small>
-                  <div v-if="profile.detectedPhoneNumber && profile.detectedPhoneNumber !== profile.phoneNumber" class="adopt-phone-row">
+                  <small class="mono nowrap">SMSC: {{ effectiveSmscLabel(profile) }}</small>
+                  <div v-if="profile.detectedPhoneNumber && profile.detectedPhoneNumber !== profile.phoneNumber" class="adopt-phone-row nowrap">
                     <small class="mono">读卡号: {{ profile.detectedPhoneNumber }}</small>
                     <button class="link-btn" type="button" :disabled="savingId === profile.id" @click="quickAdoptPhone(profile)">
                       一键采纳
@@ -311,10 +305,10 @@ function profileLabel(profile: EsimProfile) {
                   </div>
                 </template>
               </td>
-              <td>
+              <td class="nowrap">
                 <template v-if="subscriptionFor(profile)">
                   <b>{{ subscriptionFor(profile)?.type === 'recharge' ? '充值提醒' : (subscriptionFor(profile)?.type === 'data_keepalive' ? '流量保活' : '短信保活') }}</b>
-                  <small>每 {{ subscriptionFor(profile)?.intervalDays }} 天 · {{ subscriptionFor(profile)?.enabled ? '启用中' : '已停用' }}</small>
+                  <small class="nowrap">每 {{ subscriptionFor(profile)?.intervalDays }} 天 · {{ subscriptionFor(profile)?.enabled ? '启用中' : '已停用' }}</small>
                 </template>
                 <span v-else class="muted">未配置</span>
               </td>
@@ -370,6 +364,12 @@ function profileLabel(profile: EsimProfile) {
             <span>地区：{{ profile.country || '未填' }}</span>
             <span class="mono">号码：{{ profile.phoneNumber || '未填' }}</span>
             <span class="mono">SMSC：{{ effectiveSmscLabel(profile) }}</span>
+          </div>
+          <div v-if="profile.detectedPhoneNumber && profile.detectedPhoneNumber !== profile.phoneNumber && editingId !== profile.id" class="adopt-phone-row">
+            <small class="mono">检测到读卡号：{{ profile.detectedPhoneNumber }}</small>
+            <button class="link-btn" type="button" :disabled="savingId === profile.id" @click="quickAdoptPhone(profile)">
+              一键采纳
+            </button>
           </div>
           <div v-if="editingId === profile.id" class="stack-fields">
             <input v-model="drafts[profile.id].country" class="field compact-field" placeholder="国家/地区" />

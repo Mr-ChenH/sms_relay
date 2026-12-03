@@ -15,6 +15,7 @@ const publicConfig = ref<PublicConfig | null>(null)
 const bridges = ref<BridgeStatus[]>([])
 const rescanBusy = ref(false)
 const showWiring = ref(false)
+const showBridgeDetails = ref(false)
 
 function formatUptime(sec: number) {
   if (!sec || sec <= 0) return '-'
@@ -83,6 +84,9 @@ onMounted(() => {
       </div>
 
       <div class="toolbar">
+        <button v-if="bridges.length > 0" class="btn small" type="button" @click="showBridgeDetails = !showBridgeDetails">
+          {{ showBridgeDetails ? '收起桥接详情' : `桥接详情 (${bridges.map((b) => b.port).join(', ')})` }}
+        </button>
         <button class="btn small" type="button" @click="showWiring = !showWiring">
           {{ showWiring ? '收起接线图' : '双槽接线图' }}
         </button>
@@ -93,7 +97,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <div v-if="bridges.length > 0" class="bridge-cards-grid">
+    <div v-if="bridges.length > 0 && showBridgeDetails" class="bridge-topo-strip">
       <div v-for="b in bridges" :key="b.port" class="bridge-card">
         <div class="bridge-card-head">
           <div>

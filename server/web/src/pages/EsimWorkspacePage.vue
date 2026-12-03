@@ -2,7 +2,6 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import AppIcon from '../components/AppIcon.vue'
-import DeviceSlotBar from '../components/DeviceSlotBar.vue'
 import PaginationBar from '../components/PaginationBar.vue'
 import { useToast } from '../composables/useToast'
 import type {
@@ -430,12 +429,13 @@ async function createEsimTask() {
 
 <template>
   <section class="page esim-page">
-    <div class="page-head">
-      <div>
-        <h1>切卡与 Profile 下载</h1>
-        <p>纯 Go 直连串口管理 eUICC 卡内 Profile 启用、停用与删除，支持直接在卡片内维护号码、SMSC 与保号计划。</p>
-      </div>
+    <div class="v2-compact-bar">
       <div class="toolbar">
+        <template v-if="selectedEsimDevice">
+          <span :class="['quiet-dot', selectedEsimDevice.status === 'online' ? 'ok' : '']"></span>
+          <b>{{ shortDeviceName(selectedEsimDevice.name, 18) }}</b>
+          <span class="slot-chip mono">剩余 {{ formatEsimMemory(selectedEsimDevice.esimFreeNvMemory) }}</span>
+        </template>
         <button
           v-if="!esimCapabilities.profileDownload"
           class="status warn clickable-pill"
@@ -444,37 +444,33 @@ async function createEsimTask() {
         >
           未装 lpac · 仅限切卡
         </button>
-        <button class="btn" type="button" :disabled="!selectedEsimDevice" @click="showEsimChipDetails = !showEsimChipDetails">
-          <AppIcon name="sim" :size="15" />
-          <span>{{ showEsimChipDetails ? '收起芯片信息' : 'eUICC 芯片容量' }}</span>
+      </div>
+      <div class="toolbar">
+        <button class="btn small" type="button" :disabled="!selectedEsimDevice" @click="showEsimChipDetails = !showEsimChipDetails">
+          <AppIcon name="sim" :size="14" />
+          <span>{{ showEsimChipDetails ? '收起芯片信息' : '芯片信息' }}</span>
         </button>
         <button
-          class="btn"
+          class="btn small"
           type="button"
           :disabled="!selectedEsimDevice || selectedEsimDevice.status !== 'online' || profileRefreshBusy"
           @click="refreshTerminalProfiles"
         >
-          <AppIcon name="refresh" :size="14" :class="{ 'is-spinning': profileRefreshBusy }" />
-          <span>{{ profileRefreshBusy ? '读取中...' : '从芯片同步' }}</span>
+          <AppIcon name="refresh" :size="13" :class="{ 'is-spinning': profileRefreshBusy }" />
+          <span>{{ profileRefreshBusy ? '同步中...' : '从芯片同步' }}</span>
         </button>
         <button
-          class="btn primary"
+          class="btn small primary"
           type="button"
           :disabled="!selectedEsimDevice || !esimCapabilities.profileDownload || selectedEsimDevice.status !== 'online'"
           :title="!esimCapabilities.profileDownload ? esimCapabilities.reason : (selectedEsimDevice?.status !== 'online' ? '需模组在线才可下载新 eSIM' : '下载安装新 eSIM')"
           @click="showEsimTaskDialog = true"
         >
-          <AppIcon name="plus" :size="15" />
+          <AppIcon name="plus" :size="14" />
           <span>下载新 eSIM</span>
         </button>
       </div>
     </div>
-
-    <DeviceSlotBar v-model:selected-device-id="selectedDeviceId" :devices="devices">
-      <template #extra="{ device }">
-        <span class="slot-chip">剩余容量 {{ formatEsimMemory(device.esimFreeNvMemory) }}</span>
-      </template>
-    </DeviceSlotBar>
 
     <!-- Optional eUICC Chip Info Drawer -->
     <section v-if="selectedEsimDevice && showEsimChipDetails" class="card esim-chip-panel top-gap">
@@ -573,6 +569,23 @@ async function createEsimTask() {
             </div>
           </div>
 
+          <!-- Hero Phone Number Strip (when not editing) -->
+          <div v-if="!(editingCardId === profile.id && cardDrafts[profile.id])" class="sim-card-phone-hero">
+            <b :class="['mono', { 'is-unset': !(profile.phoneNumber || profile.detectedPhoneNumber) }]">
+              {{ profile.phoneNumber || profile.detectedPhoneNumber || '待填写本机号码' }}
+            </b>
+            <button
+              v-if="profile.phoneNumber || profile.detectedPhoneNumber"
+              class="btn small"
+              type="button"
+              title="复制本机号码"
+              @click="copyField(profile.phoneNumber || profile.detectedPhoneNumber, `num-${profile.id}`, '已复制本机号码')"
+            >
+              <AppIcon :name="copiedKey === `num-${profile.id}` ? 'check' : 'copy'" :size="12" />
+              <span>{{ copiedKey === `num-${profile.id}` ? '已复制' : '复制号码' }}</span>
+            </button>
+          </div>
+
           <!-- Inline Quick Edit Mode -->
           <form
             v-if="editingCardId === profile.id && cardDrafts[profile.id]"
@@ -612,34 +625,24 @@ async function createEsimTask() {
             </div>
           </form>
 
-          <!-- Standard High-Density 2x2 Info Matrix -->
+          <!-- Clean SIM Metadata Specs -->
           <div v-else class="sim-card-specs">
             <div class="sim-spec-cell">
-              <span>本机号码</span>
-              <div class="sim-spec-val-row">
-                <b :class="['mono', { 'is-unset': !(profile.phoneNumber || profile.detectedPhoneNumber) }]">
-                  {{ profile.phoneNumber || profile.detectedPhoneNumber || '待填写号码' }}
-                </b>
-                <button
-                  v-if="profile.phoneNumber || profile.detectedPhoneNumber"
-                  class="sim-copy-btn"
-                  type="button"
-                  title="复制号码"
-                  @click="copyField(profile.phoneNumber || profile.detectedPhoneNumber, `num-${profile.id}`, '已复制本机号码')"
-                >
-                  <AppIcon :name="copiedKey === `num-${profile.id}` ? 'check' : 'copy'" :size="12" />
-                </button>
-              </div>
-            </div>
-
-            <div class="sim-spec-cell">
               <span>短信中心 SMSC</span>
-              <b :class="['mono', { 'is-unset': !effectiveSmscDisplay(profile).isCustomOrRead }]">
+              <b :class="['mono', { 'is-unset': !effectiveSmscDisplay(profile).isCustomOrRead }]" :title="effectiveSmscDisplay(profile).text">
                 {{ effectiveSmscDisplay(profile).text }}
               </b>
             </div>
 
             <div class="sim-spec-cell">
+              <span>自动保号策略</span>
+              <b v-if="profileSubscription(profile)" class="sim-sub-active">
+                {{ profileSubscription(profile)?.type === 'recharge' ? '充值提醒' : (profileSubscription(profile)?.type === 'data_keepalive' ? '流量保活' : '短信保活') }} · {{ profileSubscription(profile)?.intervalDays }}天
+              </b>
+              <b v-else class="is-unset">暂未配置</b>
+            </div>
+
+            <div class="sim-spec-cell" style="grid-column: 1 / -1">
               <span>ICCID</span>
               <div class="sim-spec-val-row">
                 <b class="mono sim-iccid-text" :title="profile.iccid">{{ profile.iccid }}</b>
@@ -652,14 +655,6 @@ async function createEsimTask() {
                   <AppIcon :name="copiedKey === `iccid-${profile.id}` ? 'check' : 'copy'" :size="12" />
                 </button>
               </div>
-            </div>
-
-            <div class="sim-spec-cell">
-              <span>自动保号策略</span>
-              <b v-if="profileSubscription(profile)" class="sim-sub-active">
-                {{ profileSubscription(profile)?.type === 'recharge' ? '充值提醒' : (profileSubscription(profile)?.type === 'data_keepalive' ? '流量保活' : '短信保活') }} · {{ profileSubscription(profile)?.intervalDays }}天
-              </b>
-              <b v-else class="is-unset">暂未配置</b>
             </div>
           </div>
 
@@ -773,7 +768,7 @@ async function createEsimTask() {
           <div><b>底层 eSIM APDU 命令流水</b><small>供排查切卡与同步指令响应参考</small></div>
           <span class="status gray">{{ selectedEsimCommands.length }} 条记录</span>
         </summary>
-        <div class="esim-command-table">
+        <div class="esim-command-table hide-tablet">
           <table>
             <thead><tr><th>时间</th><th>操作</th><th>状态</th><th>结果</th></tr></thead>
             <tbody>
@@ -785,6 +780,19 @@ async function createEsimTask() {
               </tr>
             </tbody>
           </table>
+        </div>
+        <div class="ledger-mobile-cards show-tablet">
+          <article v-for="command in pagedEsimCommands" :key="`m-${command.id}`" class="ledger-mobile-card">
+            <div class="feed-row-top">
+              <div>
+                <b>{{ esimCommandLabel(command.type) }}</b>
+                <small class="mono">{{ command.id }}</small>
+              </div>
+              <span :class="['status', statusClass(command.status)]">{{ esimStatusLabel(command.status) }}</span>
+            </div>
+            <small class="muted">{{ formatTime(command.createdAt) }}</small>
+            <div class="sub-mobile-param mono">{{ command.result || '等待返回结果' }}</div>
+          </article>
         </div>
         <PaginationBar
           v-if="selectedEsimCommands.length > esimCommandPageSize"

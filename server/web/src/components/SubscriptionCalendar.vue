@@ -21,7 +21,9 @@ const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日']
 const now = new Date()
 const viewYear = ref(now.getFullYear())
 const viewMonth = ref(now.getMonth()) // 0..11
-const viewMode = ref<'grid' | 'agenda'>('grid')
+const viewMode = ref<'grid' | 'agenda'>(
+  typeof window !== 'undefined' && window.innerWidth < 768 ? 'agenda' : 'grid'
+)
 const selectedEvent = ref<CalendarEventItem | null>(null)
 
 function toDateKey(date: Date): string {

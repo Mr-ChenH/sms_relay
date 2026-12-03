@@ -27,13 +27,18 @@ const editingId = ref('')
 const nameDraft = ref('')
 
 const sortedDevices = computed(() => sortDevices(props.devices))
-const onlineCount = computed(() => props.devices.filter((d) => d.status === 'online').length)
-const offlineCount = computed(() => props.devices.filter((d) => d.status !== 'online').length)
-const filteredDevices = computed(() => {
-  if (filter.value === 'online') return sortedDevices.value.filter((d) => d.status === 'online')
-  if (filter.value === 'offline') return sortedDevices.value.filter((d) => d.status !== 'online')
-  return sortedDevices.value
+const onlineDevices = computed(() => sortedDevices.value.filter((d) => d.status === 'online'))
+const offlineDevices = computed(() => sortedDevices.value.filter((d) => d.status !== 'online'))
+const onlineCount = computed(() => onlineDevices.value.length)
+const offlineCount = computed(() => offlineDevices.value.length)
+const primaryDevices = computed(() => {
+  if (filter.value === 'online') return onlineDevices.value
+  if (filter.value === 'offline') return offlineDevices.value
+  return onlineDevices.value.length > 0 ? onlineDevices.value : sortedDevices.value
 })
+const archivedOfflineDevices = computed(() =>
+  filter.value === 'all' && onlineDevices.value.length > 0 ? offlineDevices.value : []
+)
 
 function startRename(device: Device) {
   editingId.value = device.id
@@ -51,23 +56,25 @@ function saveRename(device: Device) {
   emit('rename', device, name)
   cancelRename()
 }
+
+function signalBars(rssi?: number): number {
+  if (!rssi || rssi >= 0) return 0
+  if (rssi >= -70) return 4
+  if (rssi >= -85) return 3
+  if (rssi >= -100) return 2
+  return 1
+}
+
+function signalTone(rssi?: number): string {
+  const bars = signalBars(rssi)
+  if (bars >= 3) return 'is-strong'
+  if (bars === 2) return 'is-mid'
+  return 'is-weak'
+}
 </script>
 
 <template>
   <section class="page devices-page">
-    <div class="page-head">
-      <div>
-        <h1>终端与桥接</h1>
-        <p>管理 ESP32-C3 USB 透明桥硬件、蜂窝模组插槽与归档记录，一键直达拨号、发信与切卡。</p>
-      </div>
-      <div class="toolbar">
-        <button class="btn" type="button" @click="emit('openTools')">
-          <AppIcon name="terminal" :size="15" />
-          <span>AT 控制台</span>
-        </button>
-      </div>
-    </div>
-
     <TerminalSetupGuide @rescan="emit('refresh')" />
 
     <div class="devices-filter-strip top-gap">
@@ -85,9 +92,9 @@ function saveRename(device: Device) {
       <small v-if="offlineCount > 0" class="muted">不再使用的旧离线记录可安全移除（已归档的历史短信会完整保留）</small>
     </div>
 
-    <div v-if="filteredDevices.length > 0" class="device-slot-cards top-gap">
+    <div v-if="primaryDevices.length > 0" class="device-slot-cards top-gap">
       <article
-        v-for="device in filteredDevices"
+        v-for="device in primaryDevices"
         :key="device.id"
         :class="['card slot-card', { 'is-offline': device.status !== 'online' }]"
       >
@@ -140,7 +147,11 @@ function saveRename(device: Device) {
             <dd>
               {{ device.operator || '未知运营商' }}
               <span class="muted">
-                · {{ device.cellularRssi && device.cellularRssi < 0 ? `${device.cellularRssi} dBm` : '无实时信号' }}
+                ·
+                <span v-if="signalBars(device.cellularRssi) > 0" :class="['signal-meter', signalTone(device.cellularRssi)]" aria-hidden="true">
+                  <i v-for="n in 4" :key="n" :class="{ lit: n <= signalBars(device.cellularRssi) }"></i>
+                </span>
+                {{ device.cellularRssi && device.cellularRssi < 0 ? `${device.cellularRssi} dBm` : '无实时信号' }}
               </span>
             </dd>
           </div>
@@ -160,7 +171,7 @@ function saveRename(device: Device) {
         </dl>
 
         <div class="slot-card-foot">
-          <div class="toolbar">
+          <div class="slot-card-actions">
             <button class="btn small primary" type="button" :disabled="device.status !== 'online'" @click="emit('openDialer', device.id)">
               <AppIcon name="phone" :size="13" />
               <span>拨号</span>
@@ -192,5 +203,48 @@ function saveRename(device: Device) {
       <b>当前筛选条件下暂无终端</b>
       <p>插入 ESP32-C3 USB 透明桥并点击上方“重新扫描串口”即可发现模组。</p>
     </div>
+
+    <details v-if="archivedOfflineDevices.length > 0" class="card collapsible-card top-gap">
+      <summary class="card-head collapsible-summary">
+        <div>
+          <b>历史离线终端归档（{{ archivedOfflineDevices.length }}）</b>
+          <small>已断开的旧插槽记录，点击展开查看历史收件箱或安全移除</small>
+        </div>
+        <span class="status gray">点击展开 ▾</span>
+      </summary>
+      <div class="device-slot-cards" style="padding: 16px">
+        <article
+          v-for="device in archivedOfflineDevices"
+          :key="`off-${device.id}`"
+          class="card slot-card is-offline"
+        >
+          <div class="slot-card-head">
+            <div class="slot-card-identity">
+              <div class="slot-card-title-row">
+                <span class="picker-status-dot is-offline"></span>
+                <b :title="device.name">{{ displayDeviceName(device.name) }}</b>
+              </div>
+              <small class="mono">{{ device.deviceId }} · 最后活跃 {{ formatTime(device.lastSeenAt) }}</small>
+            </div>
+            <span class="status gray">离线</span>
+          </div>
+          <div class="slot-card-foot">
+            <div class="slot-card-actions">
+              <button class="btn small" type="button" @click="emit('openSms', device.id)">历史短信</button>
+              <button class="btn small" type="button" @click="emit('openEsim', device.id)">eSIM 快照</button>
+            </div>
+            <button
+              class="btn small ghost-danger"
+              type="button"
+              :disabled="deletingId === device.id"
+              @click="emit('deleteDevice', device)"
+            >
+              <AppIcon name="trash" :size="13" />
+              <span>{{ deletingId === device.id ? '移除中...' : '移除记录' }}</span>
+            </button>
+          </div>
+        </article>
+      </div>
+    </details>
   </section>
 </template>

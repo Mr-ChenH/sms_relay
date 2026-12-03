@@ -3,21 +3,39 @@ import { computed, ref, watch } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import PaginationBar from '../components/PaginationBar.vue'
 import { useToast } from '../composables/useToast'
-import type { AuditLog, DeviceCommand } from '../types'
-import { copyText, displayDeviceName, formatFullTime, sanitizeCsvCell, shortDeviceName, statusClass } from '../utils/ui'
+import type { AuditLog, Device, DeviceCommand, TroubleshootingContext } from '../types'
+import { copyText, displayDeviceName, formatDeviceSlotLabel, formatFullTime, sanitizeCsvCell, shortDeviceName, statusClass } from '../utils/ui'
 
-const props = defineProps<{ audit: AuditLog[]; commands?: DeviceCommand[] }>()
+const props = defineProps<{
+  audit: AuditLog[]
+  commands?: DeviceCommand[]
+  devices?: Device[]
+  focusContext?: TroubleshootingContext | null
+}>()
+
+const query = defineModel<string>('query', { required: true })
+
+const emit = defineEmits<{
+  clearContext: []
+  returnToCommand: [ctx: TroubleshootingContext]
+  inspectLogs: [ctx: TroubleshootingContext]
+}>()
 
 const { toastSuccess } = useToast()
 
-const query = ref('')
 const deviceFilter = ref('all')
 const result = ref('all')
 const actionGroup = ref('all')
 const selectedId = ref('')
+const mobileDetailOpen = ref(false)
 const page = ref(1)
 const pageSize = ref(10)
 const copied = ref(false)
+
+function selectAuditRow(row: AuditLog) {
+  selectedId.value = row.id
+  mobileDetailOpen.value = true
+}
 
 const deviceNames = computed(() =>
   Array.from(
@@ -27,6 +45,10 @@ const deviceNames = computed(() =>
         .filter((n) => n && n !== '-' && !/^dev-\d+$/i.test(n))
     )
   ).sort((a, b) => a.localeCompare(b, 'zh-CN'))
+)
+
+const activeScopeLabel = computed(() =>
+  deviceFilter.value === 'all' ? '全部终端' : shortDeviceName(deviceFilter.value, 22)
 )
 
 function cleanParameterSummary(raw?: string): string {
@@ -39,12 +61,13 @@ function cleanParameterSummary(raw?: string): string {
   return cleaned || '无附加参数'
 }
 
+// P1: Include commandId & audit id in search so jumping from a diagnostic command locates the exact audit row
 const filteredAudit = computed(() => {
   const keyword = query.value.trim().toLowerCase()
   return props.audit.filter((row) => {
     const matchesQuery =
       !keyword ||
-      `${row.actor} ${row.deviceName} ${row.action} ${actionLabel(row.action)} ${row.parameterSummary} ${row.result}`
+      `${row.id} ${row.commandId || ''} ${row.actor} ${row.deviceName} ${row.action} ${actionLabel(row.action)} ${row.parameterSummary} ${row.result}`
         .toLowerCase()
         .includes(keyword)
     const matchesDevice = deviceFilter.value === 'all' || row.deviceName === deviceFilter.value
@@ -62,10 +85,11 @@ const pagedAudit = computed(() => {
 })
 
 const selectedAudit = computed(() => pagedAudit.value.find((row) => row.id === selectedId.value) || pagedAudit.value[0] || null)
-const selectedCommandResult = computed(() => {
-  if (!selectedAudit.value?.commandId || !props.commands) return ''
-  return props.commands.find((cmd) => cmd.id === selectedAudit.value?.commandId)?.result || ''
+const selectedLinkedCommand = computed<DeviceCommand | null>(() => {
+  if (!selectedAudit.value?.commandId || !props.commands) return null
+  return props.commands.find((cmd) => cmd.id === selectedAudit.value?.commandId) || null
 })
+const selectedCommandResult = computed(() => selectedLinkedCommand.value?.result || '')
 const pendingCount = computed(() => props.audit.filter((row) => ['pending', 'running', 'claimed'].includes(row.result)).length)
 const failureCount = computed(() => props.audit.filter((row) => ['failed', 'error', 'timed_out'].includes(row.result)).length)
 
@@ -152,7 +176,12 @@ function actionLabel(action: string) {
     update_vowifi_config: '更新 VoWiFi 配置',
     connect_vowifi: '连接 Wi-Fi Calling',
     disconnect_vowifi: '断开 Wi-Fi Calling',
-    send_ussd: '发送 USSD 指令'
+    send_ussd: '发送 USSD 指令',
+    export_backup: '导出 JSON 备份',
+    import_backup: '热导入备份数据',
+    export_sqlite_snapshot: '导出 SQLite 数据库快照',
+    update_mcp_settings: '更新 MCP 反向控制配置',
+    rotate_mcp_token: '轮换 MCP 访问密钥'
   }
   return labels[action] || action.replaceAll('_', ' ')
 }
@@ -173,13 +202,35 @@ function resultLabel(value: string) {
     running: '执行中',
     claimed: '执行中',
     failed: '失败',
-    error: '错误',
+    error: '失败',
     timed_out: '超时'
   }
   return labels[value] || value
 }
 
 const formatAuditTime = formatFullTime
+
+function buildAuditReturnContext(row: AuditLog): TroubleshootingContext | null {
+  if (!row.commandId) return null
+  const linked = props.commands?.find((c) => c.id === row.commandId)
+  const dev = linked && props.devices ? props.devices.find((d) => d.id === linked.deviceId) : null
+  const deviceId = linked?.deviceId || props.focusContext?.deviceId || ''
+  if (!deviceId) return null
+  return {
+    commandId: row.commandId,
+    deviceId,
+    deviceLabel: formatDeviceSlotLabel(dev, row.deviceName, deviceId),
+    commandLabel: actionLabel(row.action),
+    status: linked?.status || row.result,
+    createdAt: linked?.createdAt || row.createdAt
+  }
+}
+
+function jumpBackFromSelectedAudit() {
+  if (!selectedAudit.value) return
+  const ctx = buildAuditReturnContext(selectedAudit.value) || props.focusContext
+  if (ctx) emit('returnToCommand', ctx)
+}
 
 function clearFilters() {
   query.value = ''
@@ -192,7 +243,16 @@ async function copySelected() {
   if (!selectedAudit.value) return
   const row = selectedAudit.value
   const ok = await copyText(
-    `时间: ${formatAuditTime(row.createdAt)}\n操作者: ${row.actor}\n终端: ${row.deviceName}\n动作: ${actionLabel(row.action)} (${row.action})\n参数: ${row.parameterSummary}\n结果: ${resultLabel(row.result)}\n审计 ID: ${row.id}`
+    [
+      `时间: ${formatAuditTime(row.createdAt)}`,
+      `操作者: ${row.actor}`,
+      `终端: ${row.deviceName}`,
+      `动作: ${actionLabel(row.action)} (${row.action})`,
+      `命令 ID: ${row.commandId || '-'}`,
+      `参数: ${row.parameterSummary}`,
+      `结果: ${resultLabel(row.result)} (${row.result})`,
+      `审计 ID: ${row.id}`
+    ].join('\n')
   )
   if (!ok) return
   copied.value = true
@@ -203,9 +263,10 @@ async function copySelected() {
 }
 
 function exportAudit() {
-  const headers = ['id', 'createdAt', 'actor', 'deviceName', 'action', 'parameterSummary', 'result']
+  const headers = ['id', 'commandId', 'createdAt', 'actor', 'deviceName', 'action', 'parameterSummary', 'result']
   const rows = filteredAudit.value.map((row) => [
     row.id,
+    row.commandId || '',
     row.createdAt,
     row.actor,
     row.deviceName,
@@ -226,77 +287,126 @@ function exportAudit() {
 
 <template>
   <section class="page audit-page">
-    <div class="page-head">
-      <div>
-        <div class="page-title-with-pills">
-          <h1>安全操作审计</h1>
-          <span class="status gray">共 {{ audit.length }} 条</span>
-          <span v-if="pendingCount > 0" class="status warn">执行中 {{ pendingCount }}</span>
-          <span v-if="failureCount > 0" class="status danger">失败或超时 {{ failureCount }}</span>
+    <!-- Compact Troubleshooting Return Context Ribbon -->
+    <div v-if="focusContext" class="card troubleshoot-context-bar">
+      <div class="troubleshoot-context-info">
+        <div class="troubleshoot-context-title">
+          <span :class="['status', statusClass(focusContext.status)]">{{ resultLabel(focusContext.status) }}</span>
+          <b>{{ focusContext.deviceLabel }} · {{ focusContext.commandLabel }}</b>
+          <code class="mono tools-command-id-chip">{{ focusContext.commandId }}</code>
         </div>
-        <p>完整追溯短信外发、eSIM 切卡、消息路由变更及底层硬件控制记录（敏感凭据自动脱敏）。</p>
+        <small class="mono">按命令 ID 定位 · {{ formatAuditTime(focusContext.createdAt) }}</small>
       </div>
-      <button class="btn primary" type="button" :disabled="filteredAudit.length === 0" @click="exportAudit">
-        <AppIcon name="download" :size="14" />
-        <span>导出 CSV</span>
-      </button>
+      <div class="toolbar troubleshoot-context-actions">
+        <button class="btn small" type="button" @click="emit('inspectLogs', focusContext)">
+          查看日志
+        </button>
+        <button class="btn small primary" type="button" @click="emit('returnToCommand', focusContext)">
+          <AppIcon name="arrow-left" :size="13" />
+          <span>返回原命令</span>
+        </button>
+        <button class="icon-btn" type="button" title="关闭追查提示" aria-label="关闭追查提示" @click="emit('clearContext')">
+          <AppIcon name="close" :size="13" />
+        </button>
+      </div>
     </div>
 
-    <div class="card audit-filter-bar">
-      <input v-model="query" class="field audit-search" placeholder="搜索动作、终端、参数或结果..." />
-      <select v-model="actionGroup" class="select">
-        <option value="all">全部模块分类</option>
+    <!-- Single Compact Filter & Scope Bar -->
+    <div :class="['card audit-filter-bar', { 'top-gap': Boolean(focusContext) }]">
+      <input v-model="query" class="field audit-search" placeholder="搜索命令 ID、动作、终端、参数或结果..." />
+      <select v-model="actionGroup" class="select select-compact">
+        <option value="all">全部模块</option>
         <option value="sms">短信收发</option>
         <option value="esim">eSIM 与保号</option>
         <option value="distribution">消息分发</option>
         <option value="device">终端与通信</option>
         <option value="system">系统运维</option>
       </select>
-      <select v-model="deviceFilter" class="select">
+      <select v-model="deviceFilter" class="select select-compact">
         <option value="all">全部终端</option>
         <option v-for="name in deviceNames" :key="name" :value="name">{{ shortDeviceName(name, 20) }}</option>
       </select>
-      <select v-model="result" class="select">
-        <option value="all">全部执行结果</option>
+      <select v-model="result" class="select select-compact">
+        <option value="all">全部状态</option>
         <option value="success">成功</option>
         <option value="pending">排队 / 执行中</option>
         <option value="failed">失败或超时</option>
       </select>
-      <button v-if="query || deviceFilter !== 'all' || result !== 'all' || actionGroup !== 'all'" class="btn" type="button" @click="clearFilters">
+      <button v-if="query || deviceFilter !== 'all' || result !== 'all' || actionGroup !== 'all'" class="btn small" type="button" @click="clearFilters">
         重置
       </button>
-      <span class="audit-result-count">命中 {{ filteredAudit.length }} 条</span>
+      <div class="toolbar audit-bar-right">
+        <span :class="['status', deviceFilter !== 'all' ? 'info' : 'gray']">{{ activeScopeLabel }}</span>
+        <span class="logs-stat-text">命中 {{ filteredAudit.length }}/{{ audit.length }}</span>
+        <span v-if="failureCount > 0" class="status danger">{{ failureCount }} 异常</span>
+        <button class="btn small" type="button" :disabled="filteredAudit.length === 0" @click="exportAudit">
+          <AppIcon name="download" :size="13" />
+          <span>CSV</span>
+        </button>
+      </div>
     </div>
 
-    <div class="grid audit-workspace top-gap">
+    <div :class="['grid audit-workspace top-gap', { 'mobile-detail-open': mobileDetailOpen }]">
       <div class="card audit-list-panel">
-        <div class="audit-table-wrap">
+        <div class="audit-table-wrap hide-tablet">
           <table>
             <thead>
-              <tr><th>时间</th><th>终端</th><th>动作与分类</th><th>操作来源</th><th>结果</th></tr>
+              <tr><th>时间</th><th>终端</th><th>动作与命令 ID</th><th>操作来源</th><th>结果</th></tr>
             </thead>
             <tbody>
               <tr
                 v-for="row in pagedAudit"
                 :key="row.id"
                 :class="{ selected: selectedAudit?.id === row.id }"
-                @click="selectedId = row.id"
+                @click="selectAuditRow(row)"
               >
                 <td class="nowrap"><time>{{ formatAuditTime(row.createdAt) }}</time></td>
-                <td>{{ shortDeviceName(row.deviceName || '系统全局', 18) }}</td>
+                <td class="nowrap">{{ row.deviceName && row.deviceName !== '-' ? shortDeviceName(row.deviceName, 18) : '系统全局' }}</td>
                 <td>
                   <b>{{ actionLabel(row.action) }}</b>
-                  <small>{{ actionGroupLabel(classifyAction(row.action)) }}</small>
+                  <small>
+                    {{ actionGroupLabel(classifyAction(row.action)) }}
+                    <template v-if="row.commandId"> · <span class="mono">{{ row.commandId }}</span></template>
+                  </small>
                 </td>
                 <td>{{ row.actor === 'admin' ? '管理控制台' : row.actor }}</td>
                 <td><span :class="['status', statusClass(row.result)]">{{ resultLabel(row.result) }}</span></td>
               </tr>
               <tr v-if="filteredAudit.length === 0">
-                <td colspan="5"><div class="empty audit-empty"><b>没有匹配的审计记录</b><small>尝试调整筛选条件。</small></div></td>
+                <td colspan="5"><div class="empty audit-empty"><b>没有匹配的审计记录</b><small>尝试调整筛选条件或清空命令 ID 检索。</small></div></td>
               </tr>
             </tbody>
           </table>
         </div>
+
+        <!-- Tablet / Mobile Card View (<1200px) -->
+        <div class="ledger-mobile-cards show-tablet">
+          <article
+            v-for="row in pagedAudit"
+            :key="`m-${row.id}`"
+            :class="['ledger-mobile-card audit-mobile-card', { selected: selectedAudit?.id === row.id }]"
+            @click="selectAuditRow(row)"
+          >
+            <div class="feed-row-top">
+              <div style="min-width: 0">
+                <b>{{ actionLabel(row.action) }}</b>
+                <small>
+                  {{ actionGroupLabel(classifyAction(row.action)) }} · {{ row.deviceName && row.deviceName !== '-' ? shortDeviceName(row.deviceName, 18) : '系统全局' }}
+                </small>
+              </div>
+              <span :class="['status', statusClass(row.result)]">{{ resultLabel(row.result) }}</span>
+            </div>
+            <div class="feed-row-top">
+              <small class="muted mono">{{ row.commandId || (row.actor === 'admin' ? '管理控制台' : row.actor) }}</small>
+              <time class="feed-time">{{ formatAuditTime(row.createdAt) }}</time>
+            </div>
+          </article>
+          <div v-if="filteredAudit.length === 0" class="empty audit-empty">
+            <b>没有匹配的审计记录</b>
+            <small>尝试调整筛选条件或清空命令 ID 检索。</small>
+          </div>
+        </div>
+
         <PaginationBar
           v-if="filteredAudit.length > pageSize"
           :page="page"
@@ -309,16 +419,33 @@ function exportAudit() {
 
       <aside class="card audit-detail">
         <div class="card-head">
-          <div><b>审计记录详情</b><small class="mono">{{ selectedAudit?.id || '未选择记录' }}</small></div>
-          <button class="btn small" type="button" :disabled="!selectedAudit" @click="copySelected">
-            {{ copied ? '✓ 已复制' : '复制详情' }}
-          </button>
+          <div class="toolbar" style="gap: 8px">
+            <button class="btn small audit-mobile-back" type="button" @click="mobileDetailOpen = false">
+              <AppIcon name="arrow-left" :size="14" />
+              <span>返回列表</span>
+            </button>
+            <div><b>审计记录详情</b><small class="mono">{{ selectedAudit?.id || '未选择记录' }}</small></div>
+          </div>
+          <div class="toolbar" style="gap: 6px">
+            <button
+              v-if="selectedAudit?.commandId && buildAuditReturnContext(selectedAudit)"
+              class="btn small primary"
+              type="button"
+              @click="jumpBackFromSelectedAudit"
+            >
+              查看命令结果
+            </button>
+            <button class="btn small" type="button" :disabled="!selectedAudit" @click="copySelected">
+              {{ copied ? '✓ 已复制' : '复制详情' }}
+            </button>
+          </div>
         </div>
         <template v-if="selectedAudit">
           <dl>
             <dt>执行时间</dt><dd>{{ formatAuditTime(selectedAudit.createdAt) }}</dd>
             <dt>操作来源</dt><dd>{{ selectedAudit.actor === 'admin' ? '管理控制台 (admin)' : selectedAudit.actor }}</dd>
             <dt>目标终端</dt><dd>{{ selectedAudit.deviceName && selectedAudit.deviceName !== '-' ? displayDeviceName(selectedAudit.deviceName) : '系统全局' }}</dd>
+            <template v-if="selectedAudit.commandId"><dt>关联命令</dt><dd class="mono">{{ selectedAudit.commandId }}</dd></template>
             <dt>所属模块</dt><dd><span class="audit-action-group">{{ actionGroupLabel(classifyAction(selectedAudit.action)) }}</span></dd>
             <dt>执行动作</dt>
             <dd>
@@ -326,7 +453,7 @@ function exportAudit() {
               <code class="audit-code-tag">{{ selectedAudit.action }}</code>
             </dd>
             <dt>执行状态</dt><dd><span :class="['status', statusClass(selectedAudit.result)]">{{ resultLabel(selectedAudit.result) }}</span></dd>
-            <template v-if="selectedCommandResult"><dt>串口报文</dt><dd><pre>{{ selectedCommandResult }}</pre></dd></template>
+            <template v-if="selectedCommandResult"><dt>命令报文</dt><dd><pre>{{ selectedCommandResult }}</pre></dd></template>
             <dt>参数摘要</dt><dd><pre>{{ cleanParameterSummary(selectedAudit.parameterSummary) }}</pre></dd>
           </dl>
         </template>

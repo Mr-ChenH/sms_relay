@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted } from 'vue'
 import type { CommandResult, Device, DeviceCommand, Page } from '../types'
+import { estimateSmsSegments } from '../utils/smsEncoding'
 import { formatDeviceOption, formatTime, sortDevices, statusClass } from '../utils/ui'
 import AppIcon from './AppIcon.vue'
 
@@ -22,14 +23,7 @@ const emit = defineEmits<{
 
 const sortedDevices = computed(() => sortDevices(props.devices))
 const selectedDevice = computed(() => props.devices.find((device) => device.id === sendForm.value.deviceId))
-const messageLength = computed(() => Array.from(sendForm.value.body).length)
-const isUcs2 = computed(() => /[^\x00-\x7F]/.test(sendForm.value.body))
-const estimatedSegments = computed(() => {
-  if (messageLength.value === 0) return 0
-  const singleLimit = isUcs2.value ? 70 : 160
-  const multipartLimit = isUcs2.value ? 67 : 153
-  return messageLength.value <= singleLimit ? 1 : Math.ceil(messageLength.value / multipartLimit)
-})
+const smsEstimate = computed(() => estimateSmsSegments(sendForm.value.body))
 const normalizedPhone = computed(() => sendForm.value.phone.trim())
 const canSubmit = computed(() =>
   Boolean(!props.submitting && selectedDevice.value && normalizedPhone.value && sendForm.value.body.trim())
@@ -138,7 +132,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown))
             <div class="send-field-label">
               <label for="drawer-send-body">短信正文</label>
               <span class="send-step">
-                {{ messageLength }} 字 · {{ estimatedSegments }} 条 · {{ isUcs2 ? 'UCS-2 (70字/条)' : 'GSM-7 (160字/条)' }}
+                {{ smsEstimate.chars }} 字<template v-if="smsEstimate.units !== smsEstimate.chars"> ({{ smsEstimate.units }} 单元)</template> · {{ smsEstimate.segments }} 条 · {{ smsEstimate.encoding }} ({{ smsEstimate.singleLimit }}/{{ smsEstimate.multipartLimit }})
               </span>
             </div>
             <div class="tools-at-presets">

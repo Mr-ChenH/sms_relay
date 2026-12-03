@@ -3,15 +3,7 @@ import { computed, ref } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import { useToast } from '../composables/useToast'
 import type { Dashboard, Device, Page } from '../types'
-import {
-  copyText,
-  extractVerificationCode,
-  formatTime,
-  localizedDeliveryLabel,
-  shortDeviceName,
-  sortDevices,
-  statusClass
-} from '../utils/ui'
+import { copyText, extractVerificationCode, formatTime, localizedDeliveryLabel, shortDeviceName, sortDevices, statusClass } from '../utils/ui'
 
 const props = defineProps<{
   dashboard: Dashboard
@@ -27,66 +19,80 @@ const emit = defineEmits<{
 const { toastSuccess } = useToast()
 const copiedSmsId = ref('')
 
-const onlineDevices = computed(() => sortDevices(props.devices).filter((d) => d.status === 'online'))
-
-const upcomingSubscriptions = computed(() =>
-  (props.dashboard.esimSubscriptions || [])
-    .filter((sub) => sub.enabled && sub.nextRunAt)
-    .sort((left, right) => new Date(left.nextRunAt).getTime() - new Date(right.nextRunAt).getTime())
-    .slice(0, 4)
-)
+const sortedDevices = computed(() => sortDevices(props.devices))
+const onlineDevices = computed(() => sortedDevices.value.filter((d) => d.status === 'online'))
 
 const recentSmsRows = computed(() =>
-  (props.dashboard.recentSms || []).slice(0, 6).map((item) => ({
+  (props.dashboard.recentSms || []).slice(0, 8).map((item) => ({
     item,
     otp: extractVerificationCode(item.body, item.tag),
-    shortDev: shortDeviceName(item.deviceName, 18),
+    shortDev: shortDeviceName(item.deviceName, 14),
     deliveryLabel: localizedDeliveryLabel(item.deliveryStatus, item.deliverySummary)
   }))
 )
 
-const commandNameMap: Record<string, string> = {
-  at_command: 'AT 指令',
-  query_sim: '查询 SIM',
-  query_signal: '查询信号',
-  query_network: '查询网络',
-  query_status: '状态刷新',
-  send_sms: '发送短信',
-  ping: '网络 Ping',
-  esim_enable_profile: '启用 eSIM',
-  esim_disable_profile: '停用 eSIM',
-  esim_delete_profile: '删除 eSIM',
-  esim_refresh_profiles: '同步 eSIM'
+// Only spotlight truly fresh verification codes (< 30 min old) so stale months-old OTPs never hijack the cockpit
+const freshOtp = computed(() => {
+  const cutoff = Date.now() - 30 * 60_000
+  return recentSmsRows.value.find((row) => {
+    if (!row.otp) return false
+    const ts = new Date(row.item.timestamp).getTime()
+    return !Number.isNaN(ts) && ts >= cutoff
+  }) ?? null
+})
+
+const upcomingSubscriptions = computed(() =>
+  (props.dashboard.esimSubscriptions || [])
+    .filter((sub) => sub.enabled)
+    .sort((a, b) => new Date(a.nextRunAt).getTime() - new Date(b.nextRunAt).getTime())
+    .slice(0, 5)
+    .map((sub) => {
+      const nextMs = new Date(sub.nextRunAt).getTime()
+      const daysLeft = Number.isNaN(nextMs) ? null : Math.ceil((nextMs - Date.now()) / 86_400_000)
+      const interval = Math.max(1, sub.intervalDays || 30)
+      const pct = daysLeft === null ? 50 : Math.min(100, Math.max(6, Math.round(((interval - Math.max(0, daysLeft)) / interval) * 100)))
+      const urgency = daysLeft !== null && daysLeft <= 0 ? 'is-overdue' : (daysLeft !== null && daysLeft <= 7 ? 'is-soon' : '')
+      const countdownText = daysLeft === null
+        ? formatTime(sub.nextRunAt)
+        : daysLeft <= 0
+          ? '今日到期'
+          : `剩 ${daysLeft} 天`
+      return { sub, pct, urgency, countdownText }
+    })
+)
+
+interface GroupedAlert {
+  key: string
+  title: string
+  message: string
+  time: string
+  count: number
+  targetPage: Page
 }
 
-function humanizeAlertTitle(rawTitle: string): string {
-  let out = rawTitle
-  for (const [k, v] of Object.entries(commandNameMap)) {
-    out = out.replace(k, v)
-  }
-  return out
-}
-
-const groupedAlerts = computed(() => {
-  const map = new Map<string, { key: string; time: string; title: string; message: string; count: number; targetPage: Page }>()
-  for (const alert of props.dashboard.alerts || []) {
-    const cleanTitle = humanizeAlertTitle(alert.title)
-      .replace(/c3-[0-9a-f]{6}([0-9a-f]{6})-(.+)/gi, (_, tail: string, slot: string) => `C3-${tail.toUpperCase()} · ${slot}`)
-    const sig = `${cleanTitle}::${alert.message}`
-    const targetPage: Page = alert.title.includes('离线')
-      ? 'devices'
-      : alert.title.includes('号码')
-        ? 'esim-profiles'
-        : 'audit'
-    const existing = map.get(sig)
+const groupedAlerts = computed<GroupedAlert[]>(() => {
+  const map = new Map<string, GroupedAlert>()
+  for (const item of props.dashboard.alerts || []) {
+    const rawMsg = (item.message || '').trim()
+    let targetPage: Page = 'audit'
+    let title = item.title || '系统告警'
+    if (/esim|lpac|profile|eid/i.test(`${title} ${rawMsg}`)) {
+      targetPage = 'esim'
+    } else if (/apprise|webhook|推送|路由|通知|hermes/i.test(`${title} ${rawMsg}`)) {
+      targetPage = 'routes'
+    } else if (/串口|离线|模组|sim|usb|at/i.test(`${title} ${rawMsg}`)) {
+      targetPage = 'devices'
+    }
+    const key = `${title}::${rawMsg.slice(0, 72)}`
+    const existing = map.get(key)
     if (existing) {
       existing.count += 1
     } else {
-      map.set(sig, {
-        key: sig,
-        time: alert.time,
-        title: cleanTitle,
-        message: alert.message,
+      map.set(key, {
+        key,
+        title,
+        message: rawMsg,
+        time: formatTime(item.time),
         count: 1,
         targetPage
       })
@@ -94,6 +100,21 @@ const groupedAlerts = computed(() => {
   }
   return Array.from(map.values()).slice(0, 4)
 })
+
+function signalBars(rssi?: number): number {
+  if (!rssi || rssi >= 0) return 0
+  if (rssi >= -70) return 4
+  if (rssi >= -85) return 3
+  if (rssi >= -100) return 2
+  return 1
+}
+
+function signalTone(rssi?: number): string {
+  const bars = signalBars(rssi)
+  if (bars >= 3) return 'is-strong'
+  if (bars === 2) return 'is-mid'
+  return 'is-weak'
+}
 
 async function copyCode(smsId: string, code: string) {
   if (!(await copyText(code))) return
@@ -107,153 +128,184 @@ async function copyCode(smsId: string, code: string) {
 
 <template>
   <section class="page overview-page">
-    <div class="page-head">
-      <div>
-        <h1>运行总览</h1>
-        <p>实时总览 USB 桥接插槽健康度、最近入站短信与验证码、系统告警及保号排期。</p>
+    <!-- Compact Single-Row Stat Strip (No bloated empty squares) -->
+    <div class="card bento-stat-strip">
+      <button class="bento-stat-cell" type="button" @click="emit('navigate', 'devices')">
+        <div>
+          <span class="bento-stat-label">在线模组</span>
+          <b class="bento-stat-val">
+            {{ dashboard.onlineDevices }}
+            <span class="bento-stat-sub">/ {{ dashboard.totalDevices }}</span>
+          </b>
+        </div>
+        <span :class="['quiet-dot', onlineDevices.length > 0 ? 'ok' : '']"></span>
+      </button>
+
+      <button class="bento-stat-cell" type="button" @click="emit('navigate', 'sms')">
+        <div>
+          <span class="bento-stat-label">今日短信</span>
+          <b class="bento-stat-val">{{ dashboard.todaySms }}</b>
+        </div>
+        <AppIcon name="inbox" :size="16" class="muted" />
+      </button>
+
+      <button class="bento-stat-cell" type="button" @click="emit('navigate', 'routes')">
+        <div>
+          <span class="bento-stat-label">推送异常</span>
+          <b :class="['bento-stat-val', { 'text-danger': dashboard.deliveryFailures > 0 }]">
+            {{ dashboard.deliveryFailures }}
+          </b>
+        </div>
+        <span :class="['quiet-dot', dashboard.deliveryFailures > 0 ? 'danger' : 'ok']"></span>
+      </button>
+
+      <button class="bento-stat-cell" type="button" @click="emit('navigate', 'esim')">
+        <div>
+          <span class="bento-stat-label">eSIM 任务</span>
+          <b class="bento-stat-val">{{ dashboard.runningEsimTasks }}</b>
+        </div>
+        <AppIcon name="sim" :size="16" class="muted" />
+      </button>
+    </div>
+
+    <!-- Fresh OTP Spotlight (Only appears for codes received within last 30 min) -->
+    <div v-if="freshOtp" class="fresh-otp-bar top-gap">
+      <div class="fresh-otp-main">
+        <span class="status info">刚刚收到验证码</span>
+        <b class="mono fresh-otp-code">{{ freshOtp.otp }}</b>
+        <span class="muted" style="font-size: 12.5px">
+          {{ freshOtp.item.sender }} · {{ freshOtp.shortDev }} · {{ formatTime(freshOtp.item.timestamp) }}
+        </span>
       </div>
       <div class="toolbar">
-        <button
-          v-if="onlineDevices.length === 0"
-          class="btn"
-          type="button"
-          @click="emit('navigate', 'devices')"
-        >
-          <AppIcon name="cpu" :size="15" />
-          <span>连接 / 扫描 USB 桥接器</span>
+        <button class="btn small primary" type="button" @click="copyCode(freshOtp.item.id, freshOtp.otp)">
+          <AppIcon :name="copiedSmsId === freshOtp.item.id ? 'check' : 'copy'" :size="13" />
+          <span>{{ copiedSmsId === freshOtp.item.id ? '已复制' : '复制验证码' }}</span>
         </button>
+        <button class="btn small" type="button" @click="emit('openSmsDetail', freshOtp.item.id)">查看原文</button>
       </div>
     </div>
 
-    <!-- 4 KPI Cards -->
-    <div class="grid cols-4 overview-metrics">
-      <button class="card metric metric-clickable" type="button" @click="emit('navigate', 'devices')">
-        <div class="metric-top">
-          <span>在线终端插槽</span>
-          <span :class="['metric-icon', onlineDevices.length > 0 ? 'is-ok' : 'is-muted']">
-            <AppIcon name="cpu" :size="16" />
-          </span>
-        </div>
-        <b>{{ dashboard.onlineDevices }} <small class="metric-denom">/ {{ dashboard.totalDevices }}</small></b>
-        <small>管理 USB 透明桥与插槽 →</small>
-      </button>
-
-      <button class="card metric metric-clickable" type="button" @click="emit('navigate', 'sms')">
-        <div class="metric-top">
-          <span>今日新收短信</span>
-          <span class="metric-icon is-brand">
-            <AppIcon name="inbox" :size="16" />
-          </span>
-        </div>
-        <b>{{ dashboard.todaySms }}</b>
-        <small>打开短信收发中心 →</small>
-      </button>
-
-      <button class="card metric metric-clickable" type="button" @click="emit('navigate', 'routes')">
-        <div class="metric-top">
-          <span>外部推送异常</span>
-          <span :class="['metric-icon', dashboard.deliveryFailures > 0 ? 'is-danger' : 'is-ok']">
-            <AppIcon name="route" :size="16" />
-          </span>
-        </div>
-        <b :class="{ 'text-danger': dashboard.deliveryFailures > 0 }">{{ dashboard.deliveryFailures }}</b>
-        <small>配置通知服务与路由 →</small>
-      </button>
-
-      <button class="card metric metric-clickable" type="button" @click="emit('navigate', 'esim')">
-        <div class="metric-top">
-          <span>进行中 eSIM 任务</span>
-          <span class="metric-icon is-info">
-            <AppIcon name="sim" :size="16" />
-          </span>
-        </div>
-        <b>{{ dashboard.runningEsimTasks }}</b>
-        <small>管理切卡、SMSC 与保号 →</small>
-      </button>
-    </div>
-
-    <!-- Active Online Modems Strip -->
-    <div v-if="onlineDevices.length > 0" class="card online-strip top-gap">
-      <div class="online-strip-head">
-        <b>在线蜂窝插槽（{{ onlineDevices.length }}）</b>
-        <small>一键针对指定插槽发起通话、短信或切卡</small>
-      </div>
-      <div class="online-strip-list">
-        <div v-for="dev in onlineDevices" :key="dev.id" class="online-strip-item">
-          <span class="status ok">{{ dev.serialPort || 'USB' }}{{ dev.slot ? ` #${dev.slot}` : '' }}</span>
-          <div class="online-strip-meta">
-            <b>{{ dev.name }}</b>
-            <span class="mono">{{ dev.phoneNumber || dev.iccid || '-' }}</span>
-            <small>{{ dev.operator || '未知运营商' }} · {{ dev.cellularRssi && dev.cellularRssi < 0 ? `${dev.cellularRssi} dBm` : '信号未知' }}</small>
-          </div>
-          <div class="toolbar">
-            <button class="btn small primary" type="button" @click="emit('navigate', 'dialer', dev.id)">拨号 / VoWiFi</button>
-            <button class="btn small" type="button" @click="emit('openCompose', dev.id)">发信</button>
-            <button class="btn small" type="button" @click="emit('navigate', 'esim', dev.id)">切卡</button>
-            <button class="btn small" type="button" @click="emit('navigate', 'tools', dev.id)">诊断</button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Main Cockpit Two-Column Workspace -->
-    <div class="overview-cockpit-grid top-gap">
-      <!-- Left: Recent SMS Stream (Zero horizontal scroll, zero vertical badge wrapping) -->
-      <section class="card overview-sms-card">
-        <div class="card-head">
-          <div>
-            <b>最近收到短信</b>
-            <small>点击查看详情与快速回复，验证码支持一键复制</small>
-          </div>
-          <button class="btn small" type="button" @click="emit('navigate', 'sms')">打开短信中心 →</button>
-        </div>
-
-        <div v-if="recentSmsRows.length > 0" class="feed-list">
-          <article
-            v-for="{ item, otp, shortDev, deliveryLabel } in recentSmsRows"
-            :key="item.id"
-            class="feed-row"
-            @click="emit('openSmsDetail', item.id)"
-          >
-            <div class="feed-row-top">
-              <div class="feed-sender-group">
-                <b class="mono feed-sender">{{ item.sender }}</b>
-                <span class="slot-tag">{{ shortDev }}</span>
-              </div>
-              <time class="feed-time">{{ formatTime(item.timestamp) }}</time>
-            </div>
-
-            <div class="feed-row-bottom">
-              <p class="feed-snippet">{{ item.body }}</p>
-              <div class="feed-badges" @click.stop>
-                <button
-                  v-if="otp"
-                  class="btn small otp-pill"
-                  type="button"
-                  @click="copyCode(item.id, otp)"
-                >
-                  <AppIcon :name="copiedSmsId === item.id ? 'check' : 'copy'" :size="13" />
-                  <span>{{ copiedSmsId === item.id ? '已复制' : otp }}</span>
-                </button>
-                <span :class="['status', statusClass(item.deliveryStatus)]">{{ deliveryLabel }}</span>
-              </div>
-            </div>
-          </article>
-        </div>
-        <div v-else class="empty muted">暂无最近入站短信记录。</div>
-      </section>
-
-      <!-- Right: Alerts + Upcoming Keepalive Schedule -->
-      <div class="overview-side-stack">
+    <!-- Asymmetric 8:4 Bento Workspace -->
+    <div class="bento-main-grid top-gap">
+      <!-- Left Primary Column: Live Hardware Strip + Recent SMS Stream -->
+      <div class="bento-col-main">
         <section class="card">
           <div class="card-head">
-            <div>
-              <b>待处理提醒</b>
-              <small>离线终端、异常命令与待补全信息</small>
+            <b>在线蜂窝插槽 ({{ onlineDevices.length }})</b>
+            <button class="link-btn" type="button" @click="emit('navigate', 'devices')">全部终端 →</button>
+          </div>
+
+          <div v-if="onlineDevices.length > 0" class="modem-compact-list">
+            <div v-for="dev in onlineDevices" :key="dev.id" class="modem-compact-row">
+              <div class="modem-compact-info">
+                <span class="quiet-dot ok"></span>
+                <span class="slot-tag mono">{{ dev.serialPort || 'USB' }}{{ dev.slot ? `#${dev.slot}` : '' }}</span>
+                <span class="modem-compact-title">{{ shortDeviceName(dev.name, 18) }}</span>
+                <span class="modem-compact-meta mono">{{ dev.phoneNumber || '未设号码' }}</span>
+                <span class="modem-compact-meta">{{ dev.operator || '未知运营商' }}</span>
+                <span class="slot-chip mono">
+                  <span v-if="signalBars(dev.cellularRssi) > 0" :class="['signal-meter', signalTone(dev.cellularRssi)]" aria-hidden="true">
+                    <i v-for="n in 4" :key="n" :class="{ lit: n <= signalBars(dev.cellularRssi) }"></i>
+                  </span>
+                  {{ dev.cellularRssi && dev.cellularRssi < 0 ? `${dev.cellularRssi} dBm` : '无信号' }}
+                </span>
+              </div>
+              <div class="modem-compact-actions">
+                <button class="btn small" type="button" @click="emit('openCompose', dev.id)">发信</button>
+                <button class="btn small" type="button" @click="emit('navigate', 'esim', dev.id)">切卡</button>
+                <button class="btn small" type="button" @click="emit('navigate', 'dialer', dev.id)">拨号</button>
+                <button class="btn small" type="button" @click="emit('navigate', 'tools', dev.id)">AT</button>
+              </div>
             </div>
-            <button v-if="groupedAlerts.length > 0" class="link-btn" type="button" @click="emit('navigate', 'audit')">
-              全部审计 →
-            </button>
+          </div>
+
+          <div v-else class="empty">
+            <small>暂无在线模组插槽</small>
+            <div style="margin-top: 6px">
+              <button class="btn small" type="button" @click="emit('navigate', 'devices')">前往扫描 USB 串口</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card" style="overflow: hidden">
+          <div class="card-head">
+            <b>最近短信</b>
+            <button class="link-btn" type="button" @click="emit('navigate', 'sms')">打开会话收件箱 →</button>
+          </div>
+
+          <div v-if="recentSmsRows.length > 0" class="feed-list">
+            <article
+              v-for="{ item, otp, shortDev, deliveryLabel } in recentSmsRows"
+              :key="item.id"
+              class="feed-row"
+              @click="emit('openSmsDetail', item.id)"
+            >
+              <div class="feed-row-top">
+                <div class="feed-sender-group">
+                  <b class="mono feed-sender">{{ item.sender }}</b>
+                  <span class="muted" style="font-size: 11.5px">{{ shortDev }}</span>
+                </div>
+                <time class="feed-time">{{ formatTime(item.timestamp) }}</time>
+              </div>
+
+              <div class="feed-row-bottom">
+                <p class="feed-snippet">{{ item.body }}</p>
+                <div class="feed-badges" @click.stop>
+                  <button
+                    v-if="otp"
+                    class="btn small otp-pill"
+                    type="button"
+                    @click="copyCode(item.id, otp)"
+                  >
+                    <AppIcon :name="copiedSmsId === item.id ? 'check' : 'copy'" :size="12" />
+                    <span>{{ copiedSmsId === item.id ? '已复制' : otp }}</span>
+                  </button>
+                  <span
+                    :class="['quiet-status-text', statusClass(item.deliveryStatus)]"
+                    :title="item.deliverySummary || deliveryLabel"
+                  >
+                    <i :class="['quiet-dot', statusClass(item.deliveryStatus)]"></i>
+                    <span>{{ item.deliveryStatus === 'failed' ? '推送异常' : (item.deliveryStatus === 'success' || item.deliveryStatus === 'succeeded' ? '已推送' : '已入库') }}</span>
+                  </span>
+                </div>
+              </div>
+            </article>
+          </div>
+          <div v-else class="empty muted">暂无最近入站短信。</div>
+        </section>
+      </div>
+
+      <!-- Right Secondary Column: Keepalive Schedule + Alerts -->
+      <div class="bento-col-side">
+        <section class="card" style="overflow: hidden">
+          <div class="card-head">
+            <b>保号排期</b>
+            <button class="link-btn" type="button" @click="emit('navigate', 'esim-subscriptions')">月历 →</button>
+          </div>
+
+          <div v-if="upcomingSubscriptions.length > 0" class="upcoming-compact-list">
+            <div v-for="{ sub, pct, urgency, countdownText } in upcomingSubscriptions" :key="sub.id" class="upcoming-compact-item">
+              <span :class="['upcoming-marker', sub.type]"></span>
+              <div class="upcoming-compact-main">
+                <b>{{ sub.profileName }}</b>
+                <small>每 {{ sub.intervalDays }} 天 · {{ sub.type === 'recharge' ? (sub.rechargeAmount || '充值提醒') : (sub.type === 'data_keepalive' ? `流量 (${sub.keepaliveMessage || '60KB'})` : sub.keepaliveNumber) }}</small>
+                <div :class="['keepalive-bar', urgency]" aria-hidden="true">
+                  <span :style="{ width: `${pct}%` }"></span>
+                </div>
+              </div>
+              <span :class="['quiet-status-text', urgency === 'is-overdue' ? 'danger' : '']">{{ countdownText }}</span>
+            </div>
+          </div>
+          <div v-else class="empty muted">
+            <small>暂无启用中的保号排期</small>
+          </div>
+        </section>
+
+        <section class="card" style="overflow: hidden">
+          <div class="card-head">
+            <b>待处理提醒</b>
+            <button v-if="groupedAlerts.length > 0" class="link-btn" type="button" @click="emit('navigate', 'audit')">审计 →</button>
           </div>
 
           <div v-if="groupedAlerts.length > 0" class="alert-feed-list">
@@ -266,7 +318,7 @@ async function copyCode(smsId: string, code: string) {
             >
               <div class="alert-feed-top">
                 <b>{{ alert.title }}</b>
-                <div class="toolbar">
+                <div class="toolbar" style="gap: 5px">
                   <span v-if="alert.count > 1" class="status warn">×{{ alert.count }}</span>
                   <time class="feed-time">{{ alert.time }}</time>
                 </div>
@@ -274,34 +326,8 @@ async function copyCode(smsId: string, code: string) {
               <small>{{ alert.message }}</small>
             </button>
           </div>
-          <div v-else class="empty muted">系统运行正常，暂无待处理告警。</div>
-        </section>
-
-        <section class="card overview-upcoming-card">
-          <div class="card-head">
-            <div>
-              <b>近期保号与提醒排期</b>
-              <small>自动切卡发信保活与充值计划</small>
-            </div>
-            <button class="btn small" type="button" @click="emit('navigate', 'esim-subscriptions')">
-              <AppIcon name="calendar" :size="14" />
-              <span>月历与策略</span>
-            </button>
-          </div>
-
-          <div v-if="upcomingSubscriptions.length > 0" class="upcoming-compact-list">
-            <div v-for="sub in upcomingSubscriptions" :key="sub.id" class="upcoming-compact-item">
-              <span :class="['upcoming-marker', sub.type]"></span>
-              <div class="upcoming-compact-main">
-                <b>{{ sub.profileName }}</b>
-                <small>{{ shortDeviceName(sub.deviceName, 16) }} · 每 {{ sub.intervalDays }} 天 · {{ sub.type === 'recharge' ? (sub.rechargeAmount || '充值提醒') : (sub.type === 'data_keepalive' ? `流量保活 (${sub.keepaliveMessage || '60KB'})` : sub.keepaliveNumber) }}</small>
-              </div>
-              <time class="feed-time">{{ formatTime(sub.nextRunAt) }}</time>
-            </div>
-          </div>
-          <div v-else class="empty muted overview-upcoming-empty">
-            <span>暂无启用中的自动保号排期</span>
-            <small>可在「eSIM 与保号」按卡设置周期充值提醒或自动切卡发信保活</small>
+          <div v-else class="empty muted">
+            <small>系统运行正常</small>
           </div>
         </section>
       </div>

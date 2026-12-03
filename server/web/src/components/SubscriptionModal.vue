@@ -202,7 +202,7 @@ watch(
             </button>
           </div>
           <small v-else class="text-danger">
-            尚未启用任何通知渠道 Target，请先前往「消息分发」添加并启用至少一个渠道。
+            尚未启用任何通知渠道，请先前往「Hermes 联动」添加并启用至少一个推送渠道。
           </small>
         </div>
 
@@ -211,8 +211,15 @@ watch(
           <input v-model="form.note" class="field" placeholder="例如：最低余额要求、保号规则说明等" />
         </div>
 
-        <label class="checkbox-row">
-          <input v-model="form.enabled" type="checkbox" /> 立即启用该排期策略
+        <label class="hermes-switch-row">
+          <div>
+            <b>立即启用该排期策略</b>
+            <small>关闭后保留配置但暂停到期自动执行</small>
+          </div>
+          <span class="ui-switch">
+            <input v-model="form.enabled" type="checkbox" />
+            <span class="ui-switch-track"></span>
+          </span>
         </label>
       </div>
 

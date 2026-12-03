@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
-import DeviceSlotBar from '../components/DeviceSlotBar.vue'
 import type { CallRecord, Device, USSDResponse, VoWiFiConfig, VoWiFiStateSnapshot } from '../types'
 import type { AudioBridgeStatus } from '../utils/callAudio'
 import { formatTime, shortDeviceName, statusClass } from '../utils/ui'
@@ -61,8 +60,16 @@ const keypadRows = [
 ]
 
 const rightTab = ref<'history' | 'vowifi' | 'ussd'>('vowifi')
+const mobileView = ref<'keypad' | 'vowifi' | 'ussd' | 'history'>('keypad')
 const ussdInput = ref('*100#')
 const callFilterDevice = ref<'current' | 'all'>('current')
+
+function selectMobileTab(tab: 'keypad' | 'vowifi' | 'ussd' | 'history') {
+  mobileView.value = tab
+  if (tab !== 'keypad') {
+    rightTab.value = tab
+  }
+}
 
 const currentDevice = computed(() => props.devices.find((d) => d.id === selectedDeviceId.value) ?? props.devices[0] ?? null)
 const currentState = computed<VoWiFiStateSnapshot | null>(
@@ -218,7 +225,17 @@ function redial(call: CallRecord) {
   if (call.channel === 'vowifi' || call.channel === 'cellular') {
     dialChannel.value = call.channel
   }
+  mobileView.value = 'keypad'
 }
+
+watch(
+  () => props.activeCall?.id,
+  (id) => {
+    if (id) {
+      mobileView.value = 'keypad'
+    }
+  }
+)
 
 function generatePhoneImei() {
   const seed = currentDevice.value?.deviceId || 'smshub'
@@ -272,49 +289,64 @@ function submitUssd() {
 
 <template>
   <section class="page dialer-page">
-    <div class="page-head">
-      <div>
-        <h1>电话与 Wi-Fi Calling</h1>
-        <p>使用浏览器双向实时语音拨打接听 3GPP VoWiFi 电话、发送分机 DTMF 与交互式查询运营商 USSD。</p>
-      </div>
-      <div v-if="currentDevice" class="toolbar">
-        <span :class="['status', statusClass(currentState?.status || 'idle')]">
-          VoWiFi · {{ vowifiStatusLabel(currentState?.status) }}
-        </span>
-        <button
-          v-if="!currentState?.active"
-          class="btn primary"
-          type="button"
-          :disabled="vowifiBusy || currentDevice.status !== 'online'"
-          :title="currentDevice.status !== 'online' ? '需模组在线以读取 SIM 卡 EAP-AKA 鉴权参数' : '建立 IPSec 隧道并注册 IMS'"
-          @click="emit('connectVoWiFi', currentDevice.id)"
-        >
-          <AppIcon name="wifi" :size="15" />
-          <span>{{ vowifiBusy ? '握手中...' : '连接 Wi-Fi Calling' }}</span>
-        </button>
-        <button
-          v-else
-          class="btn"
-          type="button"
-          :disabled="vowifiBusy"
-          @click="emit('disconnectVoWiFi', currentDevice.id)"
-        >
-          断开 Wi-Fi Calling
-        </button>
-      </div>
-    </div>
-
     <div v-if="devices.length === 0" class="card empty">
       <b>暂无已识别模组终端</b>
       <small>请先连接 ESP32-C3 USB 透明桥，识别到 SIM/eSIM 后即可启用 Wi-Fi Calling 与拨号。</small>
     </div>
 
     <template v-else>
-      <DeviceSlotBar v-model:selected-device-id="selectedDeviceId" :devices="devices" />
+      <div v-if="currentDevice" class="v2-compact-bar">
+        <div class="toolbar">
+          <span :class="['quiet-dot', currentDevice.status === 'online' ? 'ok' : '']"></span>
+          <b>{{ shortDeviceName(currentDevice.name, 18) }}</b>
+          <span class="muted mono" style="font-size: 12px">{{ currentDevice.phoneNumber || currentDevice.operator || '' }}</span>
+          <span :class="['status', statusClass(currentState?.status || 'idle')]">
+            VoWiFi · {{ vowifiStatusLabel(currentState?.status) }}
+          </span>
+        </div>
+        <div class="toolbar">
+          <button
+            v-if="!currentState?.active"
+            class="btn small primary"
+            type="button"
+            :disabled="vowifiBusy || currentDevice.status !== 'online'"
+            :title="currentDevice.status !== 'online' ? '需模组在线以读取 SIM 卡 EAP-AKA 鉴权参数' : '建立 IPSec 隧道并注册 IMS'"
+            @click="emit('connectVoWiFi', currentDevice.id)"
+          >
+            <AppIcon name="wifi" :size="14" />
+            <span>{{ vowifiBusy ? '握手中...' : '连接 Wi-Fi Calling' }}</span>
+          </button>
+          <button
+            v-else
+            class="btn small"
+            type="button"
+            :disabled="vowifiBusy"
+            @click="emit('disconnectVoWiFi', currentDevice.id)"
+          >
+            断开 Wi-Fi Calling
+          </button>
+        </div>
+      </div>
 
-      <div class="dialer-workspace top-gap">
+      <!-- Tablet / Mobile 4-in-1 Segmented Switcher (<960px) -->
+      <div class="workspace-subnav dialer-mobile-tabs top-gap" role="tablist" aria-label="电话与 VoWiFi 功能切换">
+        <button :class="['subnav-tab', { active: mobileView === 'keypad' }]" type="button" @click="selectMobileTab('keypad')">
+          拨号盘
+        </button>
+        <button :class="['subnav-tab', { active: mobileView === 'vowifi' }]" type="button" @click="selectMobileTab('vowifi')">
+          VoWiFi
+        </button>
+        <button :class="['subnav-tab', { active: mobileView === 'ussd' }]" type="button" @click="selectMobileTab('ussd')">
+          USSD
+        </button>
+        <button :class="['subnav-tab', { active: mobileView === 'history' }]" type="button" @click="selectMobileTab('history')">
+          记录 ({{ calls.length }})
+        </button>
+      </div>
+
+      <div :class="['dialer-workspace mobile-tab-mode top-gap', mobileView === 'keypad' ? 'show-keypad' : 'show-panel']">
         <!-- Left Column: Telephone Dialer & In-Call Control -->
-        <section class="card dialer-pad-card">
+        <section class="card dialer-pad-card dialer-left-card">
           <div class="card-head">
             <div>
               <b>电话拨号盘</b>
@@ -391,7 +423,7 @@ function submitUssd() {
               <input
                 v-model="dialNumber"
                 class="dialer-input mono"
-                placeholder="输入电话号码，如 +447900000000"
+                placeholder="输入号码，如 +447900000000"
                 @keydown.enter.prevent="!activeCall && emit('dial')"
               />
               <button v-if="!dialNumber" class="btn small" type="button" title="插入国际区号 +" @click="appendPlus">+</button>
@@ -481,24 +513,27 @@ function submitUssd() {
               </div>
             </div>
 
-            <div class="vowifi-telemetry">
-              <div>
-                <span>SIM PLMN / IMSI</span>
-                <b class="mono">{{ currentState?.mccMnc || '-' }} · {{ currentState?.imsi || currentDevice?.imsi || '-' }}</b>
+            <details v-if="currentState?.active || currentState?.innerIp || currentState?.imsi" open class="vowifi-advanced">
+              <summary>IMS 链路与隧道实时遥测</summary>
+              <div class="vowifi-telemetry top-gap">
+                <div>
+                  <span>SIM PLMN / IMSI</span>
+                  <b class="mono">{{ currentState?.mccMnc || '-' }} · {{ currentState?.imsi || currentDevice?.imsi || '-' }}</b>
+                </div>
+                <div>
+                  <span>终端 IMEI</span>
+                  <b class="mono">{{ currentState?.imei || currentDevice?.imei || '自动读取' }}</b>
+                </div>
+                <div>
+                  <span>ePDG 网关</span>
+                  <b class="mono">{{ currentState?.epdg || '按 MCC/MNC 自动推导' }}</b>
+                </div>
+                <div>
+                  <span>隧道内网 IP / P-CSCF</span>
+                  <b class="mono">{{ currentState?.innerIp ? `${currentState.innerIp} → ${currentState.pcscfIp || '-'}` : '未建立隧道' }}</b>
+                </div>
               </div>
-              <div>
-                <span>终端 IMEI</span>
-                <b class="mono">{{ currentState?.imei || currentDevice?.imei || '自动读取' }}</b>
-              </div>
-              <div>
-                <span>ePDG 网关</span>
-                <b class="mono">{{ currentState?.epdg || '按 MCC/MNC 自动推导' }}</b>
-              </div>
-              <div>
-                <span>隧道内网 IP / P-CSCF</span>
-                <b class="mono">{{ currentState?.innerIp ? `${currentState.innerIp} → ${currentState.pcscfIp || '-'}` : '未建立隧道' }}</b>
-              </div>
-            </div>
+            </details>
 
             <div v-if="currentState?.actionUrl" class="alert warn-alert">
               <b>运营商要求先登记紧急联络地址 (E911 Websheet)</b>
@@ -514,14 +549,29 @@ function submitUssd() {
             </div>
 
             <form class="vowifi-form" @submit.prevent="submitSaveConfig">
-              <label class="checkbox-row">
-                <input v-model="configForm.enabled" type="checkbox" />
-                启用当前插槽 Wi-Fi Calling（服务启动或切卡后自动建立隧道）
-              </label>
-              <label class="checkbox-row">
-                <input v-model="configForm.autoSmsOverIms" type="checkbox" />
-                优先走 Wi-Fi Calling 发送短信（未勾选时仅在蜂窝发信失败时自动回退）
-              </label>
+              <div class="hermes-switch-list">
+                <label class="hermes-switch-row">
+                  <div>
+                    <b>启用当前插槽 Wi-Fi Calling</b>
+                    <small>服务启动或切卡后自动建立 IPSec 隧道并注册 IMS</small>
+                  </div>
+                  <span class="ui-switch">
+                    <input v-model="configForm.enabled" type="checkbox" />
+                    <span class="ui-switch-track"></span>
+                  </span>
+                </label>
+
+                <label class="hermes-switch-row">
+                  <div>
+                    <b>优先走 Wi-Fi Calling 发送短信</b>
+                    <small>关闭时仅在蜂窝发信失败时自动回退到 IMS</small>
+                  </div>
+                  <span class="ui-switch">
+                    <input v-model="configForm.autoSmsOverIms" type="checkbox" />
+                    <span class="ui-switch-track"></span>
+                  </span>
+                </label>
+              </div>
 
               <div class="form-grid-2">
                 <div class="form-section">
@@ -529,7 +579,7 @@ function submitUssd() {
                   <input
                     v-model="configForm.proxyUrl"
                     class="field mono"
-                    placeholder="如 socks5://127.0.0.1:7890（归属国支持 UDP 节点）"
+                    placeholder="如 socks5://127.0.0.1:7890 (支持 UDP)"
                   />
                 </div>
                 <div class="form-section">

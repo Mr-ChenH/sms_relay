@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import DeviceSlotBar from '../components/DeviceSlotBar.vue'
+import AppIcon from '../components/AppIcon.vue'
 import PaginationBar from '../components/PaginationBar.vue'
 import { confirmDialog } from '../composables/useConfirm'
 import { useToast } from '../composables/useToast'
 import type { Device, DeviceCommand } from '../types'
-import { copyText, formatShortSecTime, statusClass } from '../utils/ui'
+import { copyText, formatDeviceSlotLabel, formatFullTime, formatShortSecTime, shortSlotTitle, statusClass } from '../utils/ui'
 
 const props = defineProps<{
   devices: Device[]
   commands: DeviceCommand[]
   result: string
+  lastDispatchedCommandId?: string
 }>()
 
 const deviceId = defineModel<string>('deviceId', { required: true })
@@ -18,8 +19,10 @@ const atCommand = defineModel<string>('atCommand', { required: true })
 const activeCommandId = defineModel<string>('activeCommandId', { required: true })
 
 const emit = defineEmits<{
-  runCommand: [type: string, payload?: Record<string, unknown>]
+  runCommand: [type: string, payload?: Record<string, unknown>, targetDeviceId?: string]
   refresh: []
+  inspectLogs: [command: DeviceCommand]
+  inspectAudit: [command: DeviceCommand]
 }>()
 
 const { toastSuccess } = useToast()
@@ -28,12 +31,24 @@ const pingHost = ref('8.8.8.8')
 const allowOfflineQueue = ref(false)
 const commandFilter = ref('all')
 const commandPage = ref(1)
-const commandPageSize = ref(10)
+const commandPageSize = ref(8)
 const copiedId = ref('')
+const advancedOpen = ref(false)
+const resultCardRef = ref<HTMLElement | null>(null)
 
-const selectedDevice = computed(() => props.devices.find((device) => device.id === deviceId.value) || null)
+const deviceById = computed(() => {
+  const map = new Map<string, Device>()
+  for (const dev of props.devices) {
+    map.set(dev.id, dev)
+  }
+  return map
+})
+
+const selectedDevice = computed(() => deviceById.value.get(deviceId.value) || null)
 const offline = computed(() => selectedDevice.value?.status !== 'online')
 const canDispatch = computed(() => Boolean(selectedDevice.value && (!offline.value || allowOfflineQueue.value)))
+const currentSlotLabel = computed(() => formatDeviceSlotLabel(selectedDevice.value, undefined, deviceId.value))
+const currentShortSlot = computed(() => shortSlotTitle(selectedDevice.value, undefined, deviceId.value))
 
 const deviceCommands = computed(() =>
   props.commands
@@ -51,13 +66,39 @@ const pagedCommands = computed(() => {
   const start = (page - 1) * commandPageSize.value
   return filteredCommands.value.slice(start, start + commandPageSize.value)
 })
-const runningCount = computed(() => deviceCommands.value.filter((command) => ['pending', 'claimed', 'running'].includes(command.status)).length)
-const failureCount = computed(() => deviceCommands.value.filter((command) => ['failed', 'error', 'timed_out'].includes(command.status)).length)
-const activeCommand = computed(() => deviceCommands.value.find((command) => command.id === activeCommandId.value) || deviceCommands.value[0] || null)
-const activeCommandRunning = computed(() => activeCommand.value && ['pending', 'claimed', 'running'].includes(activeCommand.value.status))
+const failureCount = computed(() =>
+  deviceCommands.value.filter((command) => ['failed', 'error', 'timed_out'].includes(command.status)).length
+)
+const activeCommand = computed(
+  () => deviceCommands.value.find((command) => command.id === activeCommandId.value) || deviceCommands.value[0] || null
+)
+const activeCommandRunning = computed(() =>
+  Boolean(activeCommand.value && ['pending', 'claimed', 'running'].includes(activeCommand.value.status))
+)
+const activeCommandFailed = computed(() =>
+  Boolean(activeCommand.value && ['failed', 'error', 'timed_out'].includes(activeCommand.value.status))
+)
+const activeCommandModeLabel = computed(() => {
+  if (!activeCommand.value) return ''
+  return props.lastDispatchedCommandId && activeCommand.value.id === props.lastDispatchedCommandId ? '本次命令' : '历史回放'
+})
+const activeCommandDeviceLabel = computed(() => {
+  if (!activeCommand.value) return currentSlotLabel.value
+  const dev = deviceById.value.get(activeCommand.value.deviceId)
+  return formatDeviceSlotLabel(dev, activeCommand.value.deviceId, activeCommand.value.deviceId)
+})
+const activeCommandShortSlot = computed(() => {
+  if (!activeCommand.value) return currentShortSlot.value
+  const dev = deviceById.value.get(activeCommand.value.deviceId)
+  return shortSlotTitle(dev, activeCommand.value.deviceId, activeCommand.value.deviceId)
+})
 
-watch(deviceId, () => {
-  activeCommandId.value = deviceCommands.value[0]?.id || ''
+watch(deviceId, (next, prev) => {
+  if (next === prev) return
+  allowOfflineQueue.value = false
+  if (!deviceCommands.value.some((cmd) => cmd.id === activeCommandId.value)) {
+    activeCommandId.value = deviceCommands.value[0]?.id || ''
+  }
   commandPage.value = 1
 })
 
@@ -78,12 +119,12 @@ function statusGroup(status: string) {
 function statusLabel(status: string) {
   const labels: Record<string, string> = {
     pending: '等待执行',
-    claimed: '执行中',
-    running: '执行中',
+    claimed: '等待回执',
+    running: '等待回执',
     succeeded: '成功',
     success: '成功',
     failed: '失败',
-    error: '错误',
+    error: '失败',
     timed_out: '超时'
   }
   return labels[status] || status
@@ -120,9 +161,46 @@ function formatPayload(command: DeviceCommand) {
   return entries.length ? entries.map(([key, value]) => `${key}=${String(value)}`).join(' · ') : '无附加参数'
 }
 
+function emptyResultMessage(command: DeviceCommand): string {
+  if (command.status === 'timed_out') return '等待回执超时'
+  if (command.status === 'failed' || command.status === 'error') return '执行失败，未返回错误详情'
+  if (command.status === 'succeeded' || command.status === 'success') return '执行成功，无返回正文'
+  if (command.status === 'pending') return '已入队等待执行'
+  return '执行中，等待回执'
+}
+
+function summarizeHistoryRow(command: DeviceCommand): string {
+  const raw = (command.result || '').trim()
+  if (raw) {
+    const firstLine = raw.split(/\r?\n/).map((line) => line.trim()).find(Boolean) || ''
+    return firstLine.length > 64 ? `${firstLine.slice(0, 63)}…` : firstLine
+  }
+  const payloadText = formatPayload(command)
+  if (payloadText && payloadText !== '无附加参数') {
+    return `${payloadText} · ${emptyResultMessage(command)}`
+  }
+  return emptyResultMessage(command)
+}
+
+function onAdvancedToggle(ev: Event) {
+  advancedOpen.value = (ev.target as HTMLDetailsElement).open
+}
+
+function scrollToResultCard() {
+  resultCardRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+function selectHistoryCommand(command: DeviceCommand) {
+  activeCommandId.value = command.id
+  if (typeof window !== 'undefined' && window.innerWidth < 1200) {
+    scrollToResultCard()
+  }
+}
+
 function run(type: string, payload: Record<string, unknown> = {}) {
-  if (!deviceId.value || !canDispatch.value) return
-  emit('runCommand', type, payload)
+  const target = selectedDevice.value
+  if (!target || !canDispatch.value) return
+  emit('runCommand', type, payload, target.id)
 }
 
 function runAT() {
@@ -137,22 +215,43 @@ function runPing() {
   run('ping', { host })
 }
 
-async function confirmDanger(type: string, title: string, message: string) {
-  if (!canDispatch.value) return
+async function confirmDanger(type: string, actionName: string, effectDetail: string, requireOnlineOrQueue = true) {
+  const target = selectedDevice.value
+  if (!target) return
+  if (requireOnlineOrQueue && !canDispatch.value) return
+
+  const targetOffline = target.status !== 'online'
+  const slotSummary = formatDeviceSlotLabel(target)
+  const shortTitle = shortSlotTitle(target)
+  const timingHint = targetOffline ? '当前离线，将在上线后执行' : '当前在线，确认后立即执行'
+
   const ok = await confirmDialog({
-    title,
-    message,
-    confirmText: '确认执行',
-    danger: true
+    title: `${actionName} ${shortTitle} · ${targetOffline ? '离线队列' : '立即执行'}`,
+    message: `目标终端：${slotSummary}（${timingHint}）。${effectDetail}`,
+    confirmText: targetOffline ? '确认入队执行' : '确认立即执行',
+    danger: type !== 'modem_poweron'
   })
-  if (ok) run(type)
+  if (ok) {
+    emit('runCommand', type, {}, target.id)
+  }
 }
 
 async function copyCommand(command: DeviceCommand) {
-  const content = `${formatTime(command.createdAt)} [${command.status}] ${command.type}\n参数: ${formatPayload(command)}\n结果: ${command.result || '-'}`
+  const dev = deviceById.value.get(command.deviceId)
+  const deviceLabel = formatDeviceSlotLabel(dev, command.deviceId, command.deviceId)
+  const body = (command.result || '').trim() || emptyResultMessage(command)
+  const content = [
+    `终端: ${deviceLabel} [${command.deviceId}]`,
+    `命令 ID: ${command.id}`,
+    `时间: ${formatFullTime(command.completedAt || command.createdAt)}`,
+    `状态: ${statusLabel(command.status)} (${command.status})`,
+    `动作: ${commandLabel(command.type)} (${command.type})`,
+    `参数: ${formatPayload(command)}`,
+    `报文:\n${body}`
+  ].join('\n')
   if (!(await copyText(content))) return
   copiedId.value = command.id
-  toastSuccess('已复制命令执行结果')
+  toastSuccess(`已复制命令 ${command.id} 报文`)
   window.setTimeout(() => {
     if (copiedId.value === command.id) copiedId.value = ''
   }, 1500)
@@ -161,206 +260,331 @@ async function copyCommand(command: DeviceCommand) {
 
 <template>
   <section class="page tools-page">
-    <div class="page-head">
+    <!-- Offline Guard Bar (auto-resets per slot) -->
+    <div v-if="offline" class="card offline-guard-bar">
       <div>
-        <h1>AT 与硬件诊断</h1>
-        <p>通过 USB 透明桥直接向目标插槽下发状态查询、受控 AT 指令与独立 EN 电源控制。</p>
+        <b>{{ currentSlotLabel }} 当前离线</b>
+        <small>诊断默认锁定；开启预入队后将在上线执行，切槽自动重置。</small>
       </div>
-    </div>
-
-    <DeviceSlotBar v-model:selected-device-id="deviceId" :devices="devices">
-      <template #extra>
-        <span v-if="runningCount > 0" class="status warn">{{ runningCount }} 条执行中</span>
-      </template>
-    </DeviceSlotBar>
-
-    <div v-if="offline" class="card offline-guard-bar top-gap">
-      <div>
-        <b>当前所选终端处于离线状态</b>
-        <small>为避免误压入离线指令，实时诊断按钮已默认锁定；如需预先排队待上线后执行，可勾选右侧开关。</small>
-      </div>
-      <label class="checkbox-row">
-        <input v-model="allowOfflineQueue" type="checkbox" />
-        允许离线预入队
+      <label class="toolbar" style="cursor: pointer">
+        <span style="font-size: 12.5px; font-weight: 600">允许离线预入队</span>
+        <span class="ui-switch">
+          <input v-model="allowOfflineQueue" type="checkbox" />
+          <span class="ui-switch-track"></span>
+        </span>
       </label>
     </div>
 
-    <section v-if="activeCommand" :class="['card', 'tools-active-result', `result-${statusGroup(activeCommand.status)}`]">
-      <div class="tools-active-result-head">
-        <div>
-          <span>{{ activeCommandRunning ? '正在执行命令' : '最近一次命令结果' }}</span>
-          <h2>{{ commandLabel(activeCommand.type) }}</h2>
-          <small class="mono">{{ formatPayload(activeCommand) }} · {{ activeCommand.id }}</small>
-        </div>
-        <span :class="['status', statusClass(activeCommand.status)]">{{ statusLabel(activeCommand.status) }}</span>
-      </div>
-      <div class="tools-active-result-body">
-        <div v-if="activeCommandRunning" class="tools-command-waiting">
-          <span class="tools-pulse"></span>
-          <div>
-            <b>{{ activeCommand.status === 'pending' ? '等待串口调度' : '模组正在执行命令' }}</b>
-            <small>执行结果将通过 WebSocket 实时回显至此处。</small>
+    <!-- Compact Two-Column Cockpit: Left Controls + Right Result & History -->
+    <div :class="['tools-cockpit', { 'top-gap': offline }]">
+      <!-- Left Column: Quick Diagnostics + Advanced + Power/Reset -->
+      <div class="tools-col-left">
+        <section class="card tools-panel">
+          <div class="card-head compact-head">
+            <div style="min-width: 0">
+              <b>快捷诊断</b>
+              <small class="truncate-line">{{ currentSlotLabel }}</small>
+            </div>
+            <span :class="['status', offline ? 'danger' : 'ok']">
+              {{ offline ? (allowOfflineQueue ? '离线预入队' : '离线') : '在线' }}
+            </span>
           </div>
-        </div>
-        <pre v-else-if="activeCommand.result">{{ activeCommand.result }}</pre>
-        <p v-else>命令已完成，无附加返回报文。</p>
-        <div class="tools-active-result-foot">
-          <time>{{ formatTime(activeCommand.completedAt || activeCommand.createdAt) }}</time>
-          <button class="btn small" type="button" @click="copyCommand(activeCommand)">
-            {{ copiedId === activeCommand.id ? '✓ 已复制' : '复制结果' }}
-          </button>
-        </div>
-      </div>
-    </section>
 
-    <div class="grid tools-control-grid top-gap">
-      <section class="card tools-panel">
-        <div class="card-head"><div><b>快捷只读诊断</b><small>信号、SIM 与蜂窝数据连通性检查</small></div></div>
-        <div class="tools-actions-grid">
-          <button class="tools-action" type="button" :disabled="!canDispatch" @click="run('at_command', { command: 'ATI' })">
-            <b>模组固件信息</b><span>执行 ATI 读取厂商与型号</span>
-          </button>
-          <button class="tools-action" type="button" :disabled="!canDispatch" @click="run('query_signal')">
-            <b>蜂窝信号质量</b><span>通过 AT+CSQ 查询实时 RSSI</span>
-          </button>
-          <button class="tools-action" type="button" :disabled="!canDispatch" @click="run('query_sim')">
-            <b>SIM / SMSC 信息</b><span>读取 CPIN、IMSI、ICCID 与 CSCA</span>
-          </button>
-          <button class="tools-action" type="button" :disabled="!canDispatch" @click="run('query_network')">
-            <b>网络附着状态</b><span>查询运营商与漫游注册状态</span>
-          </button>
-        </div>
-        <div class="tools-ping">
-          <div>
-            <label>模组网络 Ping</label>
-            <input v-model="pingHost" class="field mono" placeholder="8.8.8.8" :disabled="!canDispatch" @keydown.enter="runPing" />
+          <div class="tools-actions-grid">
+            <button class="tools-action" type="button" :disabled="!canDispatch" @click="run('at_command', { command: 'ATI' })">
+              <b>模组固件</b>
+              <span>ATI 型号</span>
+            </button>
+            <button class="tools-action" type="button" :disabled="!canDispatch" @click="run('query_signal')">
+              <b>信号质量</b>
+              <span>AT+CSQ</span>
+            </button>
+            <button class="tools-action" type="button" :disabled="!canDispatch" @click="run('query_sim')">
+              <b>SIM / SMSC</b>
+              <span>IMSI · 中心号</span>
+            </button>
+            <button class="tools-action" type="button" :disabled="!canDispatch" @click="run('query_network')">
+              <b>网络附着</b>
+              <span>运营商注册</span>
+            </button>
           </div>
-          <button class="btn primary" type="button" :disabled="!canDispatch || !pingHost.trim()" @click="runPing">开始 Ping</button>
-        </div>
-      </section>
 
-      <section class="card tools-panel">
-        <div class="card-head"><div><b>交互式 AT 控制台</b><small>50ms 级低延迟串口透传</small></div></div>
-        <div class="tools-at-body">
-          <label>AT 指令</label>
-          <div class="tools-at-input">
-            <input v-model="atCommand" class="field mono" placeholder="AT+CSQ" :disabled="!canDispatch" @keydown.enter="runAT" />
-            <button class="btn primary" type="button" :disabled="!canDispatch || !atCommand.trim()" @click="runAT">发送</button>
+          <!-- Inline execution status strip (crucial on mobile where result card is below) -->
+          <div
+            v-if="activeCommand"
+            :class="['tools-inline-status', `is-${statusClass(activeCommand.status)}`]"
+            role="status"
+            aria-live="polite"
+          >
+            <button type="button" class="tools-inline-status-main" @click="scrollToResultCard">
+              <span class="tools-inline-title">
+                <b>{{ activeCommandShortSlot }} · {{ commandLabel(activeCommand.type) }} · {{ statusLabel(activeCommand.status) }}</b>
+                <span class="mono tools-inline-id">{{ activeCommand.id }}</span>
+              </span>
+              <span class="tools-inline-link">查看结果 ↓</span>
+            </button>
+            <button
+              v-if="activeCommandFailed"
+              type="button"
+              class="btn small"
+              @click="emit('inspectLogs', activeCommand)"
+            >
+              查看日志
+            </button>
           </div>
-          <div class="tools-at-presets">
-            <button class="pill-btn" type="button" @click="atCommand = 'AT+CSQ'">AT+CSQ</button>
-            <button class="pill-btn" type="button" @click="atCommand = 'AT+CSCA?'">AT+CSCA?</button>
-            <button class="pill-btn" type="button" @click="atCommand = 'AT+CNUM'">AT+CNUM</button>
-            <button class="pill-btn" type="button" @click="atCommand = 'AT+MCCID'">AT+MCCID</button>
-            <button class="pill-btn" type="button" @click="atCommand = 'AT+CIMI'">AT+CIMI</button>
-            <button class="pill-btn" type="button" @click="atCommand = 'AT+COPS?'">AT+COPS?</button>
-            <button class="pill-btn" type="button" @click="atCommand = 'AT+CEREG?'">AT+CEREG?</button>
+
+          <!-- Collapsible Advanced Diagnostics (Ping + Custom AT + Presets) -->
+          <details class="tools-advanced-drawer" :open="advancedOpen" @toggle="onAdvancedToggle">
+            <summary class="tools-advanced-summary">
+              <div>
+                <b>高级诊断</b>
+                <small>网络 Ping · 自定义 AT 指令</small>
+              </div>
+              <span class="tools-advanced-caret">{{ advancedOpen ? '收起 ▴' : '展开 ▾' }}</span>
+            </summary>
+
+            <div class="tools-ping">
+              <div>
+                <label>模组网络 Ping</label>
+                <input v-model="pingHost" class="field mono" placeholder="8.8.8.8" :disabled="!canDispatch" @keydown.enter="runPing" />
+              </div>
+              <button class="btn primary small" type="button" :disabled="!canDispatch || !pingHost.trim()" @click="runPing">Ping</button>
+            </div>
+
+            <div class="tools-at-body">
+              <label>自定义 AT 指令</label>
+              <div class="tools-at-input">
+                <input v-model="atCommand" class="field mono" placeholder="AT+CSQ" :disabled="!canDispatch" @keydown.enter="runAT" />
+                <button class="btn primary small" type="button" :disabled="!canDispatch || !atCommand.trim()" @click="runAT">发送</button>
+              </div>
+              <div class="tools-at-presets">
+                <button class="pill-btn" type="button" @click="atCommand = 'AT+CSQ'">AT+CSQ</button>
+                <button class="pill-btn" type="button" @click="atCommand = 'AT+CSCA?'">AT+CSCA?</button>
+                <button class="pill-btn" type="button" @click="atCommand = 'AT+CNUM'">AT+CNUM</button>
+                <button class="pill-btn" type="button" @click="atCommand = 'AT+MCCID'">AT+MCCID</button>
+                <button class="pill-btn" type="button" @click="atCommand = 'AT+CIMI'">AT+CIMI</button>
+                <button class="pill-btn" type="button" @click="atCommand = 'AT+COPS?'">AT+COPS?</button>
+                <button class="pill-btn" type="button" @click="atCommand = 'AT+CEREG?'">AT+CEREG?</button>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <!-- Compact Collapsible Hardware Reset & Power Controls -->
+        <details :open="Boolean(selectedDevice?.adminDisabled)" class="card tools-danger-panel collapsible-card">
+          <summary class="card-head compact-head collapsible-summary">
+            <div style="min-width: 0">
+              <b>复位与电源控制</b>
+              <small class="truncate-line">仅作用于 {{ currentShortSlot }}</small>
+            </div>
+            <span :class="['status', selectedDevice?.adminDisabled ? 'warn' : 'danger']">
+              {{ selectedDevice?.adminDisabled ? '已关机 · 需上电' : '高风险 ▾' }}
+            </span>
+          </summary>
+          <div class="tools-danger-stack">
+            <div class="tools-danger-item">
+              <div>
+                <b>切换飞行模式</b>
+                <small>CFUN 0/1 重新搜网</small>
+              </div>
+              <button
+                class="btn small"
+                type="button"
+                :disabled="!canDispatch"
+                @click="confirmDanger('modem_airplane_toggle', '切换飞行模式', '正在进行的蜂窝连接将短暂中断并重新搜网。')"
+              >
+                切换
+              </button>
+            </div>
+            <div class="tools-danger-item">
+              <div>
+                <b>模组硬重启</b>
+                <small>拉低 EN 引脚断电重启</small>
+              </div>
+              <button
+                class="btn small ghost-danger"
+                type="button"
+                :disabled="!canDispatch"
+                @click="confirmDanger('modem_hardreset', '硬重启', '确认拉低 EN 引脚断电重启该模组吗？')"
+              >
+                硬重启模组
+              </button>
+            </div>
+            <div class="tools-danger-item">
+              <div>
+                <b>槽位独立电源</b>
+                <small>{{ selectedDevice?.adminDisabled ? '当前处于手动断电态' : '手动关断后不会自动拉起' }}</small>
+              </div>
+              <button
+                v-if="!selectedDevice?.adminDisabled && !offline"
+                class="btn small ghost-danger"
+                type="button"
+                :disabled="!selectedDevice"
+                @click="confirmDanger('modem_poweroff', '关机断电', '关闭后该槽位不会自动恢复，可随时点击「上电开机」唤醒。', false)"
+              >
+                关机断电
+              </button>
+              <button
+                v-else
+                class="btn small primary"
+                type="button"
+                :disabled="!selectedDevice"
+                @click="confirmDanger('modem_poweron', '上电开机', '将重新拉高该槽位 EN 引脚并恢复模组供电。', false)"
+              >
+                上电开机
+              </button>
+            </div>
           </div>
-          <p class="tools-safety-note">AT 指令直接透传至目标蜂窝模组，请确认指令语义后再发送。</p>
-        </div>
-      </section>
+        </details>
+      </div>
+
+      <!-- Right Column: Command Result + Slim Command History -->
+      <div class="tools-col-right">
+        <section id="tools-result-card" ref="resultCardRef" class="card tools-terminal-card">
+          <div class="card-head compact-head">
+            <div style="min-width: 0">
+              <div class="tools-result-heading">
+                <b>命令结果</b>
+                <span
+                  v-if="activeCommand"
+                  :class="['tools-mode-pill', activeCommandModeLabel === '本次命令' ? 'is-live' : 'is-replay']"
+                >
+                  {{ activeCommandModeLabel }}
+                </span>
+              </div>
+              <small v-if="activeCommand" class="mono tools-result-sub">
+                {{ activeCommandDeviceLabel }} · {{ commandLabel(activeCommand.type) }} · {{ activeCommand.id }}
+              </small>
+              <small v-else>选择左侧快捷诊断或下方历史记录查看报文</small>
+            </div>
+            <span v-if="activeCommand" :class="['status', statusClass(activeCommand.status)]">
+              {{ statusLabel(activeCommand.status) }}
+            </span>
+            <span v-else class="status gray">待命</span>
+          </div>
+
+          <div v-if="activeCommand" class="tools-result-meta-strip mono">
+            <span>时间：{{ formatFullTime(activeCommand.completedAt || activeCommand.createdAt) }}</span>
+            <span v-if="formatPayload(activeCommand) !== '无附加参数'">参数：{{ formatPayload(activeCommand) }}</span>
+          </div>
+
+          <div
+            :class="[
+              'tools-output-surface',
+              {
+                'is-error': activeCommandFailed,
+                'is-muted': !activeCommand || (!(activeCommand.result || '').trim() && !activeCommandFailed && !activeCommandRunning)
+              }
+            ]"
+          >
+            <div v-if="activeCommandRunning" class="tools-command-waiting">
+              <span class="tools-pulse"></span>
+              <div>
+                <b>{{ activeCommand?.status === 'pending' ? '命令已入队，等待执行...' : '命令执行中，等待回执...' }}</b>
+                <small>槽位 {{ activeCommandShortSlot }} · {{ activeCommand?.id }} · 收到回执后自动更新</small>
+              </div>
+            </div>
+            <template v-else-if="activeCommand">
+              {{ (activeCommand.result || '').trim() || emptyResultMessage(activeCommand) }}
+            </template>
+            <template v-else>
+              点击左侧「快捷诊断」或下方历史记录，返回报文将展示在此处。
+            </template>
+          </div>
+
+          <div class="tools-terminal-foot">
+            <div v-if="activeCommand" class="toolbar tools-result-links">
+              <button
+                :class="['btn small', activeCommandFailed ? 'primary' : '']"
+                type="button"
+                @click="emit('inspectLogs', activeCommand)"
+              >
+                查看相关日志
+              </button>
+              <button class="btn small" type="button" @click="emit('inspectAudit', activeCommand)">
+                查看操作审计
+              </button>
+            </div>
+            <small v-else class="mono">{{ currentShortSlot }}</small>
+
+            <button v-if="activeCommand" class="btn small" type="button" @click="copyCommand(activeCommand)">
+              <AppIcon :name="copiedId === activeCommand.id ? 'check' : 'copy'" :size="13" />
+              <span>{{ copiedId === activeCommand.id ? '已复制' : '复制报文' }}</span>
+            </button>
+          </div>
+        </section>
+
+        <!-- Slim Command History -->
+        <section class="card tools-history">
+          <div class="card-head compact-head">
+            <div style="min-width: 0">
+              <b>命令历史</b>
+              <small class="truncate-line">{{ currentShortSlot }} · 共 {{ deviceCommands.length }} 条</small>
+            </div>
+            <div class="toolbar" style="gap: 6px">
+              <span v-if="failureCount" class="status danger">{{ failureCount }} 异常</span>
+              <select v-model="commandFilter" class="select select-compact">
+                <option value="all">全部状态</option>
+                <option value="pending">等待 / 执行中</option>
+                <option value="success">成功</option>
+                <option value="failed">失败 / 超时</option>
+              </select>
+            </div>
+          </div>
+
+          <div v-if="filteredCommands.length" class="tools-command-list">
+            <div
+              v-for="command in pagedCommands"
+              :key="command.id"
+              :class="['tools-command-row', { selected: activeCommand?.id === command.id }]"
+            >
+              <button
+                type="button"
+                class="tools-command-trigger"
+                :aria-current="activeCommand?.id === command.id ? 'true' : undefined"
+                @click="selectHistoryCommand(command)"
+              >
+                <span class="tools-command-meta">
+                  <time class="mono">{{ formatTime(command.createdAt) }}</time>
+                  <span :class="['status', statusClass(command.status)]">{{ statusLabel(command.status) }}</span>
+                </span>
+                <span class="tools-command-main">
+                  <span class="tools-command-title-line">
+                    <b>{{ commandLabel(command.type) }}</b>
+                    <code class="mono tools-command-id-chip">{{ command.id }}</code>
+                  </span>
+                  <span class="tools-command-summary mono">{{ summarizeHistoryRow(command) }}</span>
+                </span>
+              </button>
+
+              <div class="tools-command-row-actions">
+                <button
+                  v-if="['failed', 'error', 'timed_out'].includes(command.status)"
+                  class="btn small"
+                  type="button"
+                  @click="emit('inspectLogs', command)"
+                >
+                  日志
+                </button>
+                <button class="btn small" type="button" @click="copyCommand(command)">
+                  {{ copiedId === command.id ? '已复制' : '复制' }}
+                </button>
+              </div>
+            </div>
+          </div>
+          <div v-else class="empty empty-compact"><b>暂无匹配的命令记录</b><small>下发诊断指令后将自动记录在此处。</small></div>
+
+          <PaginationBar
+            v-if="filteredCommands.length > commandPageSize"
+            compact
+            :page="commandPage"
+            :page-size="commandPageSize"
+            :total="filteredCommands.length"
+            @change="commandPage = $event"
+            @page-size-change="commandPageSize = $event"
+          />
+        </section>
+      </div>
     </div>
-
-    <section class="card tools-danger-panel top-gap">
-      <div class="card-head">
-        <div><b>插槽硬件复位控制</b><small>由 ESP32-C3 独立控制单槽电源，不影响同桥另一路模组</small></div>
-        <span class="status danger">高风险操作</span>
-      </div>
-      <div class="tools-danger-actions">
-        <div>
-          <b>切换飞行模式（CFUN 0/1）</b>
-          <span>强制断开并重新搜索注册蜂窝基站。</span>
-          <button
-            class="btn"
-            type="button"
-            :disabled="!canDispatch"
-            @click="confirmDanger('modem_airplane_toggle', '切换模组飞行模式', '确认切换当前插槽飞行模式吗？正在进行的网络连接将短暂中断。')"
-          >
-            切换飞行模式
-          </button>
-        </div>
-        <div>
-          <b>模组硬重启（EN 引脚断电）</b>
-          <span>物理拉低当前插槽 EN 引脚断电重启模组。</span>
-          <button
-            class="btn ghost-danger"
-            type="button"
-            :disabled="!canDispatch"
-            @click="confirmDanger('modem_hardreset', '硬重启蜂窝模组', '确认拉低 EN 引脚断电重启当前插槽模组吗？')"
-          >
-            硬重启模组
-          </button>
-        </div>
-        <div>
-          <b>槽位独立电源开关（保持关机意图）</b>
-          <span>手动关断后 EN/TX 归零，服务重连、后台自愈或 J1 断复电均不会自动拉起，直至手动点击上电开机。</span>
-          <div class="toolbar">
-            <button
-              v-if="!selectedDevice?.adminDisabled && !offline"
-              class="btn ghost-danger"
-              type="button"
-              :disabled="!selectedDevice"
-              @click="confirmDanger('modem_poweroff', '手动关闭当前槽位', '确认将该槽位 EN 与 TX 拉低关机吗？关闭后不会自动恢复，可随时点击「上电开机」唤醒。')"
-            >
-              槽位关机断电
-            </button>
-            <button
-              v-else
-              class="btn primary"
-              type="button"
-              :disabled="!selectedDevice"
-              @click="emit('runCommand', 'modem_poweron')"
-            >
-              槽位上电开机
-            </button>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="card tools-history top-gap">
-      <div class="card-head">
-        <div><b>该插槽命令历史</b><small>共 {{ deviceCommands.length }} 条记录</small></div>
-        <div class="toolbar">
-          <span v-if="failureCount" class="status danger">{{ failureCount }} 条失败</span>
-          <select v-model="commandFilter" class="select">
-            <option value="all">全部状态</option>
-            <option value="pending">执行中</option>
-            <option value="success">成功</option>
-            <option value="failed">失败</option>
-          </select>
-        </div>
-      </div>
-      <div v-if="filteredCommands.length" class="tools-command-list">
-        <article
-          v-for="command in pagedCommands"
-          :key="command.id"
-          :class="['tools-command-row', { selected: activeCommand?.id === command.id }]"
-          @click="activeCommandId = command.id"
-        >
-          <div class="tools-command-meta">
-            <time>{{ formatTime(command.createdAt) }}</time>
-            <span :class="['status', statusClass(command.status)]">{{ statusLabel(command.status) }}</span>
-          </div>
-          <div class="tools-command-main">
-            <b>{{ commandLabel(command.type) }}</b>
-            <small class="mono">{{ formatPayload(command) }}</small>
-            <pre v-if="command.result">{{ command.result }}</pre>
-          </div>
-          <button class="btn small" type="button" @click.stop="copyCommand(command)">
-            {{ copiedId === command.id ? '已复制' : '复制' }}
-          </button>
-        </article>
-      </div>
-      <div v-else class="empty"><b>暂无匹配的命令记录</b><small>下发诊断指令后将自动记录在此处。</small></div>
-      <PaginationBar
-        v-if="filteredCommands.length > commandPageSize"
-        :page="commandPage"
-        :page-size="commandPageSize"
-        :total="filteredCommands.length"
-        @change="commandPage = $event"
-        @page-size-change="commandPageSize = $event"
-      />
-    </section>
   </section>
 </template>

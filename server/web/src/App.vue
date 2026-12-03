@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, UnauthorizedError } from './api'
 import AppShell from './components/AppShell.vue'
 import ComposeSmsDrawer from './components/ComposeSmsDrawer.vue'
@@ -31,6 +31,8 @@ import type {
   RoutingRule,
   SMSList,
   SMSMessage,
+  SmsDraft,
+  TroubleshootingContext,
   USSDResponse,
   VoWiFiConfig,
   VoWiFiOverview,
@@ -38,7 +40,7 @@ import type {
   WsEventEnvelope
 } from './types'
 import { BrowserCallAudio, type AudioBridgeStatus } from './utils/callAudio'
-import { primaryNavPage, sanitizeCsvCell, sortDevices, VALID_PAGES } from './utils/ui'
+import { formatDeviceSlotLabel, primaryNavPage, sanitizeCsvCell, sortDevices, VALID_PAGES } from './utils/ui'
 
 const DevicesPage = defineAsyncComponent(() => import('./pages/DevicesPage.vue'))
 const DialerPage = defineAsyncComponent(() => import('./pages/DialerPage.vue'))
@@ -115,6 +117,21 @@ const smsCategoryFilter = ref('all')
 const smsPage = ref(1)
 const smsPageSize = ref(10)
 const selectedSmsId = ref('')
+// Session-scoped SMS quick-reply drafts keyed by (deviceId::sender), surviving top-level page switches and cleared on logout
+const smsDrafts = reactive<Record<string, SmsDraft>>({})
+
+function clearSessionDrafts() {
+  for (const key of Object.keys(smsDrafts)) {
+    delete smsDrafts[key]
+  }
+  sendForm.value.phone = ''
+  sendForm.value.body = ''
+  sendResult.value = null
+  lastDispatchedCommandId.value = ''
+  logsFocusContext.value = null
+  auditFocusContext.value = null
+  auditQuery.value = ''
+}
 
 const sendForm = ref({ deviceId: '', phone: '', body: '' })
 const sendSubmitting = ref(false)
@@ -143,6 +160,12 @@ const toolDeviceId = ref('')
 const toolATCommand = ref('AT+CSQ')
 const toolResult = ref('')
 const activeToolCommandId = ref('')
+const lastDispatchedCommandId = ref('')
+const logsDeviceId = ref('')
+const logsFollowGlobalSlot = ref(true)
+const logsFocusContext = ref<TroubleshootingContext | null>(null)
+const auditQuery = ref('')
+const auditFocusContext = ref<TroubleshootingContext | null>(null)
 
 const showEsimSubscriptionDialog = ref(false)
 const subscriptionDialogDeviceId = ref('')
@@ -856,6 +879,9 @@ watch(selectedDeviceId, (deviceId) => {
   if (deviceId) {
     toolDeviceId.value = deviceId
     sendForm.value.deviceId = deviceId
+    if (logsFollowGlobalSlot.value) {
+      logsDeviceId.value = deviceId
+    }
   }
 })
 
@@ -979,12 +1005,13 @@ async function createSendTask() {
   }
 }
 
-async function quickSendSms(deviceId: string, phone: string, body: string) {
+async function quickSendSms(deviceId: string, phone: string, body: string, onSuccess?: () => void) {
   if (quickReplySubmitting.value) return
   quickReplySubmitting.value = true
   try {
     const res = await api.post<CommandResult>('/api/admin/outbound-sms', { deviceId, phone, body })
     sendResult.value = res
+    onSuccess?.()
     toastSuccess(`快捷回复已提交发送队列（${res.commandId}）`)
   } catch (err) {
     toastError(err instanceof Error ? err.message : '回复短信失败')
@@ -1001,14 +1028,94 @@ async function createDeviceCommand(payload: CreateDeviceCommandRequest, successM
   return command
 }
 
-async function runDiagnosticCommand(type: string, payload: Record<string, unknown> = {}) {
+function diagnosticCommandTitle(type: string): string {
+  const labels: Record<string, string> = {
+    send_sms: '发送短信',
+    at_command: 'AT 指令',
+    query_signal: '查询信号',
+    query_sim: '查询 SIM / SMSC',
+    query_network: '查询网络',
+    query_status: '全量状态刷新',
+    ping: '网络 Ping',
+    data_keepalive: '流量 Ping 保活',
+    modem_airplane_toggle: '切换飞行模式',
+    modem_hardreset: '模组硬重启',
+    modem_poweroff: '槽位关机断电',
+    modem_poweron: '槽位上电开机',
+    esim_enable_profile: '启用 eSIM Profile',
+    esim_disable_profile: '停用 eSIM Profile',
+    esim_delete_profile: '删除 eSIM Profile',
+    esim_refresh_profiles: '刷新 eSIM Profile'
+  }
+  return labels[type] || type.replaceAll('_', ' ')
+}
+
+function buildCommandContext(command: DeviceCommand): TroubleshootingContext {
+  const dev = devices.value.find((d) => d.id === command.deviceId) || null
+  return {
+    commandId: command.id,
+    deviceId: command.deviceId,
+    deviceLabel: formatDeviceSlotLabel(dev, command.deviceId, command.deviceId),
+    commandLabel: diagnosticCommandTitle(command.type),
+    status: command.status,
+    createdAt: command.createdAt
+  }
+}
+
+async function runDiagnosticCommand(type: string, payload: Record<string, unknown> = {}, explicitDeviceId?: string) {
   toolResult.value = ''
   try {
-    const command = await createDeviceCommand({ deviceId: toolDeviceId.value, type, payload }, '已下发诊断指令')
+    const targetDeviceId = explicitDeviceId || selectedDeviceId.value || toolDeviceId.value
+    const command = await createDeviceCommand({ deviceId: targetDeviceId, type, payload }, '已下发诊断指令')
     activeToolCommandId.value = command.id
+    lastDispatchedCommandId.value = command.id
   } catch (err) {
     toastError(err instanceof Error ? err.message : '创建诊断指令失败')
   }
+}
+
+function inspectCommandLogs(command: DeviceCommand) {
+  const ctx = buildCommandContext(command)
+  selectedDeviceId.value = command.deviceId
+  logsFollowGlobalSlot.value = true
+  logsDeviceId.value = command.deviceId
+  logsFocusContext.value = ctx
+  page.value = 'logs'
+}
+
+function inspectCommandAudit(command: DeviceCommand) {
+  const ctx = buildCommandContext(command)
+  selectedDeviceId.value = command.deviceId
+  auditQuery.value = command.id
+  auditFocusContext.value = ctx
+  page.value = 'audit'
+}
+
+function inspectLogsFromContext(ctx: TroubleshootingContext) {
+  selectedDeviceId.value = ctx.deviceId
+  logsFollowGlobalSlot.value = true
+  logsDeviceId.value = ctx.deviceId
+  logsFocusContext.value = ctx
+  page.value = 'logs'
+}
+
+function inspectAuditFromContext(ctx: TroubleshootingContext) {
+  selectedDeviceId.value = ctx.deviceId
+  auditQuery.value = ctx.commandId
+  auditFocusContext.value = ctx
+  page.value = 'audit'
+}
+
+function returnToDiagnosticCommand(ctx: TroubleshootingContext) {
+  selectedDeviceId.value = ctx.deviceId
+  toolDeviceId.value = ctx.deviceId
+  activeToolCommandId.value = ctx.commandId
+  page.value = 'tools'
+}
+
+function onLogsManualScopeChange(nextDeviceId: string) {
+  logsDeviceId.value = nextDeviceId
+  logsFollowGlobalSlot.value = Boolean(nextDeviceId && nextDeviceId === selectedDeviceId.value)
 }
 
 async function createProfileCommand(profile: EsimProfile, type: string) {
@@ -1235,19 +1342,24 @@ async function submitAdminLogin() {
   }
 }
 
+function endAdminSession() {
+  clearSessionDrafts()
+  showComposeDrawer.value = false
+  disconnectWs()
+  showLoginModal.value = true
+}
+
 async function handleLogout() {
   try {
     await api.logout()
   } catch {
     // ignore
   }
-  disconnectWs()
-  showLoginModal.value = true
+  endAdminSession()
 }
 
 function onUnauthorized() {
-  disconnectWs()
-  showLoginModal.value = true
+  endAdminSession()
 }
 
 let fromHashChange = false
@@ -1346,38 +1458,36 @@ onBeforeUnmount(() => {
     :unread-failure-count="dashboard?.deliveryFailures || 0"
     :ws-connected="wsConnected"
     :auth-required="authRequired"
+    :full-bleed="page === 'sms'"
     @refresh="loadAll({ background: false })"
     @global-search="runGlobalSearch"
     @open-compose="openComposeDrawer()"
     @logout="handleLogout"
   >
-    <!-- Unified Sub-Workspace Segmented Navigation for eSIM & Ops Hubs -->
-    <div v-if="activePrimaryWorkspace === 'esim'" class="workspace-subnav" role="tablist" aria-label="eSIM 与保号视图切换">
-      <button :class="['subnav-tab', { active: page === 'esim' }]" type="button" @click="page = 'esim'">
-        切卡与下载
-      </button>
-      <button :class="['subnav-tab', { active: page === 'esim-profiles' }]" type="button" @click="page = 'esim-profiles'">
-        号码与 SMSC 台账 ({{ profiles.length }})
-      </button>
-      <button :class="['subnav-tab', { active: page === 'esim-subscriptions' }]" type="button" @click="page = 'esim-subscriptions'">
-        订阅保活与月历 ({{ esimSubscriptions.length }})
-      </button>
-    </div>
-
-    <div v-else-if="activePrimaryWorkspace === 'tools'" class="workspace-subnav" role="tablist" aria-label="诊断与审计视图切换">
-      <button :class="['subnav-tab', { active: page === 'tools' }]" type="button" @click="page = 'tools'">
-        AT 与硬件诊断
-      </button>
-      <button :class="['subnav-tab', { active: page === 'logs' }]" type="button" @click="page = 'logs'">
-        实时运行日志 ({{ logs.length }})
-      </button>
-      <button :class="['subnav-tab', { active: page === 'audit' }]" type="button" @click="page = 'audit'">
-        安全操作审计 ({{ audit.length }})
-      </button>
-      <button :class="['subnav-tab', { active: page === 'backup' }]" type="button" @click="page = 'backup'">
-        数据备份与迁移
-      </button>
-    </div>
+    <template v-if="activePrimaryWorkspace === 'esim' || activePrimaryWorkspace === 'tools'" #subnav>
+      <div v-if="activePrimaryWorkspace === 'esim'" class="topbar-seg" role="tablist" aria-label="eSIM 与保号视图切换">
+        <button :class="['topbar-seg-tab', { active: page === 'esim' }]" type="button" @click="page = 'esim'">
+          切卡与下载
+        </button>
+        <button :class="['topbar-seg-tab', { active: page === 'esim-profiles' }]" type="button" @click="page = 'esim-profiles'">
+          号码台账 ({{ profiles.length }})
+        </button>
+        <button :class="['topbar-seg-tab', { active: page === 'esim-subscriptions' }]" type="button" @click="page = 'esim-subscriptions'">
+          保活月历 ({{ esimSubscriptions.length }})
+        </button>
+      </div>
+      <div v-else-if="activePrimaryWorkspace === 'tools'" class="topbar-seg" role="tablist" aria-label="诊断与审计视图切换">
+        <button :class="['topbar-seg-tab', { active: page === 'tools' }]" type="button" @click="page = 'tools'">
+          设备诊断
+        </button>
+        <button :class="['topbar-seg-tab', { active: page === 'logs' }]" type="button" @click="page = 'logs'">
+          运行日志 ({{ logs.length }})
+        </button>
+        <button :class="['topbar-seg-tab', { active: page === 'audit' }]" type="button" @click="page = 'audit'">
+          操作审计 ({{ audit.length }})
+        </button>
+      </div>
+    </template>
 
     <div v-if="error" class="alert danger" style="display: flex; align-items: center; justify-content: space-between; gap: 12px">
       <span>{{ error }}</span>
@@ -1446,6 +1556,7 @@ onBeforeUnmount(() => {
       v-model:selected-sms-id="selectedSmsId"
       :sms="sms"
       :devices="devices"
+      :drafts="smsDrafts"
       :deleting-id="smsDeletingId"
       :quick-sending="quickReplySubmitting"
       @search="searchSms"
@@ -1515,19 +1626,44 @@ onBeforeUnmount(() => {
 
     <ToolsPage
       v-else-if="page === 'tools'"
-      v-model:device-id="toolDeviceId"
+      v-model:device-id="selectedDeviceId"
       v-model:at-command="toolATCommand"
       v-model:active-command-id="activeToolCommandId"
       :devices="devices"
       :commands="commands"
       :result="toolResult"
+      :last-dispatched-command-id="lastDispatchedCommandId"
       @run-command="runDiagnosticCommand"
       @refresh="loadAll({ background: false })"
+      @inspect-logs="inspectCommandLogs"
+      @inspect-audit="inspectCommandAudit"
     />
 
-    <LogsPage v-else-if="page === 'logs'" :logs="logs" :devices="devices" @clear="logs = []" />
+    <LogsPage
+      v-else-if="page === 'logs'"
+      v-model:device-id="logsDeviceId"
+      :logs="logs"
+      :devices="devices"
+      :selected-device-id="selectedDeviceId"
+      :focus-context="logsFocusContext"
+      @clear="logs = []"
+      @scope-change="onLogsManualScopeChange"
+      @clear-context="logsFocusContext = null"
+      @return-to-command="returnToDiagnosticCommand"
+      @inspect-audit="inspectAuditFromContext"
+    />
 
-    <AuditPage v-else-if="page === 'audit'" :audit="audit" :commands="commands" />
+    <AuditPage
+      v-else-if="page === 'audit'"
+      v-model:query="auditQuery"
+      :audit="audit"
+      :commands="commands"
+      :devices="devices"
+      :focus-context="auditFocusContext"
+      @clear-context="auditFocusContext = null"
+      @return-to-command="returnToDiagnosticCommand"
+      @inspect-logs="inspectLogsFromContext"
+    />
 
     <BackupPage v-else-if="page === 'backup'" @restored="onBackupRestored" />
 

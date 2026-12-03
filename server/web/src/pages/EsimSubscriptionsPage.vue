@@ -22,26 +22,19 @@ const emit = defineEmits<{
 
 <template>
   <section class="page subscriptions-page">
-    <div class="page-head">
-      <div>
-        <h1>订阅保活与排期月历</h1>
-        <p>配置周期性充值提醒或自动切卡发短信保活（到期自动切至目标卡 → 发保活短信 → 切回原卡）。</p>
-      </div>
-      <div v-if="subscriptions.length > 0" class="toolbar">
-        <button class="btn" type="button" @click="emit('navigate', 'routes')">配置提醒渠道</button>
-        <button class="btn primary" type="button" @click="emit('openCreate')">
-          <AppIcon name="plus" :size="15" />
-          <span>新增保活策略</span>
-        </button>
-      </div>
-    </div>
-
-    <!-- Strategy Cards / List -->
+    <!-- Strategy Cards / List (Single clean header with actions) -->
     <div v-if="subscriptions.length > 0" class="card">
       <div class="card-head">
         <b>已配置的保活与提醒策略（{{ subscriptions.length }}）</b>
+        <div class="toolbar">
+          <button class="btn small" type="button" @click="emit('navigate', 'routes')">通知渠道</button>
+          <button class="btn small primary" type="button" @click="emit('openCreate')">
+            <AppIcon name="plus" :size="14" />
+            <span>新增策略</span>
+          </button>
+        </div>
       </div>
-      <div class="table-scroll">
+      <div class="table-scroll hide-tablet">
         <table>
           <thead>
             <tr>
@@ -57,7 +50,7 @@ const emit = defineEmits<{
           </thead>
           <tbody>
             <tr v-for="sub in subscriptions" :key="sub.id">
-              <td>
+              <td class="nowrap">
                 <b>{{ shortDeviceName(sub.deviceName, 18) }}</b>
                 <small>{{ sub.country || '地区未填' }}</small>
               </td>
@@ -100,6 +93,50 @@ const emit = defineEmits<{
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <!-- Tablet / Mobile Card View (<1200px) -->
+      <div class="ledger-mobile-cards show-tablet">
+        <article v-for="sub in subscriptions" :key="`m-${sub.id}`" class="ledger-mobile-card">
+          <div class="feed-row-top">
+            <div style="min-width: 0">
+              <div class="toolbar" style="gap: 6px">
+                <b>{{ sub.profileName }}</b>
+                <span :class="['status', sub.type === 'recharge' ? 'warn' : (sub.type === 'data_keepalive' ? 'ok' : 'info')]">
+                  {{ sub.type === 'recharge' ? '充值提醒' : (sub.type === 'data_keepalive' ? '流量保活' : '短信保活') }}
+                </span>
+              </div>
+              <small class="mono">{{ sub.iccid }}</small>
+            </div>
+            <label class="ui-switch" :title="sub.enabled ? '点击暂停' : '点击启用'">
+              <input
+                type="checkbox"
+                :checked="sub.enabled"
+                :disabled="togglingId === sub.id"
+                @change="emit('toggle', sub)"
+              />
+              <span class="ui-switch-track"></span>
+            </label>
+          </div>
+          <div class="ledger-mobile-meta">
+            <span>终端：{{ shortDeviceName(sub.deviceName, 18) }}</span>
+            <span>周期：每 {{ sub.intervalDays }} 天</span>
+            <span>下次：{{ formatTime(sub.nextRunAt) }}</span>
+            <span>渠道：{{ (sub.targetIds || []).map((id) => channels.find((target) => target.id === id)?.name || id).join('、') || '全部启用渠道' }}</span>
+          </div>
+          <div class="sub-mobile-param mono">
+            <template v-if="sub.type === 'recharge'">金额/套餐：{{ sub.rechargeAmount || '-' }}</template>
+            <template v-else-if="sub.type === 'data_keepalive'">Ping {{ sub.keepaliveNumber || '1.1.1.1' }} · 约 {{ sub.keepaliveMessage || '60KB' }}</template>
+            <template v-else>发往 {{ sub.keepaliveNumber || '-' }} · {{ sub.keepaliveMessage || '-' }}</template>
+          </div>
+          <small v-if="sub.note" class="muted">备注：{{ sub.note }}</small>
+          <div class="toolbar" style="justify-content: flex-end">
+            <button class="btn small primary" type="button" @click="emit('edit', sub)">编辑策略</button>
+            <button class="btn small ghost-danger" type="button" :disabled="deletingId === sub.id" @click="emit('delete', sub)">
+              {{ deletingId === sub.id ? '删除中' : '删除' }}
+            </button>
+          </div>
+        </article>
       </div>
     </div>
 

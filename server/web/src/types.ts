@@ -75,6 +75,20 @@ export interface SMSList {
   earliestAt: string
 }
 
+export interface SmsDraft {
+  phone: string
+  body: string
+}
+
+export interface TroubleshootingContext {
+  commandId: string
+  deviceId: string
+  deviceLabel: string
+  commandLabel: string
+  status: string
+  createdAt: string
+}
+
 export interface Dashboard {
   onlineDevices: number
   totalDevices: number
