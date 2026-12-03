@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, watch } from 'vue'
 import type { AppriseTarget, Device, EsimProfile, EsimSubscription } from '../types'
-import { formatDeviceOption, sortDevices } from '../utils/ui'
+import { sortDevices, toDeviceSelectOptions } from '../utils/ui'
 import AppIcon from './AppIcon.vue'
+import UiSelect, { type UiSelectOption } from './UiSelect.vue'
 
 export interface SubscriptionFormState {
   profileId: string
@@ -85,6 +86,26 @@ watch(
     }
   }
 )
+const deviceSelectOptions = computed(() => toDeviceSelectOptions(props.devices))
+const profileSelectOptions = computed<UiSelectOption[]>(() =>
+  selectableProfiles.value.length === 0
+    ? [{ value: '', label: '该终端无未配置保号的 Profile', disabled: true }]
+    : selectableProfiles.value.map((profile) => ({
+        value: profile.id,
+        label: profileOptionLabel(profile),
+        sub: profile.iccid
+      }))
+)
+const subscriptionTypeOptions: UiSelectOption[] = [
+  { value: 'data_keepalive', label: '流量 Ping 保活（极省推荐）' },
+  { value: 'sms_keepalive', label: '自动短信保活' },
+  { value: 'recharge', label: '充值提醒' }
+]
+const keepaliveDataOptions: UiSelectOption[] = [
+  { value: '60KB', label: '稳妥扣费档 (~60 KB)', sub: 'giffgaff 约扣 1p/£0.01' },
+  { value: '15KB', label: '轻量探测档 (~15 KB)', sub: '按 1KB 起算运营商' },
+  { value: '1KB', label: '极小单包档 (~1 KB)', sub: '2 次 256B Ping' }
+]
 </script>
 
 <template>
@@ -106,27 +127,26 @@ watch(
         <div class="form-grid-2">
           <div class="form-section">
             <label>所属终端</label>
-            <select
-              class="field"
-              :value="deviceId"
+            <UiSelect
+              :model-value="deviceId"
+              :options="deviceSelectOptions"
               :disabled="!!editingId"
-              required
-              @change="emit('selectDevice', ($event.target as HTMLSelectElement).value)"
-            >
-              <option v-for="device in sortedDevices" :key="device.id" :value="device.id">
-                {{ formatDeviceOption(device) }}
-              </option>
-            </select>
+              block
+              aria-label="选择所属终端"
+              @update:model-value="emit('selectDevice', String($event))"
+            />
           </div>
 
           <div class="form-section">
             <label>目标 Profile</label>
-            <select v-model="form.profileId" class="field" :disabled="!!editingId" required>
-              <option v-if="selectableProfiles.length === 0" value="" disabled>该终端无未配置保号的 Profile</option>
-              <option v-for="profile in selectableProfiles" :key="profile.id" :value="profile.id">
-                {{ profileOptionLabel(profile) }}
-              </option>
-            </select>
+            <UiSelect
+              v-model="form.profileId"
+              :options="profileSelectOptions"
+              :disabled="!!editingId"
+              placeholder="请选择 Profile"
+              block
+              aria-label="选择目标 Profile"
+            />
           </div>
         </div>
 
@@ -139,11 +159,13 @@ watch(
         <div class="form-grid-3">
           <div class="form-section">
             <label>策略类型</label>
-            <select v-model="form.type" class="field">
-              <option value="data_keepalive">流量 Ping 保活（极省推荐）</option>
-              <option value="sms_keepalive">自动短信保活</option>
-              <option value="recharge">充值提醒</option>
-            </select>
+            <UiSelect
+              :model-value="form.type"
+              :options="subscriptionTypeOptions"
+              block
+              aria-label="选择策略类型"
+              @update:model-value="form.type = $event as SubscriptionFormState['type']"
+            />
           </div>
           <div class="form-section">
             <label>执行周期（天）</label>
@@ -166,11 +188,12 @@ watch(
           </div>
           <div class="form-section">
             <label>定量流量档位（模组零后台防跑流）</label>
-            <select v-model="form.keepaliveMessage" class="field">
-              <option value="60KB">稳妥扣费档 (~60 KB · giffgaff 约扣 1p/£0.01)</option>
-              <option value="15KB">轻量探测档 (~15 KB · 按 1KB 起算运营商)</option>
-              <option value="1KB">极小单包档 (~1 KB · 2 次 256B Ping)</option>
-            </select>
+            <UiSelect
+              v-model="form.keepaliveMessage"
+              :options="keepaliveDataOptions"
+              block
+              aria-label="选择定量流量档位"
+            />
           </div>
         </div>
         <div v-else class="form-grid-2">

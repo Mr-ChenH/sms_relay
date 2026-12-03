@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import PaginationBar from '../components/PaginationBar.vue'
+import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
 import { useToast } from '../composables/useToast'
 import type { AuditLog, Device, DeviceCommand, TroubleshootingContext } from '../types'
 import { copyText, displayDeviceName, formatDeviceSlotLabel, formatFullTime, sanitizeCsvCell, shortDeviceName, statusClass } from '../utils/ui'
@@ -50,6 +51,27 @@ const deviceNames = computed(() =>
 const activeScopeLabel = computed(() =>
   deviceFilter.value === 'all' ? '全部终端' : shortDeviceName(deviceFilter.value, 22)
 )
+
+const actionGroupOptions: UiSelectOption[] = [
+  { value: 'all', label: '全部模块' },
+  { value: 'sms', label: '短信收发' },
+  { value: 'esim', label: 'eSIM 与保号' },
+  { value: 'distribution', label: '消息分发' },
+  { value: 'device', label: '终端与通信' },
+  { value: 'system', label: '系统运维' }
+]
+
+const deviceFilterOptions = computed<UiSelectOption[]>(() => [
+  { value: 'all', label: '全部终端' },
+  ...deviceNames.value.map((name) => ({ value: name, label: shortDeviceName(name, 20) }))
+])
+
+const resultFilterOptions: UiSelectOption[] = [
+  { value: 'all', label: '全部状态' },
+  { value: 'success', label: '成功', dot: 'ok' },
+  { value: 'pending', label: '排队 / 执行中', dot: 'warn' },
+  { value: 'failed', label: '失败或超时', dot: 'danger' }
+]
 
 function cleanParameterSummary(raw?: string): string {
   if (!raw) return '无附加参数'
@@ -314,24 +336,9 @@ function exportAudit() {
     <!-- Single Compact Filter & Scope Bar -->
     <div :class="['card audit-filter-bar', { 'top-gap': Boolean(focusContext) }]">
       <input v-model="query" class="field audit-search" placeholder="搜索命令 ID、动作、终端、参数或结果..." />
-      <select v-model="actionGroup" class="select select-compact">
-        <option value="all">全部模块</option>
-        <option value="sms">短信收发</option>
-        <option value="esim">eSIM 与保号</option>
-        <option value="distribution">消息分发</option>
-        <option value="device">终端与通信</option>
-        <option value="system">系统运维</option>
-      </select>
-      <select v-model="deviceFilter" class="select select-compact">
-        <option value="all">全部终端</option>
-        <option v-for="name in deviceNames" :key="name" :value="name">{{ shortDeviceName(name, 20) }}</option>
-      </select>
-      <select v-model="result" class="select select-compact">
-        <option value="all">全部状态</option>
-        <option value="success">成功</option>
-        <option value="pending">排队 / 执行中</option>
-        <option value="failed">失败或超时</option>
-      </select>
+      <UiSelect v-model="actionGroup" :options="actionGroupOptions" size="sm" aria-label="按模块筛选审计" />
+      <UiSelect v-model="deviceFilter" :options="deviceFilterOptions" size="sm" :min-menu-width="190" aria-label="按终端筛选审计" />
+      <UiSelect v-model="result" :options="resultFilterOptions" size="sm" aria-label="按状态筛选审计" />
       <button v-if="query || deviceFilter !== 'all' || result !== 'all' || actionGroup !== 'all'" class="btn small" type="button" @click="clearFilters">
         重置
       </button>

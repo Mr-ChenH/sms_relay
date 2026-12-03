@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
+import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
 import type { Device, EsimProfile, EsimSubscription } from '../types'
-import { formatTime, shortDeviceName, sortDevices, statusClass } from '../utils/ui'
+import { formatTime, shortDeviceName, sortDevices, statusClass, toDeviceSelectOptions } from '../utils/ui'
 
 const props = defineProps<{
   profiles: EsimProfile[]
@@ -27,6 +28,10 @@ const editingId = ref('')
 const drafts = reactive<Record<string, { country: string; phoneNumber: string; smsc: string }>>({})
 
 const sortedDevices = computed(() => sortDevices(props.devices))
+const deviceFilterOptions = computed<UiSelectOption[]>(() => [
+  { value: 'all', label: '全部所属终端' },
+  ...toDeviceSelectOptions(props.devices)
+])
 
 watch(
   () => props.initialQuery,
@@ -197,12 +202,14 @@ function profileLabel(profile: EsimProfile) {
       </div>
 
       <div class="inbox-search-row">
-        <select v-model="deviceId" class="select inbox-device-select">
-          <option value="all">全部所属终端</option>
-          <option v-for="device in sortedDevices" :key="device.id" :value="device.id">
-            {{ shortDeviceName(device.name, 22) }}
-          </option>
-        </select>
+        <UiSelect
+          v-model="deviceId"
+          :options="deviceFilterOptions"
+          size="sm"
+          :min-menu-width="220"
+          aria-label="按所属终端筛选 Profile"
+          trigger-class="inbox-device-select"
+        />
 
         <input
           v-model="query"

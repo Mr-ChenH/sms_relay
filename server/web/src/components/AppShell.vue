@@ -2,8 +2,9 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useTheme } from '../composables/useTheme'
 import type { Device, Page } from '../types'
-import { formatDeviceOption, mobileBottomNavItems, navItems, primaryNavPage, shortDeviceName, sortDevices } from '../utils/ui'
+import { mobileBottomNavItems, navItems, primaryNavPage, shortDeviceName, sortDevices, toDeviceSelectOptions } from '../utils/ui'
 import AppIcon from './AppIcon.vue'
+import UiSelect from './UiSelect.vue'
 
 const page = defineModel<Page>('page', { required: true })
 const globalSearch = defineModel<string>('globalSearch', { required: true })
@@ -37,6 +38,7 @@ const searchInputRef = ref<HTMLInputElement | null>(null)
 let previousFocusEl: HTMLElement | null = null
 
 const sortedDevices = computed(() => sortDevices(props.devices))
+const deviceSelectOptions = computed(() => toDeviceSelectOptions(props.devices))
 const activePrimaryPage = computed(() => primaryNavPage(page.value))
 const onlineCount = computed(() => props.devices.filter((d) => d.status === 'online').length)
 const vowifiReadyCount = computed(() => props.devices.filter((d) => d.vowifiStatus === 'registered').length)
@@ -246,11 +248,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeyDown))
       <!-- Mobile-only terminal switcher inside drawer -->
       <div v-if="sortedDevices.length > 0" class="drawer-device-box">
         <label>当前操作终端</label>
-        <select v-model="selectedDeviceId" class="field drawer-device-select">
-          <option v-for="device in sortedDevices" :key="device.id" :value="device.id">
-            {{ formatDeviceOption(device) }}
-          </option>
-        </select>
+        <UiSelect
+          v-model="selectedDeviceId"
+          :options="deviceSelectOptions"
+          size="sm"
+          block
+          menu-header="切换默认操作终端"
+          aria-label="切换全局默认操作终端"
+        />
       </div>
 
       <div class="sidebar-footer" :title="onlineCount > 0 ? `${onlineCount} 路模组在线` : '暂无在线模组'">
@@ -279,27 +284,33 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeyDown))
         <b class="topbar-mobile-title">{{ currentNav?.shortLabel || 'SMS Hub' }}</b>
 
         <div class="topbar-right">
-          <div v-if="sortedDevices.length > 0" class="topbar-device-picker" title="点击切换全局默认操作终端">
-            <span :class="['picker-status-dot', selectedDevice?.status === 'online' ? 'is-online' : 'is-offline']"></span>
-            <span class="topbar-picker-value">
-              {{ selectedDevice ? shortDeviceName(selectedDevice.name, 14) : '选择终端' }}
-            </span>
-            <span
-              v-if="selectedDevice?.status === 'online' && signalBars(selectedDevice.cellularRssi) > 0"
-              class="topbar-picker-telemetry hide-tablet"
-            >
-              <span :class="['signal-meter', signalTone(selectedDevice.cellularRssi)]" aria-hidden="true">
-                <i v-for="n in 4" :key="n" :class="{ lit: n <= signalBars(selectedDevice.cellularRssi) }"></i>
+          <UiSelect
+            v-if="sortedDevices.length > 0"
+            v-model="selectedDeviceId"
+            :options="deviceSelectOptions"
+            align="right"
+            :min-menu-width="290"
+            menu-header="切换全局默认操作终端"
+            aria-label="切换全局默认操作终端"
+            trigger-class="topbar-device-picker"
+          >
+            <template #trigger="{ open: pickerOpen }">
+              <span :class="['picker-status-dot', selectedDevice?.status === 'online' ? 'is-online' : 'is-offline']"></span>
+              <span class="topbar-picker-value">
+                {{ selectedDevice ? shortDeviceName(selectedDevice.name, 14) : '选择终端' }}
               </span>
-              <span class="mono">{{ selectedDevice.cellularRssi }}dBm</span>
-            </span>
-            <span class="topbar-picker-caret" aria-hidden="true">▾</span>
-            <select v-model="selectedDeviceId" class="topbar-select-overlay" aria-label="切换全局默认操作终端">
-              <option v-for="device in sortedDevices" :key="device.id" :value="device.id">
-                {{ formatDeviceOption(device) }}
-              </option>
-            </select>
-          </div>
+              <span
+                v-if="selectedDevice?.status === 'online' && signalBars(selectedDevice.cellularRssi) > 0"
+                class="topbar-picker-telemetry hide-tablet"
+              >
+                <span :class="['signal-meter', signalTone(selectedDevice.cellularRssi)]" aria-hidden="true">
+                  <i v-for="n in 4" :key="n" :class="{ lit: n <= signalBars(selectedDevice.cellularRssi) }"></i>
+                </span>
+                <span class="mono">{{ selectedDevice.cellularRssi }}dBm</span>
+              </span>
+              <AppIcon name="chevron-down" :size="13" :class="['topbar-picker-chevron', { 'is-open': pickerOpen }]" />
+            </template>
+          </UiSelect>
 
           <button
             class="icon-btn topbar-cmd-btn"

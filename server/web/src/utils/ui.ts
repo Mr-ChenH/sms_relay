@@ -129,6 +129,35 @@ export function shortSlotTitle(device?: Device | null, fallbackName?: string, fa
   return withSlot.length <= 22 ? withSlot : `${withSlot.slice(0, 21)}…`
 }
 
+export interface DeviceSelectOptionItem {
+  value: string
+  label: string
+  sub?: string
+  meta?: string
+  dot: 'ok' | 'off'
+}
+
+export function toDeviceSelectOptions(devices: Device[]): DeviceSelectOptionItem[] {
+  return sortDevices(devices).map((dev) => {
+    const online = dev.status === 'online'
+    const port = dev.serialPort ? `${dev.serialPort}${dev.slot ? `#${dev.slot}` : ''}` : ''
+    const parts = [dev.phoneNumber || '', port].filter(Boolean)
+    const sub = parts.join(' · ') || dev.operator || dev.deviceId
+    const meta = online
+      ? dev.cellularRssi && dev.cellularRssi < 0
+        ? `${dev.cellularRssi}dBm`
+        : '在线'
+      : '离线'
+    return {
+      value: dev.id,
+      label: shortSlotTitle(dev),
+      sub,
+      meta,
+      dot: online ? 'ok' : 'off'
+    }
+  })
+}
+
 export async function copyText(value: string): Promise<boolean> {
   if (!value) return false
   if (navigator.clipboard && window.isSecureContext) {

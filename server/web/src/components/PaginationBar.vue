@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import UiSelect, { type UiSelectOption } from './UiSelect.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -35,6 +36,23 @@ const visiblePages = computed(() => {
   return Array.from({ length: end - start + 1 }, (_, index) => start + index)
 })
 
+const pageSizeSelectOptions = computed<UiSelectOption[]>(() => {
+  const uniqueSizes = Array.from(new Set([...props.pageSizeOptions, props.pageSize]))
+    .filter((n) => Number.isFinite(n) && n > 0)
+    .sort((a, b) => a - b)
+  return uniqueSizes.map((option) => ({
+    value: option,
+    label: props.compact ? `${option}/页` : `${option} 条/页`
+  }))
+})
+
+function onPageSizeSelected(nextValue: string | number) {
+  const value = Number(nextValue)
+  if (!Number.isNaN(value) && value > 0 && value !== props.pageSize) {
+    emit('pageSizeChange', value)
+  }
+}
+
 watch(
   () => props.page,
   (value) => {
@@ -55,10 +73,6 @@ function submitJump() {
   }
   goTo(value)
   jumpPage.value = String(Math.min(Math.max(1, value), totalPages.value))
-}
-
-function changePageSize(event: Event) {
-  emit('pageSizeChange', Number((event.target as HTMLSelectElement).value))
 }
 </script>
 
@@ -87,14 +101,18 @@ function changePageSize(event: Event) {
     </div>
 
     <div class="pagination-options">
-      <label v-if="showPageSize">
+      <div v-if="showPageSize" class="pagination-size-wrap">
         <span v-if="!compact">每页</span>
-        <select :value="pageSize" aria-label="每页显示条数" @change="changePageSize">
-          <option v-for="option in pageSizeOptions" :key="option" :value="option">
-            {{ compact ? `${option}/页` : option }}
-          </option>
-        </select>
-      </label>
+        <UiSelect
+          :model-value="pageSize"
+          :options="pageSizeSelectOptions"
+          size="xs"
+          align="right"
+          :min-menu-width="96"
+          aria-label="每页显示条数"
+          @update:model-value="onPageSizeSelected"
+        />
+      </div>
       <template v-if="!compact && totalPages > 1">
         <label class="pagination-jump">
           跳至

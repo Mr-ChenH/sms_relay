@@ -3,10 +3,11 @@ import { computed, ref, watch } from 'vue'
 import { api } from '../api'
 import AppIcon from '../components/AppIcon.vue'
 import PaginationBar from '../components/PaginationBar.vue'
+import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
 import { confirmDialog } from '../composables/useConfirm'
 import { useToast } from '../composables/useToast'
 import type { Device, LogEntry, TroubleshootingContext } from '../types'
-import { copyText, formatDeviceSlotLabel, formatFullTime, shortDeviceName, shortSlotTitle, sortDevices, statusClass } from '../utils/ui'
+import { copyText, formatDeviceSlotLabel, formatFullTime, shortDeviceName, shortSlotTitle, statusClass, toDeviceSelectOptions } from '../utils/ui'
 
 const props = defineProps<{
   logs: LogEntry[]
@@ -37,7 +38,10 @@ const copiedId = ref('')
 const clearing = ref(false)
 const timeWindowOnly = ref(false)
 
-const sortedDevices = computed(() => sortDevices(props.devices))
+const logDeviceOptions = computed<UiSelectOption[]>(() => [
+  { value: '', label: '全部终端来源' },
+  ...toDeviceSelectOptions(props.devices)
+])
 const deviceById = computed(() => {
   const map = new Map<string, Device>()
   for (const dev of props.devices) map.set(dev.id, dev)
@@ -289,12 +293,16 @@ function clearFilters() {
           <button :class="['pill-btn', { active: level === 'warn' }]" type="button" @click="level = 'warn'">警告</button>
           <button :class="['pill-btn', { active: level === 'error' }]" type="button" @click="level = 'error'">错误</button>
         </div>
-        <select :value="deviceId" class="select select-compact" aria-label="日志终端范围" @change="onManualScopeSelect(($event.target as HTMLSelectElement).value)">
-          <option value="">全部终端来源</option>
-          <option v-for="device in sortedDevices" :key="device.id" :value="device.id">
-            {{ formatDeviceSlotLabel(device) }}
-          </option>
-        </select>
+        <UiSelect
+          :model-value="deviceId"
+          :options="logDeviceOptions"
+          size="sm"
+          align="right"
+          :min-menu-width="240"
+          aria-label="日志终端范围"
+          trigger-class="logs-scope-select"
+          @update:model-value="onManualScopeSelect(String($event))"
+        />
         <button v-if="query || deviceId || level !== 'all' || timeWindowOnly" class="btn small" type="button" @click="clearFilters">重置</button>
       </div>
 

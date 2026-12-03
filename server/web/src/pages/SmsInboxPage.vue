@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import PaginationBar from '../components/PaginationBar.vue'
+import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
 import { useToast } from '../composables/useToast'
 import type { Device, SMSList, SMSMessage, SmsDraft } from '../types'
 import { estimateSmsSegments } from '../utils/smsEncoding'
@@ -13,7 +14,8 @@ import {
   localizedDeliveryLabel,
   shortDeviceName,
   sortDevices,
-  statusClass
+  statusClass,
+  toDeviceSelectOptions
 } from '../utils/ui'
 
 const query = defineModel<string>('query', { required: true })
@@ -46,6 +48,10 @@ const copiedKey = ref('')
 const mobileReaderOpen = ref(false)
 
 const sortedDevices = computed(() => sortDevices(props.devices))
+const deviceFilterOptions = computed<UiSelectOption[]>(() => [
+  { value: 'all', label: `全部终端 (${sortedDevices.value.length})` },
+  ...toDeviceSelectOptions(props.devices)
+])
 const deviceById = computed(() => {
   const map = new Map<string, Device>()
   for (const dev of props.devices) {
@@ -318,12 +324,15 @@ function submitQuickReply() {
           <button :class="['pill-btn', { active: categoryFilter === 'failed' }]" type="button" @click="selectCategory('failed')">推送异常</button>
         </div>
 
-        <select v-if="sortedDevices.length > 1" v-model="deviceFilter" class="select inbox-device-select" @change="emit('search', 1)">
-          <option value="all">全部终端 ({{ sortedDevices.length }})</option>
-          <option v-for="dev in sortedDevices" :key="dev.id" :value="dev.id">
-            {{ shortDeviceName(dev.name, 18) }} · {{ dev.phoneNumber || dev.serialPort || dev.deviceId }}
-          </option>
-        </select>
+        <UiSelect
+          v-if="sortedDevices.length > 1"
+          v-model="deviceFilter"
+          :options="deviceFilterOptions"
+          size="sm"
+          block
+          aria-label="按终端筛选短信"
+          @change="emit('search', 1)"
+        />
       </div>
 
       <!-- Mode A: Conversation Threads Strictly Grouped by (deviceId + sender) -->

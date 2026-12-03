@@ -2,8 +2,9 @@
 import { computed, onBeforeUnmount, onMounted } from 'vue'
 import type { CommandResult, Device, DeviceCommand, Page } from '../types'
 import { estimateSmsSegments } from '../utils/smsEncoding'
-import { formatDeviceOption, formatTime, sortDevices, statusClass } from '../utils/ui'
+import { formatTime, sortDevices, statusClass, toDeviceSelectOptions } from '../utils/ui'
 import AppIcon from './AppIcon.vue'
+import UiSelect from './UiSelect.vue'
 
 const props = defineProps<{
   open: boolean
@@ -22,6 +23,7 @@ const emit = defineEmits<{
 }>()
 
 const sortedDevices = computed(() => sortDevices(props.devices))
+const deviceOptions = computed(() => toDeviceSelectOptions(props.devices))
 const selectedDevice = computed(() => props.devices.find((device) => device.id === sendForm.value.deviceId))
 const smsEstimate = computed(() => estimateSmsSegments(sendForm.value.body))
 const normalizedPhone = computed(() => sendForm.value.phone.trim())
@@ -87,13 +89,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown))
 
         <form class="drawer-body" @submit.prevent="emit('createSendTask')">
           <div class="send-field-group">
-            <label for="drawer-send-device">发送模组插槽</label>
-            <select id="drawer-send-device" v-model="sendForm.deviceId" class="field" required>
-              <option value="" disabled>请选择发送终端</option>
-              <option v-for="device in sortedDevices" :key="device.id" :value="device.id">
-                {{ formatDeviceOption(device) }}
-              </option>
-            </select>
+            <label>发送模组插槽</label>
+            <UiSelect
+              v-model="sendForm.deviceId"
+              :options="deviceOptions"
+              placeholder="请选择发送终端"
+              block
+              aria-label="选择发送模组插槽"
+            />
           </div>
 
           <div v-if="selectedDevice" class="compose-slot-card">

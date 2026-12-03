@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { api } from '../api'
 import AppIcon from '../components/AppIcon.vue'
+import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
 import { confirmDialog } from '../composables/useConfirm'
 import { useToast } from '../composables/useToast'
 import type {
@@ -356,6 +357,18 @@ async function copyWithFeedback(key: string, text: string, label: string) {
     if (copiedKey.value === key) copiedKey.value = ''
   }, 1600)
 }
+
+const providerSelectOptions = computed<UiSelectOption[]>(() =>
+  providers.value.map((p) => ({ value: p.type, label: p.name }))
+)
+const serviceSelectOptions = computed<UiSelectOption[]>(() =>
+  appriseServices.value.map((service) => ({
+    value: service.id,
+    label: service.name,
+    sub: providerName(service.type),
+    dot: service.enabled ? 'ok' : 'off'
+  }))
+)
 
 function localizedRouteStatus(enabled: boolean, status: string): string {
   if (!enabled) return '已停用'
@@ -1242,9 +1255,14 @@ async function deleteRoutingRule(rule: RoutingRule) {
 
         <template v-if="providers.length > 1">
           <label>通知类型（Provider）</label>
-          <select v-model="serviceForm.type" class="field" :disabled="!!editingServiceId" @change="onServiceProviderChange">
-            <option v-for="p in providers" :key="p.type" :value="p.type">{{ p.name }}</option>
-          </select>
+          <UiSelect
+            v-model="serviceForm.type"
+            :options="providerSelectOptions"
+            :disabled="!!editingServiceId"
+            block
+            aria-label="选择通知类型"
+            @change="onServiceProviderChange"
+          />
         </template>
 
         <label>服务名称</label>
@@ -1297,11 +1315,13 @@ async function deleteRoutingRule(rule: RoutingRule) {
         <div class="form-grid-2">
           <div class="form-section">
             <label>所属通知服务</label>
-            <select v-model="targetForm.serviceId" class="field" required @change="onTargetServiceChange">
-              <option v-for="service in appriseServices" :key="service.id" :value="service.id">
-                {{ service.name }} / {{ providerName(service.type) }}
-              </option>
-            </select>
+            <UiSelect
+              v-model="targetForm.serviceId"
+              :options="serviceSelectOptions"
+              block
+              aria-label="选择所属通知服务"
+              @change="onTargetServiceChange"
+            />
           </div>
           <div class="form-section">
             <label>渠道名称</label>

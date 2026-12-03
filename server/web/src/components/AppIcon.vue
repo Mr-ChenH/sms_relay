@@ -206,6 +206,11 @@ withDefaults(
       <path d="m9 18 6-6-6-6" />
     </template>
 
+    <!-- chevron-down -->
+    <template v-else-if="name === 'chevron-down'">
+      <path d="m6 9 6 6 6-6" />
+    </template>
+
     <!-- key -->
     <template v-else-if="name === 'key'">
       <circle cx="7.5" cy="15.5" r="5.5" />

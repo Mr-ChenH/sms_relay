@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
+import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
 import type { CallRecord, Device, USSDResponse, VoWiFiConfig, VoWiFiStateSnapshot } from '../types'
 import type { AudioBridgeStatus } from '../utils/callAudio'
 import { formatTime, shortDeviceName, statusClass } from '../utils/ui'
@@ -8,6 +9,17 @@ import { formatTime, shortDeviceName, statusClass } from '../utils/ui'
 const selectedDeviceId = defineModel<string>('selectedDeviceId', { required: true })
 const dialNumber = defineModel<string>('dialNumber', { required: true })
 const dialChannel = defineModel<'auto' | 'vowifi' | 'cellular'>('dialChannel', { required: true })
+
+const ikePortOptions: UiSelectOption[] = [
+  { value: 0, label: '标准 UDP 500 → 4500' },
+  { value: 4500, label: '直走 UDP 4500 (NAT-T 穿透)' }
+]
+
+const sipTransportOptions: UiSelectOption[] = [
+  { value: '', label: '自动（推荐 TCP）' },
+  { value: 'tcp', label: 'TCP' },
+  { value: 'udp', label: 'UDP' }
+]
 
 const props = defineProps<{
   devices: Device[]
@@ -584,10 +596,13 @@ function submitUssd() {
                 </div>
                 <div class="form-section">
                   <label>IKEv2 握手端口</label>
-                  <select v-model.number="configForm.ikePort" class="field">
-                    <option :value="0">标准 UDP 500 → 4500</option>
-                    <option :value="4500">直走 UDP 4500 (NAT-T 穿透)</option>
-                  </select>
+                  <UiSelect
+                    :model-value="configForm.ikePort ?? 0"
+                    :options="ikePortOptions"
+                    block
+                    aria-label="选择 IKEv2 握手端口"
+                    @update:model-value="configForm.ikePort = Number($event)"
+                  />
                 </div>
               </div>
 
@@ -607,11 +622,13 @@ function submitUssd() {
                   </div>
                   <div class="form-section">
                     <label>SIP 传输协议</label>
-                    <select v-model="configForm.transport" class="field">
-                      <option value="">自动（推荐 TCP）</option>
-                      <option value="tcp">TCP</option>
-                      <option value="udp">UDP</option>
-                    </select>
+                    <UiSelect
+                      :model-value="configForm.transport ?? ''"
+                      :options="sipTransportOptions"
+                      block
+                      aria-label="选择 SIP 传输协议"
+                      @update:model-value="configForm.transport = String($event)"
+                    />
                   </div>
                   <div class="form-section">
                     <label>地理位置国家码（2 字母）</label>

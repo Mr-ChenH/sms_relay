@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import PaginationBar from '../components/PaginationBar.vue'
+import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
 import { confirmDialog } from '../composables/useConfirm'
 import { useToast } from '../composables/useToast'
 import type { Device, DeviceCommand } from '../types'
@@ -30,6 +31,12 @@ const { toastSuccess } = useToast()
 const pingHost = ref('8.8.8.8')
 const allowOfflineQueue = ref(false)
 const commandFilter = ref('all')
+const commandFilterOptions: UiSelectOption[] = [
+  { value: 'all', label: '全部状态' },
+  { value: 'pending', label: '等待 / 执行中', dot: 'warn' },
+  { value: 'success', label: '成功', dot: 'ok' },
+  { value: 'failed', label: '失败 / 超时', dot: 'danger' }
+]
 const commandPage = ref(1)
 const commandPageSize = ref(8)
 const copiedId = ref('')
@@ -523,12 +530,13 @@ async function copyCommand(command: DeviceCommand) {
             </div>
             <div class="toolbar" style="gap: 6px">
               <span v-if="failureCount" class="status danger">{{ failureCount }} 异常</span>
-              <select v-model="commandFilter" class="select select-compact">
-                <option value="all">全部状态</option>
-                <option value="pending">等待 / 执行中</option>
-                <option value="success">成功</option>
-                <option value="failed">失败 / 超时</option>
-              </select>
+              <UiSelect
+                v-model="commandFilter"
+                :options="commandFilterOptions"
+                size="sm"
+                align="right"
+                aria-label="筛选命令历史状态"
+              />
             </div>
           </div>
 
