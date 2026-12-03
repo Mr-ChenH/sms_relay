@@ -21,8 +21,8 @@ RUN git clone --depth 1 --branch "${LPAC_VERSION}" https://github.com/estkme-gro
     && strip /src/lpac/build/output/lpac
 
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS api-build
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+ARG TARGETOS
+ARG TARGETARCH
 ARG GOPROXY=https://proxy.golang.org,direct
 ENV GOPROXY=${GOPROXY} \
     GOTOOLCHAIN=auto
@@ -30,8 +30,18 @@ WORKDIR /src/api
 COPY api/go.mod api/go.sum ./
 RUN go mod download
 COPY api/ ./
-RUN go test ./... \
-    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/smshub ./cmd/smshub
+RUN set -eu; \
+    OS="${TARGETOS:-linux}"; \
+    ARCH="${TARGETARCH:-amd64}"; \
+    echo "Building smshub for ${OS}/${ARCH}"; \
+    go test ./...; \
+    CGO_ENABLED=0 GOOS="${OS}" GOARCH="${ARCH}" go build -trimpath -ldflags="-s -w" -o /out/smshub ./cmd/smshub; \
+    ELF_MACHINE="$(od -An -tx1 -j18 -N2 /out/smshub | tr -d ' \n')"; \
+    echo "Built /out/smshub ELF e_machine=${ELF_MACHINE}"; \
+    case "${ARCH}" in \
+      amd64) [ "${ELF_MACHINE}" = "3e00" ] ;; \
+      arm64) [ "${ELF_MACHINE}" = "b700" ] ;; \
+    esac
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libcurl4 \
