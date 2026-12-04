@@ -8,15 +8,23 @@ type APIResponse struct {
 	Error   string      `json:"error,omitempty"`
 }
 
+type BridgeSlotStatus struct {
+	Slot     int    `json:"slot"`
+	DeviceID string `json:"deviceId"`
+	Active   bool   `json:"active"`
+	PowerOn  bool   `json:"powerOn"`
+}
+
 type BridgeStatus struct {
-	Port        string   `json:"port"`
-	BridgeID    string   `json:"bridgeId"`
-	Firmware    string   `json:"firmware"`
-	Slots       int      `json:"slots"`
-	ActiveSlots int      `json:"activeSlots"`
-	DeviceIDs   []string `json:"deviceIds"`
-	FreeHeapKB  int      `json:"freeHeapKb"`
-	UptimeSec   int64    `json:"uptimeSec"`
+	Port        string             `json:"port"`
+	BridgeID    string             `json:"bridgeId"`
+	Firmware    string             `json:"firmware"`
+	Slots       int                `json:"slots"`
+	ActiveSlots int                `json:"activeSlots"`
+	DeviceIDs   []string           `json:"deviceIds"`
+	SlotStates  []BridgeSlotStatus `json:"slotStates,omitempty"`
+	FreeHeapKB  int                `json:"freeHeapKb"`
+	UptimeSec   int64              `json:"uptimeSec"`
 }
 
 type Device struct {
@@ -74,12 +82,22 @@ type SMSMessage struct {
 	ConcatInfo        string    `json:"concatInfo"`
 }
 
+type SMSDeliveryTask struct {
+	SMSID     string    `json:"smsId"`
+	TargetID  string    `json:"targetId"`
+	Status    string    `json:"status"` // pending | success | failed | skipped
+	Attempts  int       `json:"attempts"`
+	LastError string    `json:"lastError,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
 type SMSList struct {
 	Items      []SMSMessage `json:"items"`
 	Total      int          `json:"total"`
 	Page       int          `json:"page"`
 	PageSize   int          `json:"pageSize"`
 	TotalAll   int          `json:"totalAll"`
+	Version    string       `json:"version"`
 	EarliestAt time.Time    `json:"earliestAt"`
 }
 
@@ -256,23 +274,24 @@ type EsimSubscription struct {
 }
 
 type EsimKeepaliveRun struct {
-	ID               string    `json:"id"`
-	SubscriptionID   string    `json:"subscriptionId"`
-	KeepaliveType    string    `json:"keepaliveType,omitempty"`
-	DeviceID         string    `json:"deviceId"`
-	TargetProfileID  string    `json:"targetProfileId"`
-	TargetICCID      string    `json:"targetIccid"`
-	OriginalICCID    string    `json:"originalIccid"`
-	Phone            string    `json:"phone"`
-	Message          string    `json:"message"`
-	TargetIDs        []string  `json:"targetIds"`
-	Stage            string    `json:"stage"`
-	CommandID        string    `json:"commandId"`
-	SMSResult        string    `json:"smsResult"`
-	Error            string    `json:"error"`
-	NotificationSent bool      `json:"notificationSent"`
-	CreatedAt        time.Time `json:"createdAt"`
-	UpdatedAt        time.Time `json:"updatedAt"`
+	ID                   string    `json:"id"`
+	SubscriptionID       string    `json:"subscriptionId"`
+	KeepaliveType        string    `json:"keepaliveType,omitempty"`
+	DeviceID             string    `json:"deviceId"`
+	TargetProfileID      string    `json:"targetProfileId"`
+	TargetICCID          string    `json:"targetIccid"`
+	OriginalICCID        string    `json:"originalIccid"`
+	Phone                string    `json:"phone"`
+	Message              string    `json:"message"`
+	TargetIDs            []string  `json:"targetIds"`
+	Stage                string    `json:"stage"`
+	CommandID            string    `json:"commandId"`
+	SMSResult            string    `json:"smsResult"`
+	Error                string    `json:"error"`
+	NotificationSent     bool      `json:"notificationSent"`
+	NotificationAttempts int       `json:"notificationAttempts,omitempty"`
+	CreatedAt            time.Time `json:"createdAt"`
+	UpdatedAt            time.Time `json:"updatedAt"`
 }
 
 type CreateEsimSubscriptionRequest struct {
@@ -470,6 +489,7 @@ type VoWiFiConfig struct {
 	IMEI               string    `json:"imei,omitempty"`
 	EPDG               string    `json:"epdg,omitempty"`
 	ProxyURL           string    `json:"proxyUrl,omitempty"`
+	HasProxyPassword   bool      `json:"hasProxyPassword,omitempty"`
 	IKEPort            int       `json:"ikePort,omitempty"`
 	Transport          string    `json:"transport,omitempty"`
 	SIPPort            int       `json:"sipPort,omitempty"`

@@ -65,10 +65,13 @@ func listSystemPorts() ([]string, error) {
 
 type linuxSerialPort struct {
 	fd        int
+	wakeR     int
+	wakeW     int
 	writeMu   sync.Mutex
 	mu        sync.RWMutex
 	closed    bool
 	closeOnce sync.Once
+	ioWG      sync.WaitGroup
 }
 
 func baudConstant(baud int) uint32 {
@@ -132,7 +135,14 @@ func openSystemPort(name string, baud int) (io.ReadWriteCloser, error) {
 	}
 	_ = unix.IoctlSetInt(fd, unix.TCFLSH, unix.TCIOFLUSH)
 
-	return &linuxSerialPort{fd: fd}, nil
+	var wakePipe [2]int
+	if err := unix.Pipe2(wakePipe[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
+		_ = unix.IoctlSetInt(fd, unix.TIOCNXCL, 0)
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("pipe2 %s: %w", name, err)
+	}
+
+	return &linuxSerialPort{fd: fd, wakeR: wakePipe[0], wakeW: wakePipe[1]}, nil
 }
 
 func (p *linuxSerialPort) Read(buf []byte) (int, error) {
@@ -141,10 +151,16 @@ func (p *linuxSerialPort) Read(buf []byte) (int, error) {
 		p.mu.RUnlock()
 		return 0, io.EOF
 	}
+	p.ioWG.Add(1)
 	fd := p.fd
+	wakeR := p.wakeR
 	p.mu.RUnlock()
+	defer p.ioWG.Done()
 
-	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	fds := []unix.PollFd{
+		{Fd: int32(fd), Events: unix.POLLIN},
+		{Fd: int32(wakeR), Events: unix.POLLIN},
+	}
 	nPoll, err := unix.Poll(fds, 200)
 	if err != nil {
 		if errors.Is(err, unix.EINTR) {
@@ -154,6 +170,9 @@ func (p *linuxSerialPort) Read(buf []byte) (int, error) {
 	}
 	if nPoll == 0 {
 		return 0, nil
+	}
+	if fds[1].Revents != 0 {
+		return 0, io.EOF
 	}
 	if fds[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
 		return 0, io.EOF
@@ -183,12 +202,18 @@ func (p *linuxSerialPort) Write(buf []byte) (int, error) {
 		p.mu.RUnlock()
 		return 0, io.ErrClosedPipe
 	}
+	p.ioWG.Add(1)
 	fd := p.fd
+	wakeR := p.wakeR
 	p.mu.RUnlock()
+	defer p.ioWG.Done()
 
 	written := 0
 	for written < len(buf) {
-		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+		fds := []unix.PollFd{
+			{Fd: int32(fd), Events: unix.POLLOUT},
+			{Fd: int32(wakeR), Events: unix.POLLIN},
+		}
 		nPoll, err := unix.Poll(fds, 2000)
 		if err != nil {
 			if errors.Is(err, unix.EINTR) {
@@ -198,6 +223,9 @@ func (p *linuxSerialPort) Write(buf []byte) (int, error) {
 		}
 		if nPoll == 0 {
 			return written, errors.New("serial write timed out")
+		}
+		if fds[1].Revents != 0 {
+			return written, io.ErrClosedPipe
 		}
 		if fds[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
 			return written, io.ErrClosedPipe
@@ -222,9 +250,15 @@ func (p *linuxSerialPort) Close() error {
 		p.mu.Lock()
 		p.closed = true
 		fd := p.fd
+		wakeR := p.wakeR
+		wakeW := p.wakeW
 		p.mu.Unlock()
+		_, _ = unix.Write(wakeW, []byte{1})
+		p.ioWG.Wait()
 		_ = unix.IoctlSetInt(fd, unix.TIOCNXCL, 0)
 		closeErr = unix.Close(fd)
+		_ = unix.Close(wakeR)
+		_ = unix.Close(wakeW)
 	})
 	return closeErr
 }

@@ -347,6 +347,51 @@ func parseCMGL(resp string) []cmglEntry {
 	return entries
 }
 
+func parseCMSNumericError(raw string) (int, bool) {
+	msg := strings.TrimSpace(raw)
+	lower := strings.ToLower(msg)
+	idx := strings.Index(lower, "+cms error:")
+	if idx < 0 {
+		return 0, false
+	}
+	codePart := strings.TrimSpace(msg[idx+len("+cms error:"):])
+	fields := strings.Fields(codePart)
+	if len(fields) == 0 {
+		return 0, false
+	}
+	code, err := strconv.Atoi(strings.TrimRight(fields[0], ",;"))
+	if err != nil {
+		return 0, false
+	}
+	return code, true
+}
+
+// isExplicitSMSCRejection returns true only for whitelisted 3GPP TS 24.011 / 27.005 +CMS ERROR
+// codes where the SMSC/network explicitly rejected submission prior to acceptance.
+// Ambiguous / unknown-outcome errors (such as 332 Network timeout, 38/41/42 transient network
+// failures, 500 unknown error, or plain ERROR/NO CARRIER) return false to prevent duplicate sends.
+func isExplicitSMSCRejection(errSummary string) (int, bool) {
+	code, ok := parseCMSNumericError(errSummary)
+	if !ok {
+		return 0, false
+	}
+	switch code {
+	case 21, // Short message transfer rejected
+		28,                 // Unidentified subscriber
+		29,                 // Facility rejected
+		30,                 // Unknown subscriber
+		50,                 // Requested facility not subscribed
+		69,                 // Requested facility not implemented
+		95, 96, 97, 98, 99, // Invalid message / protocol error
+		111, // Protocol error, unspecified
+		127, // Interworking, unspecified
+		330: // SMSC address unknown
+		return code, true
+	default:
+		return code, false
+	}
+}
+
 // explainCMSError enriches raw +CMS ERROR / +CME ERROR codes (both numeric AT+CMEE=1 and verbose AT+CMEE=2)
 // with 3GPP TS 24.011 / 27.005 cause descriptions and carrier-specific roaming billing guidance.
 func explainCMSError(rawErr, imsi, providerHint string) string {
@@ -354,15 +399,10 @@ func explainCMSError(rawErr, imsi, providerHint string) string {
 	lower := strings.ToLower(msg)
 
 	var detail string
-	if idx := strings.Index(lower, "+cms error:"); idx >= 0 {
-		codePart := strings.TrimSpace(msg[idx+len("+cms error:"):])
-		if fields := strings.Fields(codePart); len(fields) > 0 {
-			if code, err := strconv.Atoi(fields[0]); err == nil {
-				detail = cmsNumericMeaning(code)
-			} else if strings.Contains(lower, "unknown error") {
-				detail = "网络侧 RP-ERROR 拒绝或未知原因（常见于漫游话费 Credit 余额不足、未开通国际外发短信或 SMSC 地址不匹配）"
-			}
-		}
+	if code, ok := parseCMSNumericError(msg); ok {
+		detail = cmsNumericMeaning(code)
+	} else if strings.Contains(lower, "+cms error:") && strings.Contains(lower, "unknown error") {
+		detail = "网络侧 RP-ERROR 拒绝或未知原因（常见于漫游话费 Credit 余额不足、未开通国际外发短信或 SMSC 地址不匹配）"
 	}
 
 	out := msg

@@ -12,12 +12,15 @@ func TestInferredBaseURLPreservesRequestPort(t *testing.T) {
 	}
 }
 
-func TestInferredBaseURLUsesForwardedHostAndProto(t *testing.T) {
+func TestInferredBaseURLUsesForwardedHostAndProtoOnlyWhenTrusted(t *testing.T) {
 	req := httptest.NewRequest("GET", "http://127.0.0.1:8080/api/admin/public-config", nil)
 	req.Header.Set("X-Forwarded-Host", "sms.example.test:8443")
 	req.Header.Set("X-Forwarded-Proto", "https")
-	if got := inferredBaseURL(req); got != "https://sms.example.test:8443" {
-		t.Fatalf("inferredBaseURL() = %q", got)
+	if got := inferredBaseURLFor(req, false); got != "http://127.0.0.1:8080" {
+		t.Fatalf("untrusted inferredBaseURLFor() = %q, want http://127.0.0.1:8080", got)
+	}
+	if got := inferredBaseURLFor(req, true); got != "https://sms.example.test:8443" {
+		t.Fatalf("trusted inferredBaseURLFor() = %q, want https://sms.example.test:8443", got)
 	}
 }
 

@@ -48,11 +48,17 @@ func NewClient() *Client {
 		http: &http.Client{
 			Transport: transport,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) > 0 && via[0].Method != http.MethodGet && via[0].Method != http.MethodHead {
+					return http.ErrUseLastResponse
+				}
 				if len(via) >= 3 {
 					return http.ErrUseLastResponse
 				}
 				if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
 					req.Header.Del("Authorization")
+					req.Header.Del("X-Gitlab-Token")
+					req.Header.Del("X-Hub-Signature-256")
+					req.Header.Del("X-Webhook-Signature")
 				}
 				return nil
 			},

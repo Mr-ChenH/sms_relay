@@ -7,14 +7,17 @@ services:
     environment:
       TZ: "${TZ:-Asia/Shanghai}"
       SMS_HUB_SERIAL_PORTS: "${SMS_HUB_SERIAL_PORTS:-auto}"
+      SMS_HUB_BIND_ADDR: "${SMS_HUB_BIND_ADDR:-127.0.0.1}"
       SMS_HUB_PUBLIC_BASE_URL: "${SMS_HUB_PUBLIC_BASE_URL:-}"
       SMS_HUB_ADMIN_TOKEN: "${SMS_HUB_ADMIN_TOKEN:-}"
       SMS_HUB_SERIAL_GID: "${SMS_HUB_SERIAL_GID:-}"
       # 可选：首次启动时自动初始化 MCP 配置（也可启动后直接在 Web 界面「Hermes 联动」里热开关与管理）
       # SMS_HUB_MCP_TOKEN: ""
       # SMS_HUB_MCP_ALLOW_WRITE: "true"
+    # 安全默认：宿主机端口仅绑定 127.0.0.1，且容器内监听 :8080（同 Docker 网络可达）强制要求设置 SMS_HUB_ADMIN_TOKEN。
+    # 如需局域网或反向代理访问，请设置 SMS_HUB_BIND_ADDR=0.0.0.0 与强随机 SMS_HUB_ADMIN_TOKEN。
     ports:
-      - "${SMS_HUB_HTTP_PORT:-8080}:8080"
+      - "${SMS_HUB_BIND_ADDR:-127.0.0.1}:${SMS_HUB_HTTP_PORT:-8080}:8080"
     # 方式 A：固定直通单个或多个已插入的 ESP32-C3 USB 桥接串口：
     # devices:
     #   - /dev/ttyACM0:/dev/ttyACM0

@@ -2,10 +2,37 @@ package httpapi
 
 import (
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	"sms-forwarding/server/api/internal/model"
 )
+
+func redactVoWiFiConfig(cfg model.VoWiFiConfig) model.VoWiFiConfig {
+	raw := strings.TrimSpace(cfg.ProxyURL)
+	if raw == "" {
+		return cfg
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil {
+		return cfg
+	}
+	if _, hasPass := u.User.Password(); hasPass {
+		cfg.HasProxyPassword = true
+		u.User = url.UserPassword(u.User.Username(), "***")
+		cfg.ProxyURL = u.String()
+	}
+	return cfg
+}
+
+func redactVoWiFiConfigs(items []model.VoWiFiConfig) []model.VoWiFiConfig {
+	out := make([]model.VoWiFiConfig, len(items))
+	for i, item := range items {
+		out[i] = redactVoWiFiConfig(item)
+	}
+	return out
+}
 
 func (s *Server) vowifiOverview(w http.ResponseWriter, _ *http.Request) {
 	states := []model.VoWiFiStateSnapshot{}
@@ -15,7 +42,7 @@ func (s *Server) vowifiOverview(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: map[string]interface{}{
-		"configs": s.store.VoWiFiConfigs(),
+		"configs": redactVoWiFiConfigs(s.store.VoWiFiConfigs()),
 		"states":  states,
 	}})
 }
@@ -32,7 +59,7 @@ func (s *Server) updateVoWiFiConfig(w http.ResponseWriter, r *http.Request) {
 			writeStoreError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: map[string]interface{}{"config": saved}})
+		writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: map[string]interface{}{"config": redactVoWiFiConfig(saved)}})
 		return
 	}
 	saved, state, err := s.vowifi.UpdateConfig(r.Context(), req)
@@ -42,7 +69,7 @@ func (s *Server) updateVoWiFiConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	s.events.Publish("vowifi.state_updated", state)
 	writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: map[string]interface{}{
-		"config": saved,
+		"config": redactVoWiFiConfig(saved),
 		"state":  state,
 	}})
 }
@@ -210,12 +237,20 @@ func (s *Server) streamCallAudio(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	// Keep WebSocket read deadline alive even when browser is muted or listen-only (no mic frames sent)
+	pingTicker := time.NewTicker(25 * time.Second)
+	defer pingTicker.Stop()
+
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-done:
 			return
+		case <-pingTicker.C:
+			if pingErr := ws.Ping(); pingErr != nil {
+				return
+			}
 		case frame, ok := <-speakerCh:
 			if !ok {
 				return

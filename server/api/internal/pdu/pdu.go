@@ -104,7 +104,7 @@ func DecodeDeliver(rawHex string) (DeliveredSMS, error) {
 	firstOctet := raw[pos]
 	pos++
 	mti := firstOctet & 0x03
-	if mti != 0x00 && mti != 0x02 {
+	if mti != 0x00 {
 		return DeliveredSMS{}, fmt.Errorf("unsupported PDU MTI=%d (not SMS-DELIVER)", mti)
 	}
 	udhi := (firstOctet & 0x40) != 0
@@ -648,6 +648,11 @@ func pack7Bit(septets []byte, fillBits int) []byte {
 			}
 			bitPos++
 		}
+	}
+	// 3GPP TS 23.038 §6.1.2.1.1: when exactly 7 spare bits remain in the final octet
+	// (totalBits % 8 == 1), pad them with CR (0x0D) instead of 0x00 ('@').
+	if len(septets) > 0 && totalBits%8 == 1 {
+		out[len(out)-1] |= 0x0D << 1
 	}
 	return out
 }

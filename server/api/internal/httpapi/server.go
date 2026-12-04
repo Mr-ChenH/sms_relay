@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"sms-forwarding/server/api/internal/lpa"
 	"sms-forwarding/server/api/internal/model"
@@ -19,6 +21,8 @@ import (
 type BridgeController interface {
 	Bridges() []model.BridgeStatus
 	Rescan(ctx context.Context) []model.BridgeStatus
+	PowerSlot(ctx context.Context, bridgeID string, slot int, powerOn bool) (model.BridgeSlotStatus, error)
+	FindBridgeSlotByDeviceID(deviceID string) (bridgeID string, slot int, ok bool)
 }
 
 type VoWiFiController interface {
@@ -38,20 +42,66 @@ type VoWiFiController interface {
 }
 
 type Server struct {
-	store           *store.Store
-	notifier        *notify.Client
-	publicBaseURL   string
-	serialPortsSpec string
-	adminToken      string
-	sessionValue    string
-	allowedOrigins  []string
-	lpaRunner       *lpa.Runner
-	bridges         BridgeController
-	vowifi          VoWiFiController
-	events          *eventHub
-	smsNotifySem    chan struct{}
-	bgCtx           context.Context
-	bgCancel        context.CancelFunc
+	store             *store.Store
+	notifier          *notify.Client
+	publicBaseURL     string
+	serialPortsSpec   string
+	adminToken        string
+	requireAdminToken bool
+	trustProxy        bool
+	allowedOrigins    []string
+	sessionsMu        sync.Mutex
+	sessions          map[string]time.Time
+	loginMu           sync.Mutex
+	loginFailures     map[string][]time.Time
+	lpaRunner         *lpa.Runner
+	bridges           BridgeController
+	vowifi            VoWiFiController
+	events            *eventHub
+	smsNotifySem      chan struct{}
+	bgCtx             context.Context
+	bgCancel          context.CancelFunc
+	bgWG              sync.WaitGroup
+}
+
+type BindConfig struct {
+	ListenAddr    string
+	EffectiveBind string
+	Exposed       bool
+}
+
+// ResolveBindConfig returns the single source of truth shared by HTTP listening (main.go)
+// and admin authentication enforcement (httpapi.New).
+// Any non-loopback listen address (including container :8080 reachable by sibling containers
+// on the same Docker network) or non-loopback host bind address marks the service as exposed
+// and requires SMS_HUB_ADMIN_TOKEN unless SMS_HUB_ALLOW_INSECURE_NO_AUTH=true is explicitly set.
+func ResolveBindConfig() BindConfig {
+	apiAddr := strings.TrimSpace(os.Getenv("SMS_HUB_API_ADDR"))
+	bindAddr := strings.TrimSpace(os.Getenv("SMS_HUB_BIND_ADDR"))
+
+	listenAddr := apiAddr
+	if listenAddr == "" {
+		if bindAddr != "" {
+			if _, _, err := net.SplitHostPort(bindAddr); err == nil {
+				listenAddr = bindAddr
+			} else {
+				listenAddr = net.JoinHostPort(strings.Trim(bindAddr, "[]"), "8080")
+			}
+		} else {
+			listenAddr = "127.0.0.1:8080"
+		}
+	}
+
+	exposed := isNonLoopbackBindAddr(listenAddr) || isNonLoopbackBindAddr(bindAddr)
+	effectiveBind := listenAddr
+	if !isNonLoopbackBindAddr(listenAddr) && isNonLoopbackBindAddr(bindAddr) {
+		effectiveBind = bindAddr
+	}
+	return BindConfig{
+		ListenAddr:    listenAddr,
+		EffectiveBind: effectiveBind,
+		Exposed:       exposed,
+	}
 }
 
 func parseCommaOrigins(raw string) []string {
@@ -70,34 +120,69 @@ func New(s *store.Store, notifier *notify.Client, runners ...*lpa.Runner) *Serve
 		serialSpec = "auto"
 	}
 	adminToken := strings.TrimSpace(os.Getenv("SMS_HUB_ADMIN_TOKEN"))
+	publicBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("SMS_HUB_PUBLIC_BASE_URL")), "/")
+	bindCfg := ResolveBindConfig()
+	allowInsecure := isEnvTruthy("SMS_HUB_ALLOW_INSECURE_NO_AUTH")
+	requireToken := adminToken != "" || isEnvTruthy("SMS_HUB_REQUIRE_ADMIN_TOKEN") ||
+		(!allowInsecure && (publicBaseURL != "" || bindCfg.Exposed))
+	if requireToken && adminToken == "" {
+		log.Printf("SECURITY WARNING: service appears externally exposed (listen=%q bind=%q publicBaseUrl=%q) without SMS_HUB_ADMIN_TOKEN; admin API will reject requests until SMS_HUB_ADMIN_TOKEN is configured (or bind 127.0.0.1 / set SMS_HUB_ALLOW_INSECURE_NO_AUTH=true)", bindCfg.ListenAddr, bindCfg.EffectiveBind, publicBaseURL)
+	}
+	trustProxy := isEnvTruthy("SMS_HUB_TRUST_PROXY")
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 
 	server := &Server{
-		store:           s,
-		notifier:        notifier,
-		publicBaseURL:   strings.TrimRight(strings.TrimSpace(os.Getenv("SMS_HUB_PUBLIC_BASE_URL")), "/"),
-		serialPortsSpec: serialSpec,
-		adminToken:      adminToken,
-		sessionValue:    deriveSessionToken(adminToken),
-		allowedOrigins:  parseCommaOrigins(os.Getenv("SMS_HUB_CORS_ORIGINS")),
-		events:          newEventHub(),
-		smsNotifySem:    make(chan struct{}, 8),
-		bgCtx:           bgCtx,
-		bgCancel:        bgCancel,
+		store:             s,
+		notifier:          notifier,
+		publicBaseURL:     publicBaseURL,
+		serialPortsSpec:   serialSpec,
+		adminToken:        adminToken,
+		requireAdminToken: requireToken,
+		trustProxy:        trustProxy,
+		allowedOrigins:    parseCommaOrigins(os.Getenv("SMS_HUB_CORS_ORIGINS")),
+		sessions:          make(map[string]time.Time),
+		loginFailures:     make(map[string][]time.Time),
+		events:            newEventHub(),
+		smsNotifySem:      make(chan struct{}, 8),
+		bgCtx:             bgCtx,
+		bgCancel:          bgCancel,
 	}
 	if len(runners) > 0 {
 		server.lpaRunner = runners[0]
 	}
 	s.SetEventHook(server.events.Publish)
 	s.SetSMSStoredHook(func(sms model.SMSMessage) {
+		server.bgWG.Add(1)
+		defer server.bgWG.Done()
 		server.dispatchSMS(server.bgCtx, sms)
 	})
+	if pending := s.PendingDeliverySMS(); len(pending) > 0 {
+		server.bgWG.Add(1)
+		go func(items []model.SMSMessage) {
+			defer server.bgWG.Done()
+			for _, item := range items {
+				if server.bgCtx.Err() != nil {
+					return
+				}
+				server.dispatchSMS(server.bgCtx, item)
+			}
+		}(pending)
+	}
 	return server
 }
 
 func (s *Server) Close() {
 	if s.bgCancel != nil {
 		s.bgCancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		s.bgWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
 	}
 	if s.events != nil {
 		s.events.Close()
@@ -110,6 +195,15 @@ func (s *Server) SetBridgeController(bridges BridgeController) {
 
 func (s *Server) SetVoWiFiController(vowifi VoWiFiController) {
 	s.vowifi = vowifi
+	if hookable, ok := vowifi.(interface {
+		SetStateChangeHandler(func(model.VoWiFiStateSnapshot))
+	}); ok {
+		hookable.SetStateChangeHandler(func(snap model.VoWiFiStateSnapshot) {
+			if s.events != nil {
+				s.events.Publish("vowifi.state_updated", snap)
+			}
+		})
+	}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -125,6 +219,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/admin/public-config", s.publicConfig)
 	mux.HandleFunc("GET /api/admin/bridges", s.listBridges)
 	mux.HandleFunc("POST /api/admin/bridges/rescan", s.rescanBridges)
+	mux.HandleFunc("POST /api/admin/bridges/{bridgeId}/slots/{slot}/power", s.powerBridgeSlot)
 	mux.HandleFunc("GET /api/admin/devices", s.devices)
 	mux.HandleFunc("PUT /api/admin/devices/{id}", s.updateDevice)
 	mux.HandleFunc("DELETE /api/admin/devices/{id}", s.deleteDevice)
@@ -203,6 +298,32 @@ func (s *Server) Handler() http.Handler {
 	return s.securityMiddleware(mux)
 }
 
+func isEnvTruthy(key string) bool {
+	val := strings.TrimSpace(os.Getenv(key))
+	return strings.EqualFold(val, "true") || val == "1" || strings.EqualFold(val, "yes")
+}
+
+func isNonLoopbackBindAddr(raw string) bool {
+	host := strings.TrimSpace(raw)
+	if host == "" {
+		return false
+	}
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		host = parsedHost
+	}
+	host = strings.Trim(host, "[]")
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "*" {
+		return true
+	}
+	if strings.EqualFold(host, "localhost") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return !ip.IsLoopback()
+	}
+	return true
+}
+
 func firstNonEmpty(values ...string) string {
 	for _, value := range values {
 		if strings.TrimSpace(value) != "" {
@@ -212,20 +333,31 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+func (s *Server) inferredBaseURL(r *http.Request) string {
+	return inferredBaseURLFor(r, s.trustProxy)
+}
+
 func inferredBaseURL(r *http.Request) string {
-	hostPort := requestHostPort(r)
+	return inferredBaseURLFor(r, false)
+}
+
+func inferredBaseURLFor(r *http.Request, trustProxy bool) string {
+	hostPort := requestHostPortFor(r, trustProxy)
 	if _, _, err := net.SplitHostPort(hostPort); err != nil && strings.Count(hostPort, ":") == 0 {
 		hostPort += ":8080"
 	}
 	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	if r.TLS != nil || (trustProxy && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")) {
 		scheme = "https"
 	}
 	return scheme + "://" + hostPort
 }
 
-func requestHostPort(r *http.Request) string {
-	host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+func requestHostPortFor(r *http.Request, trustProxy bool) string {
+	host := ""
+	if trustProxy {
+		host = strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+	}
 	if host == "" {
 		host = r.Host
 	}

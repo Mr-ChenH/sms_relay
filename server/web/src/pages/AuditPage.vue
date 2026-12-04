@@ -303,7 +303,7 @@ function exportAudit() {
   link.href = url
   link.download = 'sms-hub-audit.csv'
   link.click()
-  URL.revokeObjectURL(url)
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 </script>
 

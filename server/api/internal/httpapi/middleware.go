@@ -1,15 +1,16 @@
 package httpapi
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"sms-forwarding/server/api/internal/model"
 	"sms-forwarding/server/api/internal/notify"
@@ -19,20 +20,149 @@ import (
 const (
 	adminMaxJSONBodyBytes = 1 << 20
 	adminSessionCookie    = "smshub_session"
+	adminSessionTTL       = 30 * 24 * time.Hour
+	maxActiveSessions     = 128
+	loginFailureWindow    = time.Minute
+	maxLoginFailures      = 10
 )
 
-func deriveSessionToken(adminToken string) string {
-	if adminToken == "" {
-		return ""
+func generateSessionToken() (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
 	}
-	mac := hmac.New(sha256.New, []byte("smshub-admin-cookie-v1"))
-	mac.Write([]byte(adminToken))
-	return hex.EncodeToString(mac.Sum(nil))
+	return hex.EncodeToString(raw[:]), nil
+}
+
+func (s *Server) issueSessionToken() (string, error) {
+	tok, err := generateSessionToken()
+	if err != nil {
+		return "", err
+	}
+	now := time.Now()
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	if s.sessions == nil {
+		s.sessions = make(map[string]time.Time)
+	}
+	for k, exp := range s.sessions {
+		if now.After(exp) {
+			delete(s.sessions, k)
+		}
+	}
+	if len(s.sessions) >= maxActiveSessions {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, exp := range s.sessions {
+			if oldestKey == "" || exp.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = exp
+			}
+		}
+		if oldestKey != "" {
+			delete(s.sessions, oldestKey)
+		}
+	}
+	s.sessions[tok] = now.Add(adminSessionTTL)
+	return tok, nil
+}
+
+func (s *Server) isValidSessionToken(candidate string) bool {
+	if candidate == "" {
+		return false
+	}
+	now := time.Now()
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	for tok, exp := range s.sessions {
+		if now.After(exp) {
+			delete(s.sessions, tok)
+			continue
+		}
+		if subtle.ConstantTimeCompare([]byte(candidate), []byte(tok)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) revokeSessionToken(candidate string) {
+	if candidate == "" {
+		return
+	}
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	delete(s.sessions, candidate)
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	if s.trustProxy {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			first := strings.TrimSpace(strings.Split(xff, ",")[0])
+			if first != "" {
+				return first
+			}
+		}
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+func (s *Server) isLoginRateLimited(ip string) bool {
+	now := time.Now()
+	cutoff := now.Add(-loginFailureWindow)
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	recent := s.loginFailures[ip][:0]
+	for _, ts := range s.loginFailures[ip] {
+		if ts.After(cutoff) {
+			recent = append(recent, ts)
+		}
+	}
+	if len(recent) == 0 {
+		delete(s.loginFailures, ip)
+		return false
+	}
+	s.loginFailures[ip] = recent
+	return len(recent) >= maxLoginFailures
+}
+
+func (s *Server) recordLoginFailure(ip string) {
+	now := time.Now()
+	cutoff := now.Add(-loginFailureWindow)
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if s.loginFailures == nil {
+		s.loginFailures = make(map[string][]time.Time)
+	}
+	recent := s.loginFailures[ip][:0]
+	for _, ts := range s.loginFailures[ip] {
+		if ts.After(cutoff) {
+			recent = append(recent, ts)
+		}
+	}
+	s.loginFailures[ip] = append(recent, now)
+}
+
+func (s *Server) clearLoginFailures(ip string) {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	delete(s.loginFailures, ip)
+}
+
+func (s *Server) isHTTPSRequest(r *http.Request) bool {
+	return r.TLS != nil || (s.trustProxy && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
 }
 
 func (s *Server) isAuthenticated(r *http.Request) bool {
-	if s.adminToken == "" {
+	if !s.requireAdminToken {
 		return true
+	}
+	if s.adminToken == "" {
+		return false
 	}
 	if authHeader := strings.TrimSpace(r.Header.Get("Authorization")); authHeader != "" {
 		if after, ok := strings.CutPrefix(authHeader, "Bearer "); ok {
@@ -43,7 +173,7 @@ func (s *Server) isAuthenticated(r *http.Request) bool {
 		}
 	}
 	if c, err := r.Cookie(adminSessionCookie); err == nil && c.Value != "" {
-		if subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.sessionValue)) == 1 {
+		if s.isValidSessionToken(c.Value) {
 			return true
 		}
 	}
@@ -54,15 +184,25 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, model.APIResponse{
 		Success: true,
 		Data: map[string]bool{
-			"authRequired":  s.adminToken != "",
+			"authRequired":  s.requireAdminToken,
 			"authenticated": s.isAuthenticated(r),
+			"tokenMissing":  s.requireAdminToken && s.adminToken == "",
 		},
 	})
 }
 
 func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
-	if s.adminToken == "" {
+	if !s.requireAdminToken {
 		writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: map[string]bool{"authenticated": true}})
+		return
+	}
+	if s.adminToken == "" {
+		writeJSON(w, http.StatusServiceUnavailable, model.APIResponse{Success: false, Error: "服务已对外暴露但未配置 SMS_HUB_ADMIN_TOKEN，请先在服务端配置管理令牌后再登录"})
+		return
+	}
+	ip := s.clientIP(r)
+	if s.isLoginRateLimited(ip) {
+		writeJSON(w, http.StatusTooManyRequests, model.APIResponse{Success: false, Error: "登录尝试过于频繁，请 1 分钟后再试"})
 		return
 	}
 	var req struct {
@@ -72,28 +212,38 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Token)), []byte(s.adminToken)) != 1 {
+		s.recordLoginFailure(ip)
 		writeJSON(w, http.StatusUnauthorized, model.APIResponse{Success: false, Error: "管理访问令牌错误"})
 		return
 	}
-	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	s.clearLoginFailures(ip)
+	sessionVal, err := s.issueSessionToken()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, model.APIResponse{Success: false, Error: "创建会话失败"})
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     adminSessionCookie,
-		Value:    s.sessionValue,
+		Value:    sessionVal,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   secure,
+		Secure:   s.isHTTPSRequest(r),
 		SameSite: http.SameSiteStrictMode,
-		MaxAge:   30 * 24 * 3600,
+		MaxAge:   int(adminSessionTTL.Seconds()),
 	})
 	writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: map[string]bool{"authenticated": true}})
 }
 
-func (s *Server) authLogout(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(adminSessionCookie); err == nil && c.Value != "" {
+		s.revokeSessionToken(c.Value)
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     adminSessionCookie,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   s.isHTTPSRequest(r),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,
 	})
@@ -101,40 +251,59 @@ func (s *Server) authLogout(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) isRequestOriginAllowed(r *http.Request) bool {
+	allowed, _, _ := s.checkRequestOrigin(r)
+	return allowed
+}
+
+func (s *Server) checkRequestOrigin(r *http.Request) (allowed bool, allowCredentials bool, wildcard bool) {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
-		return true
+		return true, false, false
 	}
 	u, err := url.Parse(origin)
 	if err != nil || u.Host == "" {
-		return false
+		return false, false, false
 	}
-	if strings.EqualFold(u.Host, requestHostPort(r)) || strings.EqualFold(u.Host, r.Host) {
-		return true
+	if strings.EqualFold(u.Host, r.Host) || (s.trustProxy && strings.EqualFold(u.Host, requestHostPortFor(r, true))) {
+		return true, true, false
 	}
 	if s.publicBaseURL != "" {
 		if pub, pubErr := url.Parse(s.publicBaseURL); pubErr == nil && strings.EqualFold(u.Host, pub.Host) {
-			return true
+			return true, true, false
 		}
 	}
-	for _, allowed := range s.allowedOrigins {
-		if allowed == "*" || strings.EqualFold(allowed, origin) {
-			return true
+	hasWildcard := false
+	for _, entry := range s.allowedOrigins {
+		if entry == "*" {
+			hasWildcard = true
+			continue
+		}
+		if strings.EqualFold(entry, origin) {
+			return true, true, false
 		}
 	}
-	return false
+	if hasWildcard {
+		return true, false, true
+	}
+	return false, false, false
 }
 
 func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
-		originAllowed := s.isRequestOriginAllowed(r)
+		originAllowed, allowCreds, isWildcard := s.checkRequestOrigin(r)
 		if origin != "" && originAllowed {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			if isWildcard {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+			} else {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				if allowCreds {
+					w.Header().Set("Access-Control-Allow-Credentials", "true")
+				}
+				w.Header().Add("Vary", "Origin")
+			}
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-			w.Header().Add("Vary", "Origin")
 		}
 		if r.Method == http.MethodOptions {
 			if origin != "" && !originAllowed {
@@ -146,14 +315,21 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		}
 
 		isAdminAPI := strings.HasPrefix(r.URL.Path, "/api/admin/") || strings.HasPrefix(r.URL.Path, "/api/ws/")
-		if isAdminAPI {
+		isAuthMutation := r.URL.Path == "/api/auth/login" || r.URL.Path == "/api/auth/logout"
+		if isAdminAPI || isAuthMutation {
 			// Block cross-site state mutations & reads from untrusted browser Origins even without token auth
 			if origin != "" && !originAllowed {
 				writeJSON(w, http.StatusForbidden, model.APIResponse{Success: false, Error: "cross-origin request blocked"})
 				return
 			}
+		}
+		if isAdminAPI {
 			if !s.isAuthenticated(r) {
-				writeJSON(w, http.StatusUnauthorized, model.APIResponse{Success: false, Error: "unauthorized: admin token required"})
+				errMsg := "unauthorized: admin token required"
+				if s.requireAdminToken && s.adminToken == "" {
+					errMsg = "服务已对外暴露，必须配置 SMS_HUB_ADMIN_TOKEN（或仅绑定 127.0.0.1）才能访问管理接口"
+				}
+				writeJSON(w, http.StatusUnauthorized, model.APIResponse{Success: false, Error: errMsg})
 				return
 			}
 		}

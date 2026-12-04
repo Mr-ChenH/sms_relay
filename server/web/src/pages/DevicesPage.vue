@@ -9,6 +9,7 @@ const props = defineProps<{
   devices: Device[]
   savingId: string
   deletingId?: string
+  refreshTick?: number
 }>()
 
 const emit = defineEmits<{
@@ -75,7 +76,7 @@ function signalTone(rssi?: number): string {
 
 <template>
   <section class="page devices-page">
-    <TerminalSetupGuide @rescan="emit('refresh')" />
+    <TerminalSetupGuide :refresh-tick="refreshTick" @rescan="emit('refresh')" />
 
     <div class="devices-filter-strip top-gap">
       <div class="filter-pills">

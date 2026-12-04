@@ -182,6 +182,9 @@ export class BrowserCallAudio {
   private fallbackProcessor: ScriptProcessorNode | null = null
   private nextPlayTime = 0
   private ringTimer: number | null = null
+  private ringIncoming: boolean | null = null
+  private wsReconnectTimer: number | null = null
+  private wsReconnectAttempts = 0
   private statusCb: ((s: AudioBridgeStatus) => void) | null = null
   private currentCallId = ''
   private attachSeq = 0
@@ -235,7 +238,22 @@ export class BrowserCallAudio {
       return
     }
 
-    const ctx = new AudioCtx({ sampleRate: TARGET_SAMPLE_RATE })
+    let ctx: AudioContext
+    try {
+      ctx = new AudioCtx({ sampleRate: TARGET_SAMPLE_RATE })
+    } catch {
+      try {
+        ctx = new AudioCtx()
+      } catch (err) {
+        this.currentCallId = ''
+        this.updateStatus({
+          connected: false,
+          micActive: false,
+          error: err instanceof Error ? `音频初始化失败：${err.message}` : '音频初始化失败'
+        })
+        return
+      }
+    }
     this.ctx = ctx
     if (ctx.state === 'suspended') {
       await ctx.resume().catch(() => undefined)
@@ -281,31 +299,44 @@ export class BrowserCallAudio {
       }
     }
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const wsUrl = `${proto}//${window.location.host}/api/admin/calls/audio?callId=${encodeURIComponent(callId)}`
-    const ws = new WebSocket(wsUrl)
-    ws.binaryType = 'arraybuffer'
-    this.ws = ws
+    const openAudioSocket = () => {
+      if (seq !== this.attachSeq || this.currentCallId !== callId) return
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+      const wsUrl = `${proto}//${window.location.host}/api/admin/calls/audio?callId=${encodeURIComponent(callId)}`
+      const ws = new WebSocket(wsUrl)
+      ws.binaryType = 'arraybuffer'
+      this.ws = ws
 
-    ws.onopen = () => {
-      if (seq === this.attachSeq) {
-        this.updateStatus({ connected: true, error: this.status.error })
+      ws.onopen = () => {
+        if (seq === this.attachSeq && this.ws === ws) {
+          this.wsReconnectAttempts = 0
+          this.updateStatus({ connected: true, error: this.status.error === '语音 WebSocket 通道异常' ? '' : this.status.error })
+        }
       }
-    }
-    ws.onmessage = (ev) => {
-      if (seq !== this.attachSeq || !(ev.data instanceof ArrayBuffer)) return
-      this.playPCM16LE(ev.data)
-    }
-    ws.onerror = () => {
-      if (seq === this.attachSeq) {
-        this.updateStatus({ error: '语音 WebSocket 通道异常' })
+      ws.onmessage = (ev) => {
+        if (seq !== this.attachSeq || !(ev.data instanceof ArrayBuffer)) return
+        this.playPCM16LE(ev.data)
       }
-    }
-    ws.onclose = () => {
-      if (this.ws === ws) {
+      ws.onerror = () => {
+        if (seq === this.attachSeq && this.ws === ws) {
+          this.updateStatus({ error: '语音 WebSocket 通道异常' })
+        }
+      }
+      ws.onclose = () => {
+        if (this.ws !== ws) return
+        this.ws = null
         this.updateStatus({ connected: false })
+        if (seq === this.attachSeq && this.currentCallId === callId && this.wsReconnectAttempts < 5) {
+          const delay = Math.min(8000, 600 * Math.pow(1.8, this.wsReconnectAttempts))
+          this.wsReconnectAttempts++
+          this.wsReconnectTimer = window.setTimeout(() => {
+            this.wsReconnectTimer = null
+            openAudioSocket()
+          }, delay)
+        }
       }
     }
+    openAudioSocket()
 
     if (!withMicrophone) return
 
@@ -401,6 +432,11 @@ export class BrowserCallAudio {
     this.attachSeq++
     this.currentCallId = ''
     this.muted = false
+    this.wsReconnectAttempts = 0
+    if (this.wsReconnectTimer !== null) {
+      window.clearTimeout(this.wsReconnectTimer)
+      this.wsReconnectTimer = null
+    }
     this.stopRingtone()
     if (this.workletNode) {
       this.workletNode.port.onmessage = null
@@ -490,7 +526,11 @@ export class BrowserCallAudio {
   }
 
   startRingtone(incoming: boolean) {
-    if (this.ringTimer !== null) return
+    if (this.ringTimer !== null) {
+      if (this.ringIncoming === incoming) return
+      this.stopRingtone()
+    }
+    this.ringIncoming = incoming
     const pulse = () => {
       try {
         const ctx = this.ensureToneContext()
@@ -528,6 +568,7 @@ export class BrowserCallAudio {
       window.clearInterval(this.ringTimer)
       this.ringTimer = null
     }
+    this.ringIncoming = null
   }
 
   private playPCM16LE(buf: ArrayBuffer) {

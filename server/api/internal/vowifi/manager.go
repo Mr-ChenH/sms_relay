@@ -120,9 +120,25 @@ type Manager struct {
 	modems ModemProvider
 	root   context.Context
 
-	mu          sync.RWMutex
-	runners     map[string]*deviceRunner // keyed by Device.ID ("dev-100")
-	activeCalls map[string]*activeCall   // keyed by CallRecord.ID ("call-101")
+	mu             sync.RWMutex
+	runners        map[string]*deviceRunner // keyed by Device.ID ("dev-100")
+	activeCalls    map[string]*activeCall   // keyed by CallRecord.ID ("call-101")
+	onStateChanged func(model.VoWiFiStateSnapshot)
+}
+
+func (m *Manager) SetStateChangeHandler(fn func(model.VoWiFiStateSnapshot)) {
+	m.mu.Lock()
+	m.onStateChanged = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) emitState(snap model.VoWiFiStateSnapshot) {
+	m.mu.RLock()
+	fn := m.onStateChanged
+	m.mu.RUnlock()
+	if fn != nil {
+		fn(snap)
+	}
 }
 
 func NewManager(store StoreBackend, modems ModemProvider) *Manager {
@@ -494,6 +510,7 @@ func (m *Manager) stopRunner(r *deviceRunner, status, errMsg string) model.VoWiF
 		_ = simTx.Close()
 	}
 	m.store.UpdateDeviceVoWiFiRuntime(devRecID, status, errMsg)
+	m.emitState(snap)
 	return snap
 }
 
@@ -513,8 +530,11 @@ func (m *Manager) updateRunnerError(r *deviceRunner, status string, err error) m
 		}
 	}
 	r.mu.Lock()
-	r.state.Status = status
-	r.state.Active = status == "registered"
+	if status != "" {
+		r.state.Status = status
+		r.state.Active = status == "registered"
+	}
+	effectiveStatus := r.state.Status
 	if actionURL != "" {
 		r.state.ActionURL = actionURL
 		r.state.ActionPostData = actionPost
@@ -527,7 +547,8 @@ func (m *Manager) updateRunnerError(r *deviceRunner, status string, err error) m
 	devRecID := r.deviceRecID
 	r.mu.Unlock()
 
-	m.store.UpdateDeviceVoWiFiRuntime(devRecID, status, msg)
+	m.store.UpdateDeviceVoWiFiRuntime(devRecID, effectiveStatus, msg)
+	m.emitState(snap)
 	return snap
 }
 
@@ -689,6 +710,7 @@ func (m *Manager) applyClientState(r *deviceRunner, dev model.Device, client *im
 	if r.state.Active {
 		summary = fmt.Sprintf("IMS 已注册 (%s)", firstNonEmpty(innerIP, "IPSec"))
 	}
+	snap := r.state
 	r.mu.Unlock()
 
 	if deadCancel != nil {
@@ -696,6 +718,7 @@ func (m *Manager) applyClientState(r *deviceRunner, dev model.Device, client *im
 		_ = client.Close()
 	}
 	m.store.UpdateDeviceVoWiFiRuntime(dev.ID, statusStr, summary)
+	m.emitState(snap)
 }
 
 func (m *Manager) refreshTunnelInfo(r *deviceRunner, dev model.Device, client *ims.Client) {
@@ -716,8 +739,10 @@ func (m *Manager) refreshProgressInfo(r *deviceRunner, dev model.Device, client 
 	}
 	r.state.UpdatedAt = time.Now()
 	status := r.state.Status
+	snap := r.state
 	r.mu.Unlock()
 	m.store.UpdateDeviceVoWiFiRuntime(dev.ID, status, stageLabel)
+	m.emitState(snap)
 }
 
 func (m *Manager) handleIncomingIMSSMS(dev model.Device, msg ims.SMS) {
@@ -969,6 +994,13 @@ func (m *Manager) runVoWiFiOutgoingDial(ctx context.Context, ac *activeCall, dev
 	now := time.Now()
 	media := call.Media()
 	ac.mu.Lock()
+	if ctx.Err() != nil || ac.record.EndedAt != nil {
+		ac.mu.Unlock()
+		hangCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		_ = call.Hangup(hangCtx)
+		cancel()
+		return
+	}
 	ac.imsCall = call
 	ac.imsCallID = call.ID()
 	ac.record.State = "active"

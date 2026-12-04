@@ -25,6 +25,7 @@ const viewMode = ref<'grid' | 'agenda'>(
   typeof window !== 'undefined' && window.innerWidth < 768 ? 'agenda' : 'grid'
 )
 const selectedEvent = ref<CalendarEventItem | null>(null)
+const selectedDayEvents = ref<{ dateKey: string; events: CalendarEventItem[] } | null>(null)
 
 function toDateKey(date: Date): string {
   const y = date.getFullYear()
@@ -74,10 +75,11 @@ const eventsByDate = computed(() => {
 
   for (const sub of props.subscriptions) {
     if (!sub.enabled) continue
-    const rawStart = new Date(sub.startAt || sub.nextRunAt)
-    if (Number.isNaN(rawStart.getTime())) continue
+    // Anchor projected occurrences on nextRunAt (matching backend initialSubscriptionRun) rather than past startAt
+    const rawAnchor = new Date(sub.nextRunAt || sub.startAt)
+    if (Number.isNaN(rawAnchor.getTime())) continue
     const interval = Math.max(1, Math.floor(sub.intervalDays || 30))
-    const cursor = new Date(rawStart.getFullYear(), rawStart.getMonth(), rawStart.getDate())
+    const cursor = new Date(rawAnchor.getFullYear(), rawAnchor.getMonth(), rawAnchor.getDate())
 
     if (cursor < rangeStart) {
       const diffDays = Math.floor((rangeStart.getTime() - cursor.getTime()) / 86_400_000)
@@ -187,7 +189,7 @@ function goToday() {
               v-if="(eventsByDate.get(cell.key)?.length || 0) > 2"
               type="button"
               class="native-calendar-more"
-              @click="selectedEvent = (eventsByDate.get(cell.key) || [])[2]"
+              @click="selectedDayEvents = { dateKey: cell.key, events: eventsByDate.get(cell.key) || [] }"
             >
               +{{ (eventsByDate.get(cell.key)?.length || 0) - 2 }} 项
             </button>
@@ -211,6 +213,32 @@ function goToday() {
         <span>{{ ev.subscription.type === 'recharge' ? (ev.subscription.rechargeAmount || '充值提醒') : (ev.subscription.type === 'data_keepalive' ? `Ping ${ev.subscription.keepaliveNumber || '1.1.1.1'} (${ev.subscription.keepaliveMessage || '60KB'})` : ev.subscription.keepaliveNumber) }}</span>
       </button>
       <div v-if="monthAgendaEvents.length === 0" class="empty muted">本月暂无已排期的充值提醒或保活任务。</div>
+    </div>
+
+    <div v-if="selectedDayEvents" class="modal-backdrop" @click.self="selectedDayEvents = null">
+      <div class="card sx-event-detail">
+        <div class="sx-event-detail-head">
+          <div style="flex: 1; min-width: 0">
+            <b>{{ selectedDayEvents.dateKey }} 排期清单</b>
+            <small>共 {{ selectedDayEvents.events.length }} 项任务</small>
+          </div>
+          <button class="btn small" type="button" @click="selectedDayEvents = null">关闭</button>
+        </div>
+        <div class="native-calendar-agenda" style="margin-top: 10px">
+          <button
+            v-for="ev in selectedDayEvents.events"
+            :key="ev.id"
+            type="button"
+            :class="['sx-agenda-event', ev.type]"
+            @click="selectedEvent = ev; selectedDayEvents = null"
+          >
+            <div>
+              <b>{{ ev.title }}</b>
+              <small>{{ ev.subscription.deviceName }} · 每 {{ ev.subscription.intervalDays }} 天</small>
+            </div>
+          </button>
+        </div>
+      </div>
     </div>
 
     <div v-if="selectedEvent" class="modal-backdrop" @click.self="selectedEvent = null">

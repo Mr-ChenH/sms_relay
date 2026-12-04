@@ -2,27 +2,45 @@
 set -eu
 
 if [ "$(id -u)" -eq 0 ]; then
-    mkdir -p /data
-    if ! setpriv --reuid=10001 --regid=10001 --clear-groups test -w /data \
-        || { [ -e /data/smshub.db ] && ! setpriv --reuid=10001 --regid=10001 --clear-groups test -w /data/smshub.db; }; then
-        chown -R 10001:10001 /data
+    db_path="${SMS_HUB_DB_PATH:-/data/smshub.db}"
+    db_dir="$(dirname "$db_path")"
+    mkdir -p /data "$db_dir"
+    need_chown=0
+    if ! setpriv --reuid=10001 --regid=10001 --clear-groups test -w "$db_dir"; then
+        need_chown=1
+    fi
+    for f in "$db_path" "${db_path}-wal" "${db_path}-shm"; do
+        if [ -e "$f" ] && ! setpriv --reuid=10001 --regid=10001 --clear-groups test -w "$f"; then
+            need_chown=1
+        fi
+    done
+    if [ "$need_chown" -eq 1 ]; then
+        chown -R 10001:10001 "$db_dir"
     fi
 
     # Collect numeric GIDs from dialout/uucp, optional SMS_HUB_SERIAL_GID, and any mapped /dev/ttyACM* /dev/ttyUSB*
     # so UID 10001 keeps serial access even after USB bridges are unplugged and hot-replugged on the host.
     gids="20"
+    add_gid() {
+        gid_val="$1"
+        case "$gid_val" in
+            ''|*[!0-9]*|0) return 0 ;;
+        esac
+        case ",${gids}," in
+            *",${gid_val},"*) ;;
+            *) gids="${gids},${gid_val}" ;;
+        esac
+    }
     if [ -n "${SMS_HUB_SERIAL_GID:-}" ]; then
-        gids="${gids},${SMS_HUB_SERIAL_GID}"
+        case "$SMS_HUB_SERIAL_GID" in
+            *[!0-9]*) echo "warning: ignoring non-numeric SMS_HUB_SERIAL_GID=$SMS_HUB_SERIAL_GID" >&2 ;;
+            *) add_gid "$SMS_HUB_SERIAL_GID" ;;
+        esac
     fi
     for dev in /dev/ttyACM* /dev/ttyUSB*; do
         if [ -c "$dev" ]; then
             dev_gid="$(stat -c '%g' "$dev" 2>/dev/null || true)"
-            if [ -n "$dev_gid" ] && [ "$dev_gid" != "0" ]; then
-                case ",${gids}," in
-                    *",${dev_gid},"*) ;;
-                    *) gids="${gids},${dev_gid}" ;;
-                esac
-            fi
+            add_gid "$dev_gid"
             chown 10001:10001 "$dev" 2>/dev/null || chmod 0666 "$dev" 2>/dev/null || true
         fi
     done

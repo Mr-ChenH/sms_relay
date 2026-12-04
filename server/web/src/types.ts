@@ -5,12 +5,21 @@ export interface PublicConfig {
   serialPorts?: string
 }
 
+export interface BridgeSlotStatus {
+  slot: number
+  deviceId: string
+  active: boolean
+  powerOn: boolean
+}
+
 export interface BridgeStatus {
   port: string
   bridgeId: string
   firmware: string
   slots: number
   activeSlots: number
+  deviceIds?: string[]
+  slotStates?: BridgeSlotStatus[]
   freeHeapKb: number
   uptimeSec: number
 }
@@ -72,6 +81,7 @@ export interface SMSList {
   page: number
   pageSize: number
   totalAll: number
+  version?: string | number
   earliestAt: string
 }
 
@@ -363,6 +373,7 @@ export interface VoWiFiConfig {
   imei?: string
   epdg?: string
   proxyUrl?: string
+  hasProxyPassword?: boolean
   ikePort?: number
   transport?: string
   sipPort?: number
@@ -384,6 +395,7 @@ export interface VoWiFiStateSnapshot {
   innerIp?: string
   pcscfIp?: string
   actionUrl?: string
+  actionPostData?: string
   lastError?: string
 }
 
@@ -408,9 +420,12 @@ export interface CallRecord {
 }
 
 export interface USSDResponse {
+  deviceId?: string
   channel: string
   text: string
   waitingReply: boolean
+  closed?: boolean
+  receivedAt?: string
 }
 
 export interface BackupSummary {

@@ -108,12 +108,14 @@ async function downloadBinary(url: string, fallbackName: string): Promise<string
   }
   if (!res.ok) {
     const text = await res.text()
+    let message = ''
     try {
       const parsed = JSON.parse(text) as { error?: string }
-      throw new Error(parsed.error || `下载失败 (${res.status})`)
+      message = (parsed.error || '').trim()
     } catch {
-      throw new Error(text.slice(0, 160) || `下载失败 (${res.status})`)
+      message = text.slice(0, 160).trim()
     }
+    throw new Error(message || `下载失败 (${res.status})`)
   }
   const blob = await res.blob()
   const filename = parseFilenameFromHeader(res.headers.get('Content-Disposition'), fallbackName)
@@ -124,7 +126,7 @@ async function downloadBinary(url: string, fallbackName: string): Promise<string
   document.body.appendChild(link)
   link.click()
   document.body.removeChild(link)
-  URL.revokeObjectURL(objectUrl)
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
   return filename
 }
 

@@ -109,9 +109,17 @@ const pagedLogs = computed(() => {
   return filteredLogs.value.slice(start, start + pageSize.value)
 })
 
+const userToggledTimeWindow = ref(false)
+
+function toggleTimeWindow() {
+  userToggledTimeWindow.value = true
+  timeWindowOnly.value = !timeWindowOnly.value
+}
+
 watch(
   () => props.focusContext?.commandId,
   (cmdId) => {
+    userToggledTimeWindow.value = false
     if (cmdId && focusTimestampMs.value !== null) {
       // Auto-enable 5-minute window only when logs exist inside that window; otherwise keep full slot logs visible while highlighting context
       timeWindowOnly.value = windowMatchedCount.value > 0
@@ -121,6 +129,12 @@ watch(
   },
   { immediate: true }
 )
+
+watch(windowMatchedCount, (count) => {
+  if (!userToggledTimeWindow.value && props.focusContext?.commandId && focusTimestampMs.value !== null && count > 0) {
+    timeWindowOnly.value = true
+  }
+})
 
 watch([query, deviceId, level, pageSize, timeWindowOnly], () => {
   page.value = 1
@@ -186,7 +200,7 @@ function exportLogs() {
   link.href = url
   link.download = 'sms-hub-logs.txt'
   link.click()
-  URL.revokeObjectURL(url)
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 async function clearLogs() {
@@ -241,7 +255,7 @@ function clearFilters() {
           v-if="focusTimestampMs !== null"
           :class="['btn small', timeWindowOnly ? 'is-active-filter' : '']"
           type="button"
-          @click="timeWindowOnly = !timeWindowOnly"
+          @click="toggleTimeWindow"
         >
           {{ timeWindowOnly ? '前后 5 分钟 ✓' : '仅看前后 5 分钟' }}
         </button>

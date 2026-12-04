@@ -113,9 +113,6 @@ func (b *Bridge) Close() error {
 	b.closeOnce.Do(func() {
 		close(b.done)
 		err = b.rwc.Close()
-		for _, slot := range b.slots {
-			close(slot.rxCh)
-		}
 	})
 	return err
 }
@@ -205,6 +202,11 @@ func (b *Bridge) handshake(ctx context.Context) (BridgeInfo, error) {
 }
 
 func (b *Bridge) readLoop() {
+	defer func() {
+		for _, slot := range b.slots {
+			close(slot.rxCh)
+		}
+	}()
 	var dec Decoder
 	buf := make([]byte, 1024)
 	frames := make([]Frame, 0, 8)

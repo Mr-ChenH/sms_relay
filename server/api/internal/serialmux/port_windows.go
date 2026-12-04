@@ -155,6 +155,7 @@ type winSerialPort struct {
 	closeOnce sync.Once
 	closed    bool
 	mu        sync.RWMutex
+	ioWG      sync.WaitGroup
 }
 
 func openSystemPort(name string, baud int) (io.ReadWriteCloser, error) {
@@ -235,9 +236,11 @@ func (p *winSerialPort) Read(buf []byte) (int, error) {
 		p.mu.RUnlock()
 		return 0, io.EOF
 	}
+	p.ioWG.Add(1)
 	h := p.handle
 	evt := p.readEvent
 	p.mu.RUnlock()
+	defer p.ioWG.Done()
 
 	_ = windows.ResetEvent(evt)
 	var ov windows.Overlapped
@@ -250,10 +253,15 @@ func (p *winSerialPort) Read(buf []byte) (int, error) {
 		}
 		waitStatus, waitErr := windows.WaitForSingleObject(evt, 200)
 		if waitErr != nil {
+			_ = windows.CancelIoEx(h, &ov)
+			_ = windows.GetOverlappedResult(h, &ov, &done, true)
 			return 0, waitErr
 		}
 		if waitStatus == uint32(windows.WAIT_TIMEOUT) {
 			_ = windows.CancelIoEx(h, &ov)
+			if resErr := windows.GetOverlappedResult(h, &ov, &done, true); resErr == nil && done > 0 {
+				return int(done), nil
+			}
 			return 0, nil
 		}
 		if err := windows.GetOverlappedResult(h, &ov, &done, true); err != nil {
@@ -278,9 +286,11 @@ func (p *winSerialPort) Write(buf []byte) (int, error) {
 		p.mu.RUnlock()
 		return 0, io.ErrClosedPipe
 	}
+	p.ioWG.Add(1)
 	h := p.handle
 	evt := p.writeEvt
 	p.mu.RUnlock()
+	defer p.ioWG.Done()
 
 	_ = windows.ResetEvent(evt)
 	var ov windows.Overlapped
@@ -293,10 +303,15 @@ func (p *winSerialPort) Write(buf []byte) (int, error) {
 		}
 		waitStatus, waitErr := windows.WaitForSingleObject(evt, 2000)
 		if waitErr != nil {
+			_ = windows.CancelIoEx(h, &ov)
+			_ = windows.GetOverlappedResult(h, &ov, &done, true)
 			return int(done), waitErr
 		}
 		if waitStatus == uint32(windows.WAIT_TIMEOUT) {
 			_ = windows.CancelIoEx(h, &ov)
+			if resErr := windows.GetOverlappedResult(h, &ov, &done, true); resErr == nil && int(done) == len(buf) {
+				return int(done), nil
+			}
 			return int(done), errors.New("serial write timed out")
 		}
 		if err := windows.GetOverlappedResult(h, &ov, &done, true); err != nil {
@@ -315,6 +330,7 @@ func (p *winSerialPort) Close() error {
 		p.mu.Unlock()
 		_, _, _ = procPurgeComm.Call(uintptr(h), purgeRxAbort|purgeTxAbort)
 		_ = windows.CancelIoEx(h, nil)
+		p.ioWG.Wait()
 		closeErr = windows.CloseHandle(h)
 		_ = windows.CloseHandle(p.readEvent)
 		_ = windows.CloseHandle(p.writeEvt)

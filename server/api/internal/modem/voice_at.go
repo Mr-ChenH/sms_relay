@@ -47,7 +47,7 @@ func (s *SlotSession) DialCellular(ctx context.Context, number string) error {
 	}
 	if done, ok := hasCompleteATFinalResponse(resp); !done || !ok {
 		summary := extractATErrorSummary(resp)
-		if strings.Contains(strings.ToUpper(s.modemModel), "ML307R") {
+		if strings.Contains(strings.ToUpper(s.ModemModel()), "ML307R") {
 			return fmt.Errorf("当前 ML307R 数传模组不支持蜂窝基站语音 (%s)，请切换使用「Wi-Fi Calling」通道拨打", summary)
 		}
 		return fmt.Errorf("蜂窝拨号被模组拒绝: %s", summary)
@@ -124,6 +124,14 @@ func (s *SlotSession) SendUSSDCellular(ctx context.Context, code string, cancel 
 	if code == "" {
 		return "", false, errors.New("USSD 指令不能为空")
 	}
+	if len(code) > 160 {
+		return "", false, errors.New("USSD 指令过长")
+	}
+	for _, r := range code {
+		if r < 0x20 || r == 0x7F || r == '"' || r == '\'' {
+			return "", false, errors.New("USSD 指令包含非法控制字符或引号")
+		}
+	}
 
 	// Drain any stale USSD URC
 	select {
@@ -131,7 +139,7 @@ func (s *SlotSession) SendUSSDCellular(ctx context.Context, code string, cancel 
 	default:
 	}
 
-	cmd := fmt.Sprintf(`AT+CUSD=1,"%s",15`, strings.ReplaceAll(code, `"`, ""))
+	cmd := fmt.Sprintf(`AT+CUSD=1,"%s",15`, code)
 	resp, execErr := s.wire.ExecAT(ctx, cmd, 8*time.Second)
 	if execErr != nil {
 		return "", false, execErr
@@ -148,6 +156,7 @@ func (s *SlotSession) SendUSSDCellular(ctx context.Context, code string, cancel 
 	// Otherwise wait up to 20s for async +CUSD URC
 	timer := time.NewTimer(20 * time.Second)
 	defer timer.Stop()
+	doneCh := s.sessionDone()
 	select {
 	case line := <-s.ussdCh:
 		msg, st, _ := parseCUSDPayload(line)
@@ -155,6 +164,10 @@ func (s *SlotSession) SendUSSDCellular(ctx context.Context, code string, cancel 
 			msg = line
 		}
 		return msg, st == 1, nil
+	case <-s.bridge.Done():
+		return "", false, errors.New("USB 桥接器已断开")
+	case <-doneCh:
+		return "", false, errors.New("模组会话已停止")
 	case <-ctx.Done():
 		return "", false, ctx.Err()
 	case <-timer.C:

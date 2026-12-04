@@ -42,11 +42,18 @@ type ProfileInfo struct {
 }
 
 type Client struct {
-	at ModemAT
+	at                ModemAT
+	isReservedChannel func(int) bool
 }
 
 func NewClient(at ModemAT) *Client {
 	return &Client{at: at}
+}
+
+// SetReservedChannelCheck registers a predicate identifying logical channels owned by
+// another subsystem (such as VoWiFi USIM/ISIM EAP-AKA) that openChannel must never close.
+func (c *Client) SetReservedChannelCheck(fn func(int) bool) {
+	c.isReservedChannel = fn
 }
 
 func (c *Client) Probe(ctx context.Context) error {
@@ -400,6 +407,9 @@ func (c *Client) openChannel(ctx context.Context, aid string) (int, error) {
 		}
 		if attempt == 0 {
 			for id := 1; id <= 4; id++ {
+				if c.isReservedChannel != nil && c.isReservedChannel(id) {
+					continue
+				}
 				_, _ = c.at.ExecAT(ctx, fmt.Sprintf("AT+CCHC=%d", id), 2*time.Second)
 			}
 		}

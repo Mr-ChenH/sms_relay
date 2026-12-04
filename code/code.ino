@@ -4,6 +4,8 @@
 #include <esp_idf_version.h>
 #include <esp_log.h>
 #include <esp_mac.h>
+#include <esp_partition.h>
+#include <esp_system.h>
 #include <esp_task_wdt.h>
 #include <nvs.h>
 #include <nvs_flash.h>
@@ -46,7 +48,7 @@ struct ModemSlot {
   uint32_t batchFirstByteUs;
 };
 
-// 默认初始化 desiredPowerOn = false（故障安全关断），仅在 NVS 确认首次出厂或读取到有效开启位时才置为 true
+// 默认初始化 desiredPowerOn = false（故障安全关断），仅在 NVS 读取到有效已保存开启位或收到显式开机指令时才置为 true
 static ModemSlot slots[MUX_SLOT_COUNT] = {
   {MUX_CH_SLOT0, &MODEM_UART_SLOT0, SLOT0_RX_PIN, SLOT0_TX_PIN, SLOT0_EN_PIN, DEFAULT_MODEM_BAUD, false, false, false, false, false, false, 0, 0, {}, 0, 0},
   {MUX_CH_SLOT1, &MODEM_UART_SLOT1, SLOT1_RX_PIN, SLOT1_TX_PIN, SLOT1_EN_PIN, DEFAULT_MODEM_BAUD, false, false, false, false, false, false, 0, 0, {}, 0, 0},
@@ -72,12 +74,16 @@ static const unsigned long RX_PARTIAL_FRAME_TIMEOUT_MS = 200UL;
 static const uint32_t UART_COALESCE_US = 1500U;
 static const uint32_t WDT_TIMEOUT_SEC = 8U;
 
-// NVS 持久化每槽手动开关意图（跨 ESP32-C3 自身复位/掉电重启保持关机，首次拉高 EN 前恢复）
-// 注意：严禁在页耗尽或版本异常时自动擦除默认 NVS 分区（否则会丢失既有手动关机记录），任何读取/初始化异常均采用故障安全关断（双槽关闭）
+// 独立 NVS 分区持久化每槽手动开关意图（跨 ESP32-C3 自身复位/掉电重启保持关机，首次拉高 EN 前恢复）
+// 注意：Arduino-ESP32 initArduino() 会在 setup() 之前初始化默认 "nvs" 分区，遇页耗尽/版本异常时会自动擦除默认 "nvs"。
+// 因此将关机意图隔离在独立分区 "smshub_cfg"（见 code/partitions.csv），绝不被 Arduino 核心隐式擦除；
+// 任何初始化/读取/校验异常均采用故障安全关断（双槽保持关闭），绝不回退为默认开启。
+static const char* NVS_PART_SMSHUB = "smshub_cfg";
 static const char* NVS_NS_SMSHUB = "smshub";
 static const char* NVS_KEY_SLOT_MASK = "slot_mask";
 static const uint8_t SLOT_NVS_MAGIC_MASK = 0xFCU;
 static const uint8_t SLOT_NVS_MAGIC_VAL  = 0xA0U;  // 高 6 位校验标记，兼容旧版纯 0x00..0x03
+static bool useDedicatedNvsPart = false;
 static bool nvsReady = false;
 static bool persistedValid = false;
 static uint8_t persistedSlotMask = 0x00U;
@@ -98,65 +104,130 @@ static void applyFailSafeSlotsOff() {
   }
 }
 
+static esp_err_t openSlotNvsHandle(nvs_handle_t* outHandle, nvs_open_mode_t mode) {
+  if (useDedicatedNvsPart) {
+    return nvs_open_from_partition(NVS_PART_SMSHUB, NVS_NS_SMSHUB, mode, outHandle);
+  }
+  return nvs_open(NVS_NS_SMSHUB, mode, outHandle);
+}
+
+static const uint8_t LEGACY_NOT_PRESENT = 0U;  // 默认 NVS 中不存在 smshub 命名空间（含被核心擦除重建的场景）
+static const uint8_t LEGACY_MIGRATED    = 1U;  // 成功读取并校验旧版 slot_mask
+static const uint8_t LEGACY_UNREADABLE  = 2U;  // 默认 NVS 不可读，或 smshub 命名空间存在但键缺失/读取失败/校验失败
+
+static uint8_t probeLegacyDefaultNvsMask(uint8_t* outMask) {
+  nvs_stats_t stats = {};
+  if (nvs_get_stats(nullptr, &stats) != ESP_OK) {
+    return LEGACY_UNREADABLE;
+  }
+  nvs_handle_t legacy = 0;
+  esp_err_t openErr = nvs_open(NVS_NS_SMSHUB, NVS_READONLY, &legacy);
+  if (openErr == ESP_ERR_NVS_NOT_FOUND) {
+    return LEGACY_NOT_PRESENT;
+  }
+  if (openErr != ESP_OK) {
+    return LEGACY_UNREADABLE;
+  }
+  uint8_t raw = 0;
+  esp_err_t err = nvs_get_u8(legacy, NVS_KEY_SLOT_MASK, &raw);
+  nvs_close(legacy);
+  if (err != ESP_OK) {
+    // 命名空间已存在但原键缺失或读取异常：属于旧状态读不出，禁止回退开启
+    return LEGACY_UNREADABLE;
+  }
+  const uint8_t hi = static_cast<uint8_t>(raw & SLOT_NVS_MAGIC_MASK);
+  if (hi != SLOT_NVS_MAGIC_VAL && hi != 0x00U) {
+    return LEGACY_UNREADABLE;
+  }
+  *outMask = static_cast<uint8_t>(raw & 0x03U);
+  return LEGACY_MIGRATED;
+}
+
 static void initAndLoadSlotStateFromNvs() {
   applyFailSafeSlotsOff();
   nvsReady = false;
   persistedValid = false;
+  useDedicatedNvsPart = false;
 
-  // 不调用 nvs_flash_erase()：若遇到 ESP_ERR_NVS_NO_FREE_PAGES / ESP_ERR_NVS_NEW_VERSION_FOUND 等异常，
-  // 保留分区原状并将双槽保持安全关闭，绝不因异常回退为默认开启
-  esp_err_t initErr = nvs_flash_init();
-  if (initErr != ESP_OK) {
+  const esp_partition_t* dedicatedPart = esp_partition_find_first(
+      ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, NVS_PART_SMSHUB);
+  if (dedicatedPart != nullptr) {
+    // 独立分区不调用 nvs_flash_erase_partition()：若发生页耗尽或结构异常，保持双槽安全关闭
+    esp_err_t partErr = nvs_flash_init_partition(NVS_PART_SMSHUB);
+    if (partErr != ESP_OK) {
+      return;
+    }
+    useDedicatedNvsPart = true;
+  } else {
+    // 兼容未刷自定义分区表的旧板：仍禁止擦除默认 NVS
+    esp_err_t initErr = nvs_flash_init();
+    if (initErr != ESP_OK) {
+      return;
+    }
+  }
+
+  // 先以只读方式探测目标分区，避免 READWRITE 隐式创建空命名空间
+  nvs_handle_t roHandle = 0;
+  esp_err_t roOpenErr = openSlotNvsHandle(&roHandle, NVS_READONLY);
+  if (roOpenErr == ESP_OK) {
+    uint8_t raw = 0;
+    esp_err_t getErr = nvs_get_u8(roHandle, NVS_KEY_SLOT_MASK, &raw);
+    nvs_close(roHandle);
+    nvsReady = true;
+    if (getErr == ESP_OK) {
+      const uint8_t hi = static_cast<uint8_t>(raw & SLOT_NVS_MAGIC_MASK);
+      if (hi == SLOT_NVS_MAGIC_VAL || hi == 0x00U) {
+        persistedSlotMask = static_cast<uint8_t>(raw & 0x03U);
+        persistedValid = true;
+        for (size_t i = 0; i < MUX_SLOT_COUNT; ++i) {
+          slots[i].desiredPowerOn = ((persistedSlotMask & (1U << i)) != 0U);
+        }
+        return;
+      }
+    }
+    // 目标命名空间已存在但 slot_mask 缺失、读取失败或校验位损坏：保持双槽安全关断，绝不自动写入 0x03
+    applyFailSafeSlotsOff();
+    return;
+  }
+  if (roOpenErr != ESP_ERR_NVS_NOT_FOUND) {
+    // 分区读取异常：保持双槽关闭
+    applyFailSafeSlotsOff();
     return;
   }
 
-  nvs_handle_t handle = 0;
-  esp_err_t openErr = nvs_open(NVS_NS_SMSHUB, NVS_READWRITE, &handle);
-  if (openErr != ESP_OK) {
-    return;
+  // 目标分区尚无 smshub 命名空间：
+  // 1) 若存在独立分区，仅在成功读取并校验通过旧默认 NVS 中的 slot_mask 时迁移写入该明确掩码；
+  // 2) 其余情况（包含旧默认 NVS 被 Arduino 核心擦除重建导致 NOT_FOUND、读取/校验失败或无独立出厂标记）
+  //    一律保持双槽关闭且绝不自动写入 0x03，等待宿主机/用户通过显式开机指令建立持久化记录。
+  if (useDedicatedNvsPart) {
+    uint8_t migratedMask = 0x00U;
+    if (probeLegacyDefaultNvsMask(&migratedMask) == LEGACY_MIGRATED) {
+      nvs_handle_t rwHandle = 0;
+      if (openSlotNvsHandle(&rwHandle, NVS_READWRITE) != ESP_OK) {
+        applyFailSafeSlotsOff();
+        return;
+      }
+      nvsReady = true;
+      const uint8_t encoded = static_cast<uint8_t>(SLOT_NVS_MAGIC_VAL | (migratedMask & 0x03U));
+      esp_err_t setErr = nvs_set_u8(rwHandle, NVS_KEY_SLOT_MASK, encoded);
+      esp_err_t commitErr = (setErr == ESP_OK) ? nvs_commit(rwHandle) : setErr;
+      nvs_close(rwHandle);
+      if (setErr == ESP_OK && commitErr == ESP_OK) {
+        persistedSlotMask = migratedMask;
+        persistedValid = true;
+        for (size_t i = 0; i < MUX_SLOT_COUNT; ++i) {
+          slots[i].desiredPowerOn = ((migratedMask & (1U << i)) != 0U);
+        }
+      } else {
+        nvsReady = false;
+        applyFailSafeSlotsOff();
+      }
+      return;
+    }
   }
+
+  // 无有效已保存记录且缺乏独立出厂标记：默认双槽保持关闭，允许后续显式开机命令写入新记录
   nvsReady = true;
-
-  uint8_t raw = 0;
-  esp_err_t getErr = nvs_get_u8(handle, NVS_KEY_SLOT_MASK, &raw);
-  if (getErr == ESP_OK) {
-    const uint8_t hi = static_cast<uint8_t>(raw & SLOT_NVS_MAGIC_MASK);
-    if (hi == SLOT_NVS_MAGIC_VAL || hi == 0x00U) {
-      persistedSlotMask = static_cast<uint8_t>(raw & 0x03U);
-      persistedValid = true;
-      for (size_t i = 0; i < MUX_SLOT_COUNT; ++i) {
-        slots[i].desiredPowerOn = ((persistedSlotMask & (1U << i)) != 0U);
-      }
-    } else {
-      // 存储字节校验位损坏：按读取异常处理，保持双槽关闭
-      applyFailSafeSlotsOff();
-    }
-    nvs_close(handle);
-    return;
-  }
-
-  if (getErr == ESP_ERR_NVS_NOT_FOUND) {
-    // 明确区分首次使用：尚无记录时写入初始双槽开启状态 (0xA3)；仅当首次写入并提交成功时开启双槽
-    const uint8_t defaultMask = 0x03U;
-    const uint8_t encoded = static_cast<uint8_t>(SLOT_NVS_MAGIC_VAL | defaultMask);
-    esp_err_t setErr = nvs_set_u8(handle, NVS_KEY_SLOT_MASK, encoded);
-    esp_err_t commitErr = (setErr == ESP_OK) ? nvs_commit(handle) : setErr;
-    nvs_close(handle);
-    if (setErr == ESP_OK && commitErr == ESP_OK) {
-      persistedSlotMask = defaultMask;
-      persistedValid = true;
-      for (size_t i = 0; i < MUX_SLOT_COUNT; ++i) {
-        slots[i].desiredPowerOn = true;
-      }
-    } else {
-      nvsReady = false;
-      applyFailSafeSlotsOff();
-    }
-    return;
-  }
-
-  // 其他已有状态读取异常（如 Flash 读取/CRC 错误）：保持双槽安全关闭
-  nvs_close(handle);
   applyFailSafeSlotsOff();
 }
 
@@ -168,7 +239,7 @@ static bool persistDesiredSlotState() {
   }
 
   nvs_handle_t handle = 0;
-  if (nvs_open(NVS_NS_SMSHUB, NVS_READWRITE, &handle) != ESP_OK) {
+  if (openSlotNvsHandle(&handle, NVS_READWRITE) != ESP_OK) {
     return false;
   }
   const uint8_t encoded = static_cast<uint8_t>(SLOT_NVS_MAGIC_VAL | (mask & 0x03U));
@@ -458,75 +529,99 @@ static void dispatchFrame(uint8_t channel, uint8_t type, const uint8_t* payload,
 
 static void feedRxByte(uint8_t byte);
 
-// 当帧头非法或 CRC 失败时，从 rxRaw[1..] 向后滑动重扫下一个 0xA5，绝不吞掉已缓冲的真实帧起始字节
-static void resyncRxBuffer() {
+// 静态帧载荷缓冲区，避免在 ESP32-C3 8KB loopTask 栈上分配 1KB+ 局部数组
+static uint8_t rxFramePayload[MUX_MAX_PAYLOAD];
+
+// 在 rxRaw 中原地向右查找下一个 0xA5 帧头起始位置并 memmove 对齐，零递归、零栈拷贝
+static void dropFirstRxByteAndAlign() {
   if (rxRawLen <= 1) {
     rxRawLen = 0;
     return;
   }
-  uint8_t tail[MUX_MAX_FRAME];
-  uint16_t tailLen = rxRawLen - 1;
-  memcpy(tail, &rxRaw[1], tailLen);
-  rxRawLen = 0;
-  for (uint16_t i = 0; i < tailLen; ++i) {
-    feedRxByte(tail[i]);
+  uint16_t start = 1;
+  while (start < rxRawLen && rxRaw[start] != MUX_MAGIC_0) {
+    ++start;
   }
-}
-
-static void feedRxByte(uint8_t byte) {
-  if (rxRawLen == 0) {
-    if (byte == MUX_MAGIC_0) {
-      rxRaw[0] = byte;
-      rxRawLen = 1;
-      rxFrameStartMs = millis();
-    }
+  if (start >= rxRawLen) {
+    rxRawLen = 0;
     return;
   }
+  uint16_t remaining = rxRawLen - start;
+  memmove(rxRaw, &rxRaw[start], remaining);
+  rxRawLen = remaining;
+  rxFrameStartMs = millis();
+}
 
-  if (rxRawLen == 1) {
-    if (byte == MUX_MAGIC_1) {
-      rxRaw[1] = byte;
-      rxRawLen = 2;
-    } else if (byte == MUX_MAGIC_0) {
+// 迭代消费 rxRaw 中所有已完成或需丢弃的前缀帧，彻底杜绝递归栈溢出
+static void processRxBuffer() {
+  while (rxRawLen > 0) {
+    if (rxRaw[0] != MUX_MAGIC_0) {
+      dropFirstRxByteAndAlign();
+      continue;
+    }
+    if (rxRawLen < 2) {
+      return;
+    }
+    if (rxRaw[1] != MUX_MAGIC_1) {
+      dropFirstRxByteAndAlign();
+      continue;
+    }
+    if (rxRawLen < 6) {
+      return;
+    }
+    uint16_t payloadLen = static_cast<uint16_t>(rxRaw[4]) | (static_cast<uint16_t>(rxRaw[5]) << 8);
+    if (!muxIsValidHostHeader(rxRaw[2], rxRaw[3], payloadLen)) {
+      dropFirstRxByteAndAlign();
+      continue;
+    }
+    uint16_t expectedTotal = 6U + payloadLen + 2U;
+    if (rxRawLen < expectedTotal) {
+      return;
+    }
+    uint16_t expectedCrc = static_cast<uint16_t>(rxRaw[6U + payloadLen]) |
+                           (static_cast<uint16_t>(rxRaw[7U + payloadLen]) << 8);
+    uint16_t actualCrc = muxCrc16Update(0xFFFF, &rxRaw[2], 4U + payloadLen);
+    if (actualCrc != expectedCrc) {
+      dropFirstRxByteAndAlign();
+      continue;
+    }
+    uint8_t ch = rxRaw[2];
+    uint8_t type = rxRaw[3];
+    if (payloadLen > 0) {
+      memcpy(rxFramePayload, &rxRaw[6], payloadLen);
+    }
+    uint16_t tailLen = rxRawLen - expectedTotal;
+    if (tailLen > 0) {
+      memmove(rxRaw, &rxRaw[expectedTotal], tailLen);
+      rxRawLen = tailLen;
       rxFrameStartMs = millis();
     } else {
       rxRawLen = 0;
     }
+    dispatchFrame(ch, type, rxFramePayload, payloadLen);
+  }
+}
+
+static void resyncRxBuffer() {
+  dropFirstRxByteAndAlign();
+  processRxBuffer();
+}
+
+static void feedRxByte(uint8_t byte) {
+  if (rxRawLen == 0) {
+    if (byte != MUX_MAGIC_0) {
+      return;
+    }
+    rxRaw[0] = byte;
+    rxRawLen = 1;
+    rxFrameStartMs = millis();
     return;
   }
-
+  if (rxRawLen >= MUX_MAX_FRAME) {
+    dropFirstRxByteAndAlign();
+  }
   rxRaw[rxRawLen++] = byte;
-
-  if (rxRawLen == 6) {
-    uint16_t payloadLen = static_cast<uint16_t>(rxRaw[4]) | (static_cast<uint16_t>(rxRaw[5]) << 8);
-    if (!muxIsValidHostHeader(rxRaw[2], rxRaw[3], payloadLen)) {
-      resyncRxBuffer();
-    }
-    return;
-  }
-
-  if (rxRawLen > 6) {
-    uint16_t payloadLen = static_cast<uint16_t>(rxRaw[4]) | (static_cast<uint16_t>(rxRaw[5]) << 8);
-    uint16_t expectedTotal = 6U + payloadLen + 2U;
-    if (rxRawLen >= expectedTotal) {
-      uint16_t expectedCrc = static_cast<uint16_t>(rxRaw[6U + payloadLen]) |
-                             (static_cast<uint16_t>(rxRaw[7U + payloadLen]) << 8);
-      uint16_t actualCrc = muxCrc16Update(0xFFFF, &rxRaw[2], 4U + payloadLen);
-      if (actualCrc == expectedCrc) {
-        uint8_t ch = rxRaw[2];
-        uint8_t type = rxRaw[3];
-        // 先复制/复位状态再分发，防止重入修改 rxRawLen
-        uint8_t framePayload[MUX_MAX_PAYLOAD];
-        if (payloadLen > 0) {
-          memcpy(framePayload, &rxRaw[6], payloadLen);
-        }
-        rxRawLen = 0;
-        dispatchFrame(ch, type, framePayload, payloadLen);
-      } else {
-        resyncRxBuffer();
-      }
-    }
-  }
+  processRxBuffer();
 }
 
 static void serviceUsbRx() {
@@ -605,7 +700,6 @@ static void serviceTimers() {
   unsigned long now = millis();
   if (rxRawLen > 0 && static_cast<unsigned long>(now - rxFrameStartMs) > RX_PARTIAL_FRAME_TIMEOUT_MS) {
     resyncRxBuffer();
-    rxRawLen = 0;
   }
 
   for (size_t i = 0; i < MUX_SLOT_COUNT; ++i) {

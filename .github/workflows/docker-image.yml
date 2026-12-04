@@ -24,7 +24,7 @@ permissions:
 
 concurrency:
   group: docker-image-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-push:
@@ -58,7 +58,8 @@ jobs:
             echo "images<<EOF"
             echo "$GHCR_LOWER"
             if [ "$DOCKERHUB_ENABLED" = "true" ]; then
-              echo "${DOCKERHUB_USER}/${DOCKERHUB_REPO}"
+              DOCKERHUB_LOWER="$(echo "${DOCKERHUB_USER}/${DOCKERHUB_REPO}" | tr '[:upper:]' '[:lower:]')"
+              echo "$DOCKERHUB_LOWER"
             fi
             echo "EOF"
           } >> "$GITHUB_OUTPUT"

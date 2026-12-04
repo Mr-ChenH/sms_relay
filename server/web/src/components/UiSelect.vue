@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
 
 export interface UiSelectOption {
@@ -195,7 +195,7 @@ function onTriggerKeyUp(ev: KeyboardEvent) {
   }
 }
 
-function onDocumentPointerDown(ev: MouseEvent) {
+function onDocumentPointerDown(ev: Event) {
   if (!open.value) return
   const target = ev.target as Node | null
   if (!target) return
@@ -207,8 +207,33 @@ function onWindowScroll(ev: Event) {
   if (!open.value) return
   const target = ev.target as Node | null
   if (target && menuRef.value?.contains(target)) return
+  const trigger = triggerRef.value
+  if (trigger) {
+    const rect = trigger.getBoundingClientRect()
+    if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) {
+      closeMenu(false)
+      return
+    }
+  }
   updatePosition()
 }
+
+function bindGlobalListeners() {
+  document.addEventListener('pointerdown', onDocumentPointerDown, true)
+  window.addEventListener('resize', updatePosition)
+  window.addEventListener('scroll', onWindowScroll, true)
+}
+
+function unbindGlobalListeners() {
+  document.removeEventListener('pointerdown', onDocumentPointerDown, true)
+  window.removeEventListener('resize', updatePosition)
+  window.removeEventListener('scroll', onWindowScroll, true)
+}
+
+watch(open, (isOpen) => {
+  if (isOpen) bindGlobalListeners()
+  else unbindGlobalListeners()
+})
 
 watch(
   () => props.disabled,
@@ -217,16 +242,8 @@ watch(
   }
 )
 
-onMounted(() => {
-  document.addEventListener('mousedown', onDocumentPointerDown, true)
-  window.addEventListener('resize', updatePosition)
-  window.addEventListener('scroll', onWindowScroll, true)
-})
-
 onBeforeUnmount(() => {
-  document.removeEventListener('mousedown', onDocumentPointerDown, true)
-  window.removeEventListener('resize', updatePosition)
-  window.removeEventListener('scroll', onWindowScroll, true)
+  unbindGlobalListeners()
 })
 </script>
 

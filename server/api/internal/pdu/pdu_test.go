@@ -269,3 +269,27 @@ func TestNormalizeSCTSTimestamp(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeDeliverRejectsStatusReportMTI2(t *testing.T) {
+	// SCA=00, FirstOctet=0x06 (MTI=2 = SMS-STATUS-REPORT)
+	raw := []byte{0x00, 0x06, 0x01, 0x04, 0x91, 0x10, 0x00, 0x00, 0x62, 0x11, 0x72, 0x21, 0x00, 0x00, 0x23, 0x00}
+	if _, err := DecodeDeliver(strings.ToUpper(hex.EncodeToString(raw))); err == nil {
+		t.Fatal("expected DecodeDeliver to reject SMS-STATUS-REPORT (MTI=2)")
+	}
+}
+
+func TestPack7BitAdds3GPPCRPaddingWhen7SpareBits(t *testing.T) {
+	// 7 septets ("1234567"): 49 bits -> 7 bytes with 7 spare bits in the final octet.
+	// Per 3GPP TS 23.038 §6.1.2.1.1, the 7 spare bits MUST be 0x0D (CR), not 0x00 ('@').
+	packed := pack7Bit([]byte{'1', '2', '3', '4', '5', '6', '7'}, 0)
+	if len(packed) != 7 {
+		t.Fatalf("packed len = %d, want 7", len(packed))
+	}
+	if got := packed[6] >> 1; got != 0x0D {
+		t.Fatalf("trailing 7 spare bits = 0x%02X, want 0x0D (CR padding)", got)
+	}
+	unpacked := unpack7Bit(packed, 7, 0)
+	if string(unpacked) != "1234567" {
+		t.Fatalf("round-trip unpacked = %q, want %q", string(unpacked), "1234567")
+	}
+}

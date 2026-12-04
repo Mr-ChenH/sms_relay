@@ -45,10 +45,8 @@ func main() {
 	healthcheck := flag.Bool("healthcheck", false, "probe local /api/health endpoint and exit")
 	flag.Parse()
 
-	addr := os.Getenv("SMS_HUB_API_ADDR")
-	if addr == "" {
-		addr = ":8080"
-	}
+	bindCfg := httpapi.ResolveBindConfig()
+	addr := bindCfg.ListenAddr
 	if *healthcheck {
 		os.Exit(runHealthcheck(addr))
 	}
@@ -95,14 +93,17 @@ func main() {
 	s.SetCommandCreatedHook(modemMgr.DispatchCommand)
 	lpaRunner := lpa.NewRunner(modemMgr, s)
 	vowifiMgr := vowifi.NewManager(s, modemMgr)
-	modemMgr.Start(ctx)
-	vowifiMgr.Start(ctx)
 
+	// Initialize HTTP API and register SMS/event notification hooks BEFORE starting modem/VoWiFi loops
+	// so inbound SMS arriving during startup never miss immediate dispatch wakeup.
 	notifier := notify.NewClient()
 	api := httpapi.New(s, notifier, lpaRunner)
 	defer api.Close()
 	api.SetBridgeController(modemMgr)
 	api.SetVoWiFiController(vowifiMgr)
+
+	modemMgr.Start(ctx)
+	vowifiMgr.Start(ctx)
 
 	s.EnsureMCPDefaults(os.Getenv("SMS_HUB_MCP_TOKEN"), os.Getenv("SMS_HUB_MCP_ALLOW_WRITE") == "true")
 	mcpAPI := mcpserver.New(s, mcpserver.Config{
@@ -172,28 +173,36 @@ func runSubscriptionReminders(ctx context.Context, s *store.Store, notifier *not
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	check := func() {
+		handledRuns := make(map[string]struct{})
 		for _, sub := range s.ClaimDueEsimSubscriptions(time.Now()) {
 			if sub.Type == "sms_keepalive" || sub.Type == "data_keepalive" {
 				run, err := s.StartKeepaliveRun(sub)
 				if err != nil {
-					notifySubscription(ctx, s, notifier, sub.TargetIDs, "eSIM 保活失败", fmt.Sprintf("%s / %s 无法启动保活任务：%v", sub.DeviceName, sub.ProfileName, err))
+					_, _ = notifySubscription(ctx, s, notifier, sub.TargetIDs, "eSIM 保活失败", fmt.Sprintf("%s / %s 无法启动保活任务：%v", sub.DeviceName, sub.ProfileName, err))
 					s.CompleteEsimSubscriptionReminder(sub.ID, false)
 					continue
 				}
 				if run.Stage == "failed" {
-					notified := notifySubscription(ctx, s, notifier, run.TargetIDs, "eSIM 保活失败", fmt.Sprintf("%s / %s：%s", sub.DeviceName, sub.ProfileName, run.Error))
-					if notified {
+					handledRuns[run.ID] = struct{}{}
+					notified, attempted := notifySubscription(ctx, s, notifier, run.TargetIDs, "eSIM 保活失败", fmt.Sprintf("%s / %s：%s", sub.DeviceName, sub.ProfileName, run.Error))
+					if notified || attempted == 0 {
 						s.MarkKeepaliveRunNotified(run.ID)
+					} else {
+						s.RecordKeepaliveNotificationAttempt(run.ID, false)
 					}
 					s.CompleteEsimSubscriptionReminder(sub.ID, false)
 				}
 				continue
 			}
 			body := fmt.Sprintf("%s / %s 到达充值提醒时间。%s", sub.DeviceName, sub.ProfileName, sub.RechargeAmount)
-			s.CompleteEsimSubscriptionReminder(sub.ID, notifySubscription(ctx, s, notifier, sub.TargetIDs, "eSIM 订阅提醒", body))
+			notified, _ := notifySubscription(ctx, s, notifier, sub.TargetIDs, "eSIM 订阅提醒", body)
+			s.CompleteEsimSubscriptionReminder(sub.ID, notified)
 		}
 
 		for _, run := range s.AdvanceKeepaliveRuns() {
+			if _, seen := handledRuns[run.ID]; seen {
+				continue
+			}
 			success := run.Stage == "completed"
 			title := "eSIM 保活完成"
 			var body string
@@ -213,11 +222,13 @@ func runSubscriptionReminders(ctx context.Context, s *store.Store, notifier *not
 				title = "eSIM 保活失败"
 				body = run.Error
 			}
-			notified := notifySubscription(ctx, s, notifier, run.TargetIDs, title, body)
-			if notified {
+			notified, attempted := notifySubscription(ctx, s, notifier, run.TargetIDs, title, body)
+			if notified || attempted == 0 {
 				s.MarkKeepaliveRunNotified(run.ID)
+			} else {
+				s.RecordKeepaliveNotificationAttempt(run.ID, false)
 			}
-			s.CompleteEsimSubscriptionReminder(run.SubscriptionID, success && notified)
+			s.CompleteEsimSubscriptionReminder(run.SubscriptionID, success && (notified || attempted == 0))
 		}
 	}
 	check()
@@ -231,13 +242,13 @@ func runSubscriptionReminders(ctx context.Context, s *store.Store, notifier *not
 	}
 }
 
-func notifySubscription(ctx context.Context, s *store.Store, notifier *notify.Client, targetIDs []string, title, body string) bool {
-	notified := false
+func notifySubscription(ctx context.Context, s *store.Store, notifier *notify.Client, targetIDs []string, title, body string) (notified bool, attempted int) {
 	for _, target := range s.SubscriptionAppriseTargets(targetIDs) {
 		service, ok := s.FindAppriseService(target.ServiceID)
 		if !ok || !service.Enabled {
 			continue
 		}
+		attempted++
 		message := notify.Message{
 			Event: "esim.subscription",
 			Tags:  target.Tags,
@@ -254,5 +265,5 @@ func notifySubscription(ctx context.Context, s *store.Store, notifier *notify.Cl
 		}
 		s.UpdateAppriseTargetStatus(target.ID, status, result.Message)
 	}
-	return notified
+	return notified, attempted
 }

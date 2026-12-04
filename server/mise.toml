@@ -6,7 +6,7 @@ node = "20"
 
 [env]
 _.path = ["./web/node_modules/.bin"]
-SMS_HUB_API_ADDR = ":8080"
+SMS_HUB_API_ADDR = "127.0.0.1:8080"
 SMS_HUB_DB_PATH = "../data/smshub.db"
 
 [tasks.install]

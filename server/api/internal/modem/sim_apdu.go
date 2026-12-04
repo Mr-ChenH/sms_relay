@@ -18,10 +18,11 @@ import (
 // over AT+CSIM, with automatic fallback to AT+CCHO / AT+CGLA logical channels
 // when a modem restricts AT+CSIM basic channel AID selection.
 type SIMAPDUTransmitter struct {
-	session   *SlotSession
-	mu        sync.Mutex
-	closed    bool
-	logicalCh int
+	session     *SlotSession
+	mu          sync.Mutex
+	closed      bool
+	logicalCh   int
+	selectedAID string
 }
 
 func (s *SlotSession) NewSIMAPDUTransmitter() *SIMAPDUTransmitter {
@@ -63,6 +64,8 @@ func (t *SIMAPDUTransmitter) Transmit(ctx context.Context, req []byte) ([]byte, 
 			ch, openErr := t.openLogicalLocked(ctx, aidHex)
 			if openErr == nil && ch > 0 {
 				t.logicalCh = ch
+				t.selectedAID = aidHex
+				t.session.setReservedSIMChannel(ch)
 				// Synthesize minimal valid 3GPP ADF FCI TLV (62 04 82 02 41 38) + 9000
 				return []byte{0x62, 0x04, 0x82, 0x02, 0x41, 0x38, 0x90, 0x00}, nil
 			}
@@ -76,7 +79,17 @@ func (t *SIMAPDUTransmitter) Transmit(ctx context.Context, req []byte) ([]byte, 
 
 	// If an ADF is currently open on a logical channel via AT+CCHO, route subsequent APDUs exclusively via AT+CGLA
 	if t.logicalCh > 0 {
-		return t.transmitCGLALocked(ctx, t.logicalCh, req)
+		resp, err := t.transmitCGLALocked(ctx, t.logicalCh, req)
+		if err != nil && t.selectedAID != "" {
+			// Self-heal if modem closed or invalidated our logical channel
+			t.closeLogicalLocked(ctx)
+			if ch, openErr := t.openLogicalLocked(ctx, t.selectedAID); openErr == nil && ch > 0 {
+				t.logicalCh = ch
+				t.session.setReservedSIMChannel(ch)
+				return t.transmitCGLALocked(ctx, t.logicalCh, req)
+			}
+		}
+		return resp, err
 	}
 
 	return t.transmitCSIMLocked(ctx, req)
@@ -145,8 +158,10 @@ func (t *SIMAPDUTransmitter) closeLogicalLocked(ctx context.Context) {
 	if t.logicalCh <= 0 {
 		return
 	}
-	_, _ = t.session.wire.ExecAT(ctx, fmt.Sprintf("AT+CCHC=%d", t.logicalCh), 3*time.Second)
+	ch := t.logicalCh
+	_, _ = t.session.wire.ExecAT(ctx, fmt.Sprintf("AT+CCHC=%d", ch), 3*time.Second)
 	t.logicalCh = 0
+	t.session.clearReservedSIMChannel(ch)
 }
 
 func (t *SIMAPDUTransmitter) transmitCGLALocked(ctx context.Context, ch int, apduBytes []byte) ([]byte, error) {

@@ -374,8 +374,8 @@ function profileLabel(profile: EsimProfile) {
             <span class="mono">号码：{{ profile.phoneNumber || '未填' }}</span>
             <span class="mono">SMSC：{{ effectiveSmscLabel(profile) }}</span>
           </div>
-          <div v-if="profile.detectedPhoneNumber && profile.detectedPhoneNumber !== profile.phoneNumber && editingId !== profile.id" class="adopt-phone-row">
-            <small class="mono">检测到读卡号：{{ profile.detectedPhoneNumber }}</small>
+          <div v-if="trustedDetectedPhone(profile) && trustedDetectedPhone(profile) !== profile.phoneNumber && editingId !== profile.id" class="adopt-phone-row">
+            <small class="mono">检测到读卡号：{{ trustedDetectedPhone(profile) }}</small>
             <button class="link-btn" type="button" :disabled="savingId === profile.id" @click="quickAdoptPhone(profile)">
               一键采纳
             </button>

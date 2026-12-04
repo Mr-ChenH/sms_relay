@@ -225,6 +225,7 @@ func (s *Store) ImportBackup(bundle BackupBundle, mode string) (BackupSummary, e
 
 	prevDevices := s.devices
 	prevSMS := s.sms
+	prevSMSDeliveries := s.smsDeliveries
 	prevServices := s.appriseServices
 	prevTargets := s.appriseTargets
 	prevRules := s.rules
@@ -241,7 +242,16 @@ func (s *Store) ImportBackup(bundle BackupBundle, mode string) (BackupSummary, e
 	prevNextID := s.nextID
 
 	restoredDevices := cloneSlice(bundle.Data.Devices)
+	seenDeviceIDs := make(map[string]struct{}, len(restoredDevices))
 	for i := range restoredDevices {
+		devKey := strings.TrimSpace(restoredDevices[i].DeviceID)
+		if devKey == "" {
+			return BackupSummary{}, wrapStoreErr(ErrValidation, "备份文件包含空 deviceId 的终端记录")
+		}
+		if _, dup := seenDeviceIDs[devKey]; dup {
+			return BackupSummary{}, wrapStoreErr(ErrValidation, fmt.Sprintf("备份文件包含重复的终端 deviceId: %s", devKey))
+		}
+		seenDeviceIDs[devKey] = struct{}{}
 		// Reset runtime online state on restored devices so the target host only marks real attached slots online.
 		if restoredDevices[i].Status == "online" {
 			restoredDevices[i].Status = "offline"
@@ -259,6 +269,8 @@ func (s *Store) ImportBackup(bundle BackupBundle, mode string) (BackupSummary, e
 
 	if mode == "full" {
 		s.sms = cloneSlice(bundle.Data.SMS)
+		s.smsVersion++
+		s.smsDeliveries = nil
 		s.esimTasks = cloneSlice(bundle.Data.EsimTasks)
 		s.keepaliveRuns = cloneSlice(bundle.Data.KeepaliveRuns)
 		s.callRecords = cloneSlice(bundle.Data.CallRecords)
@@ -267,7 +279,7 @@ func (s *Store) ImportBackup(bundle BackupBundle, mode string) (BackupSummary, e
 		s.commands = cloneSlice(bundle.Data.Commands)
 	}
 
-	s.normalizeLoadedState()
+	s.normalizeStateInMemoryLocked(false)
 	maxID := maxInt(prevNextID, bundle.Data.NextID)
 	maxID = maxInt(maxID, s.highestNumericIDLocked())
 	if maxID < 100 {
@@ -279,6 +291,7 @@ func (s *Store) ImportBackup(bundle BackupBundle, mode string) (BackupSummary, e
 		// Roll back memory state if SQLite transaction fails
 		s.devices = prevDevices
 		s.sms = prevSMS
+		s.smsDeliveries = prevSMSDeliveries
 		s.appriseServices = prevServices
 		s.appriseTargets = prevTargets
 		s.rules = prevRules
@@ -327,6 +340,7 @@ func (s *Store) replaceAllSQLiteTablesLocked() error {
 
 	tables := []string{
 		"devices",
+		"sms_deliveries",
 		"sms_messages",
 		"apprise_services",
 		"apprise_targets",

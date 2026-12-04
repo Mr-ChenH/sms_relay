@@ -1,11 +1,15 @@
 import { onBeforeUnmount, ref } from 'vue'
 import type { WsEventEnvelope } from '../types'
 
-export function useWebSocketEvents(onEvent: (event: WsEventEnvelope) => void) {
+export function useWebSocketEvents(
+  onEvent: (event: WsEventEnvelope) => void,
+  onAuthCheck?: () => Promise<void> | void
+) {
   const connected = ref(false)
   let ws: WebSocket | null = null
   let reconnectTimer: number | null = null
   let backoffMs = 500
+  let consecutiveFailures = 0
   let stopped = false
 
   function clearReconnectTimer() {
@@ -47,6 +51,7 @@ export function useWebSocketEvents(onEvent: (event: WsEventEnvelope) => void) {
       if (ws !== socket) return
       connected.value = true
       backoffMs = 500
+      consecutiveFailures = 0
     }
 
     socket.onmessage = (ev) => {
@@ -68,7 +73,14 @@ export function useWebSocketEvents(onEvent: (event: WsEventEnvelope) => void) {
     socket.onclose = () => {
       if (ws === socket) {
         ws = null
+        const wasConnected = connected.value
         connected.value = false
+        if (!wasConnected) {
+          consecutiveFailures++
+          if (consecutiveFailures === 2 && onAuthCheck) {
+            void onAuthCheck()
+          }
+        }
         scheduleReconnect()
       }
     }
@@ -92,6 +104,7 @@ export function useWebSocketEvents(onEvent: (event: WsEventEnvelope) => void) {
   function restart() {
     stopped = false
     backoffMs = 500
+    consecutiveFailures = 0
     if (ws) {
       const cur = ws
       ws = null

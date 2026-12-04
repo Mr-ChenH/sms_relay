@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { api } from '../api'
 import AppIcon from '../components/AppIcon.vue'
 import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
@@ -22,6 +22,7 @@ import { copyText, displayDeviceName, shortDeviceName, statusClass } from '../ut
 const props = defineProps<{
   devices: Device[]
   publicBaseUrl: string
+  refreshTick?: number
 }>()
 
 const appriseServices = defineModel<AppriseService[]>('appriseServices', { required: true })
@@ -155,6 +156,15 @@ async function loadMetadata() {
 onMounted(() => {
   void loadMetadata()
 })
+
+watch(
+  () => props.refreshTick,
+  (tick, prev) => {
+    if (tick !== undefined && prev !== undefined && tick !== prev) {
+      void loadMetadata()
+    }
+  }
+)
 
 async function updateMcpToggle(patch: { enabled?: boolean; allowWrite?: boolean; regenerateToken?: boolean }) {
   if (mcpBusy.value) return
@@ -674,13 +684,14 @@ async function testTarget(target: AppriseTarget) {
 
 function editRoutingRule(rule: RoutingRule) {
   editingRoutingRuleId.value = rule.id
+  const existingTargetIds = new Set(channels.value.map((t) => t.id))
   routingRuleForm.value = {
     name: rule.name,
     senderContains: rule.senderContains || '',
     bodyKeywordsText: (rule.bodyKeywords || []).join(','),
     deviceIds: [...(rule.deviceIds || [])],
     tagsText: (rule.tags || []).join(','),
-    targetIds: [...(rule.targetIds || [])],
+    targetIds: (rule.targetIds || []).filter((id) => existingTargetIds.has(id)),
     enabled: rule.enabled
   }
   showRoutingRuleForm.value = true
@@ -907,7 +918,7 @@ async function deleteRoutingRule(rule: RoutingRule) {
                 type="checkbox"
                 :checked="mcpEnabled"
                 :disabled="mcpBusy"
-                @change="updateMcpToggle({ enabled: ($event.target as HTMLInputElement).checked })"
+                @change="(ev) => { const el = ev.target as HTMLInputElement; const next = el.checked; el.checked = mcpEnabled; void updateMcpToggle({ enabled: next }) }"
               >
               <span class="ui-switch-track"></span>
             </span>
@@ -923,7 +934,7 @@ async function deleteRoutingRule(rule: RoutingRule) {
                 type="checkbox"
                 :checked="mcpAllowWrite"
                 :disabled="mcpBusy || !mcpEnabled"
-                @change="updateMcpToggle({ allowWrite: ($event.target as HTMLInputElement).checked })"
+                @change="(ev) => { const el = ev.target as HTMLInputElement; const next = el.checked; el.checked = mcpAllowWrite; void updateMcpToggle({ allowWrite: next }) }"
               >
               <span class="ui-switch-track"></span>
             </span>
@@ -1411,7 +1422,7 @@ async function deleteRoutingRule(rule: RoutingRule) {
                 v-for="target in channels"
                 :key="target.id"
                 type="button"
-                :disabled="!target.enabled"
+                :disabled="!target.enabled && !routingRuleForm.targetIds.includes(target.id)"
                 :class="['check-chip', { selected: routingRuleForm.targetIds.includes(target.id) }]"
                 @click="toggleRuleTarget(target.id)"
               >

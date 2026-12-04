@@ -164,3 +164,33 @@ func TestClientSupportsPluggableProviderRegistration(t *testing.T) {
 		t.Fatalf("expected unknown provider failure, got %+v", unknown)
 	}
 }
+
+func TestHermesSendDoesNotFollowRedirectOrLeakSecret(t *testing.T) {
+	var leakedSecret string
+	evilSink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leakedSecret = r.Header.Get("X-Gitlab-Token")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evilSink.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evilSink.URL+"/steal", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	res := NewClient().Send(
+		context.Background(),
+		"hermes",
+		redirector.URL,
+		time.Second,
+		map[string]string{"secret": "never-leak-this-secret"},
+		map[string]string{"route": "smshub"},
+		Message{Body: "secret test"},
+	)
+	if leakedSecret != "" {
+		t.Fatalf("webhook secret leaked across redirect: %q", leakedSecret)
+	}
+	if res.OK || res.StatusCode != http.StatusFound {
+		t.Fatalf("expected non-followed 302 result, got %+v", res)
+	}
+}

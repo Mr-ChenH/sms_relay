@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { api } from '../api'
 import { useToast } from '../composables/useToast'
-import type { BridgeStatus, PublicConfig } from '../types'
+import type { BridgeSlotStatus, BridgeStatus, PublicConfig } from '../types'
 import AppIcon from './AppIcon.vue'
+
+const props = defineProps<{
+  refreshTick?: number
+}>()
 
 const emit = defineEmits<{
   rescan: []
@@ -14,8 +18,13 @@ const { toastSuccess, toastWarn, toastError } = useToast()
 const publicConfig = ref<PublicConfig | null>(null)
 const bridges = ref<BridgeStatus[]>([])
 const rescanBusy = ref(false)
+const slotPowerBusyKey = ref('')
 const showWiring = ref(false)
 const showBridgeDetails = ref(false)
+
+const hasInactiveBridgeSlot = computed(() =>
+  bridges.value.some((b) => (b.slotStates || []).some((s) => !s.active))
+)
 
 function formatUptime(sec: number) {
   if (!sec || sec <= 0) return '-'
@@ -57,9 +66,42 @@ async function rescanPorts() {
   }
 }
 
+async function toggleBridgeSlotPower(bridge: BridgeStatus, slot: BridgeSlotStatus, powerOn: boolean) {
+  const key = `${bridge.bridgeId}:${slot.slot}`
+  if (slotPowerBusyKey.value) return
+  slotPowerBusyKey.value = key
+  try {
+    const res = await api.post<{ slot: BridgeSlotStatus; bridges?: BridgeStatus[] }>(
+      `/api/admin/bridges/${encodeURIComponent(bridge.bridgeId)}/slots/${slot.slot}/power`,
+      { powerOn }
+    )
+    if (res.bridges) {
+      bridges.value = res.bridges
+    } else {
+      await loadBridgeInfo()
+    }
+    toastSuccess(powerOn ? `已开启 ${bridge.bridgeId} 插槽 ${slot.slot} 并上线模组` : `已关闭 ${bridge.bridgeId} 插槽 ${slot.slot}`)
+    emit('rescan')
+  } catch (err) {
+    toastError(err instanceof Error ? err.message : powerOn ? '开启插槽失败' : '关闭插槽失败')
+    await loadBridgeInfo()
+  } finally {
+    slotPowerBusyKey.value = ''
+  }
+}
+
 onMounted(() => {
   void loadBridgeInfo()
 })
+
+watch(
+  () => props.refreshTick,
+  (tick, prev) => {
+    if (tick !== undefined && prev !== undefined && tick !== prev) {
+      void loadBridgeInfo()
+    }
+  }
+)
 </script>
 
 <template>
@@ -97,7 +139,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <div v-if="bridges.length > 0 && showBridgeDetails" class="bridge-topo-strip">
+    <div v-if="bridges.length > 0 && (showBridgeDetails || hasInactiveBridgeSlot)" class="bridge-topo-strip">
       <div v-for="b in bridges" :key="b.port" class="bridge-card">
         <div class="bridge-card-head">
           <div>
@@ -110,6 +152,37 @@ onMounted(() => {
           <div><span>活跃模组插槽</span><b>{{ b.activeSlots }} / {{ b.slots }} 路</b></div>
           <div><span>桥接空闲内存</span><b>{{ b.freeHeapKb }} KB</b></div>
           <div><span>桥接运行时长</span><b>{{ formatUptime(b.uptimeSec) }}</b></div>
+        </div>
+        <div v-if="b.slotStates && b.slotStates.length > 0" class="toolbar top-gap" style="flex-wrap: wrap; gap: 8px">
+          <div
+            v-for="st in b.slotStates"
+            :key="st.deviceId"
+            class="toolbar"
+            style="gap: 6px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 8px"
+          >
+            <span class="mono" style="font-size: 12px">插槽 {{ st.slot }}</span>
+            <span :class="['status', st.active ? 'ok' : st.powerOn ? 'warn' : 'gray']">
+              {{ st.active ? '在线' : st.powerOn ? '已供电/未响应' : '已关机' }}
+            </span>
+            <button
+              v-if="!st.active"
+              class="btn small primary"
+              type="button"
+              :disabled="Boolean(slotPowerBusyKey)"
+              @click="toggleBridgeSlotPower(b, st, true)"
+            >
+              {{ slotPowerBusyKey === `${b.bridgeId}:${st.slot}` ? '开机中...' : '显式开机' }}
+            </button>
+            <button
+              v-else
+              class="btn small"
+              type="button"
+              :disabled="Boolean(slotPowerBusyKey)"
+              @click="toggleBridgeSlotPower(b, st, false)"
+            >
+              {{ slotPowerBusyKey === `${b.bridgeId}:${st.slot}` ? '关机中...' : '关机' }}
+            </button>
+          </div>
         </div>
       </div>
     </div>

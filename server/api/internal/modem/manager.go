@@ -12,6 +12,7 @@ import (
 	"sms-forwarding/server/api/internal/lpa"
 	"sms-forwarding/server/api/internal/model"
 	"sms-forwarding/server/api/internal/serialmux"
+	"sms-forwarding/server/api/internal/store"
 )
 
 type Config struct {
@@ -132,6 +133,13 @@ func (m *Manager) Rescan(ctx context.Context) []model.BridgeStatus {
 	if !m.Enabled() {
 		return nil
 	}
+	// Long-lived slot workers and newly discovered bridges MUST be bound to the manager's
+	// lifecycle context rather than a caller's short-lived HTTP request context.
+	runCtx := m.baseContext()
+	if runCtx == nil {
+		runCtx = ctx
+	}
+
 	m.mu.RLock()
 	var inactive []*SlotSession
 	for _, mb := range m.bridges {
@@ -144,14 +152,19 @@ func (m *Manager) Rescan(ctx context.Context) []model.BridgeStatus {
 	m.mu.RUnlock()
 
 	for _, ss := range inactive {
-		if ss.Start(ctx) {
+		if ctx.Err() != nil {
+			break
+		}
+		if ss.Start(runCtx) {
 			m.mu.Lock()
 			m.sessions[ss.DeviceID()] = ss
 			m.mu.Unlock()
 		}
 	}
 
-	m.scanOnce(ctx)
+	if ctx.Err() == nil {
+		m.scanOnce(runCtx)
+	}
 	return m.Bridges()
 }
 
@@ -163,11 +176,19 @@ func (m *Manager) Bridges() []model.BridgeStatus {
 		info := mb.bridge.Info()
 		activeSlots := 0
 		var slotIDs []string
+		slotStates := make([]model.BridgeSlotStatus, 0, len(mb.slots))
 		for _, s := range mb.slots {
-			if s.IsActive() {
+			isActive := s.IsActive()
+			if isActive {
 				activeSlots++
 				slotIDs = append(slotIDs, s.DeviceID())
 			}
+			slotStates = append(slotStates, model.BridgeSlotStatus{
+				Slot:     s.slotIndex,
+				DeviceID: s.DeviceID(),
+				Active:   isActive,
+				PowerOn:  s.slot.IsDesiredPowerOn(),
+			})
 		}
 		out = append(out, model.BridgeStatus{
 			Port:        mb.portName,
@@ -176,11 +197,104 @@ func (m *Manager) Bridges() []model.BridgeStatus {
 			Slots:       info.Slots,
 			ActiveSlots: activeSlots,
 			DeviceIDs:   slotIDs,
+			SlotStates:  slotStates,
 			FreeHeapKB:  int(info.FreeHeap / 1024),
 			UptimeSec:   int64(info.UptimeMs / 1000),
 		})
 	}
 	return out
+}
+
+// FindBridgeSlotByDeviceID locates a connected physical bridge slot by its terminal deviceId (e.g. "c3-xxx-slot1"),
+// even when the slot is currently powered off and not yet registered in SQLite.
+func (m *Manager) FindBridgeSlotByDeviceID(deviceID string) (string, int, bool) {
+	target := strings.TrimSpace(deviceID)
+	if target == "" {
+		return "", 0, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, mb := range m.bridges {
+		bridgeID := mb.bridge.Info().BridgeID
+		for _, ss := range mb.slots {
+			if strings.EqualFold(ss.DeviceID(), target) {
+				return bridgeID, ss.slotIndex, true
+			}
+		}
+	}
+	return "", 0, false
+}
+
+// PowerSlot explicitly powers on or off a physical slot on a connected USB bridge by (bridgeID, 1-based slot).
+// This allows enabling a newly connected board whose slots default to OFF before any device record exists in SQLite.
+func (m *Manager) PowerSlot(ctx context.Context, bridgeID string, slot int, powerOn bool) (model.BridgeSlotStatus, error) {
+	key := strings.TrimSpace(bridgeID)
+	if key == "" || slot <= 0 {
+		return model.BridgeSlotStatus{}, store.ErrValidation
+	}
+	m.mu.RLock()
+	var target *SlotSession
+	for _, mb := range m.bridges {
+		info := mb.bridge.Info()
+		if !strings.EqualFold(info.BridgeID, key) && !strings.EqualFold(mb.portName, key) {
+			continue
+		}
+		for _, ss := range mb.slots {
+			if ss.slotIndex == slot {
+				target = ss
+				break
+			}
+		}
+		if target != nil {
+			break
+		}
+	}
+	m.mu.RUnlock()
+	if target == nil {
+		return model.BridgeSlotStatus{}, store.ErrNotFound
+	}
+
+	cmdCtx, cancel := context.WithTimeout(ctx, 28*time.Second)
+	defer cancel()
+
+	var err error
+	if powerOn {
+		err = target.PowerOnAndStart(m.baseContext(), cmdCtx)
+		if target.IsActive() {
+			m.mu.Lock()
+			m.sessions[target.DeviceID()] = target
+			m.mu.Unlock()
+		}
+	} else {
+		err = target.PowerOffSlot(cmdCtx)
+		if !target.IsActive() {
+			m.mu.Lock()
+			if m.sessions[target.DeviceID()] == target {
+				delete(m.sessions, target.DeviceID())
+			}
+			m.mu.Unlock()
+		}
+	}
+
+	status := model.BridgeSlotStatus{
+		Slot:     target.slotIndex,
+		DeviceID: target.DeviceID(),
+		Active:   target.IsActive(),
+		PowerOn:  target.slot.IsDesiredPowerOn(),
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, serialmux.ErrModemPowerOff):
+			return status, errors.New("外部模组电源 (J1 MODEM_5V) 未接通，无法上电开启槽位")
+		case errors.Is(err, serialmux.ErrPowerNVSPersist) && !powerOn:
+			return status, errors.New("已关机 (EN=LOW, TX=LOW)，但跨重启保存失败（桥接器 NVS 写入异常）")
+		case errors.Is(err, serialmux.ErrPowerNVSPersist):
+			return status, errors.New("已开机，但跨重启保存失败（桥接器 NVS 写入异常）")
+		default:
+			return status, err
+		}
+	}
+	return status, nil
 }
 
 // DispatchCommand satisfies Store.SetCommandCreatedHook.
@@ -466,6 +580,7 @@ func (m *Manager) attachPort(ctx context.Context, portName string, rwc io.ReadWr
 		select {
 		case <-bridge.Done():
 		case <-ctx.Done():
+			_ = bridge.Close()
 		}
 		for _, ss := range slots {
 			ss.Stop()

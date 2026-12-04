@@ -113,7 +113,7 @@ const emit = defineEmits<{
                 type="checkbox"
                 :checked="sub.enabled"
                 :disabled="togglingId === sub.id"
-                @change="emit('toggle', sub)"
+                @change="(ev) => { (ev.target as HTMLInputElement).checked = sub.enabled; emit('toggle', sub) }"
               />
               <span class="ui-switch-track"></span>
             </label>

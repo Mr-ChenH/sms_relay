@@ -2,9 +2,12 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,8 +25,10 @@ import (
 )
 
 const (
-	deviceOnlineTimeout = 45 * time.Second
-	commandClaimTimeout = 2 * time.Minute
+	deviceOnlineTimeout              = 45 * time.Second
+	commandClaimTimeout              = 2 * time.Minute
+	maxKeepaliveNotificationAttempts = 5
+	maxKeepaliveNotificationAge      = 24 * time.Hour
 )
 
 type Store struct {
@@ -32,6 +37,7 @@ type Store struct {
 	dbPath            string
 	devices           []model.Device
 	sms               []model.SMSMessage
+	smsDeliveries     []model.SMSDeliveryTask
 	appriseServices   []model.AppriseService
 	appriseTargets    []model.AppriseTarget
 	rules             []model.RoutingRule
@@ -46,6 +52,8 @@ type Store struct {
 	commands          []model.DeviceCommand
 	mcpSettings       model.MCPSettings
 	nextID            int
+	smsEpoch          string
+	smsVersion        uint64
 	lastDeviceDBSync  map[string]time.Time
 	dirtyDevices      map[string]struct{}
 	onCommandCreated  func(model.DeviceCommand, model.Device)
@@ -110,6 +118,10 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) normalizeLoadedState() {
+	s.normalizeStateInMemoryLocked(true)
+}
+
+func (s *Store) normalizeStateInMemoryLocked(persist bool) {
 	for i := range s.appriseServices {
 		s.appriseServices[i].Type = normalizeNotificationServiceType(s.appriseServices[i].Type)
 		s.appriseServices[i].NotifyTimeoutSeconds = normalizeNotifyTimeout(s.appriseServices[i].NotifyTimeoutSeconds)
@@ -147,7 +159,9 @@ func (s *Store) normalizeLoadedState() {
 			s.callRecords[i].State = "ended"
 			s.callRecords[i].Cause = "服务端重启结束通话"
 			s.callRecords[i].EndedAt = &nowBoot
-			s.dbUpsertCallRecordLocked(s.callRecords[i])
+			if persist {
+				s.dbUpsertCallRecordLocked(s.callRecords[i])
+			}
 		}
 	}
 	for i := range s.esimTasks {
@@ -168,7 +182,9 @@ func (s *Store) normalizeLoadedState() {
 			task.Progress = 0
 			task.UpdatedAt = now
 			task.History = append(task.History, model.EsimTaskEvent{Status: task.Status, Stage: task.Stage, Progress: task.Progress, CreatedAt: now})
-			s.dbUpsertEsimTaskLocked(*task)
+			if persist {
+				s.dbUpsertEsimTaskLocked(*task)
+			}
 		}
 	}
 	if s.nextID < 100 {
@@ -229,24 +245,51 @@ func (s *Store) appendLogLocked(entry model.LogEntry) {
 	s.emitEventLocked("log.appended", entry)
 }
 
-func (s *Store) appendCommandLocked(cmd model.DeviceCommand) {
-	s.commands = append(s.commands, cmd)
-	s.dbUpsertCommandLocked(cmd)
-	if len(s.commands) > maxRetainedCommands {
-		drop := len(s.commands) - maxRetainedCommands
-		kept := make([]model.DeviceCommand, 0, maxRetainedCommands)
-		removed := 0
-		for _, item := range s.commands {
-			if removed < drop && item.Status != "pending" && item.Status != "claimed" {
-				if s.db != nil {
-					_, _ = s.db.Exec(`DELETE FROM device_commands WHERE id = ?`, item.ID)
-				}
-				removed++
-				continue
-			}
-			kept = append(kept, item)
+func planAuditRetention(existing []model.AuditLog, added model.AuditLog) (kept []model.AuditLog, pruneIDs []string) {
+	all := make([]model.AuditLog, 0, len(existing)+1)
+	all = append(all, added)
+	all = append(all, existing...)
+	if len(all) <= maxRetainedAudit {
+		return all, nil
+	}
+	pruneIDs = make([]string, 0, len(all)-maxRetainedAudit)
+	for _, old := range all[maxRetainedAudit:] {
+		pruneIDs = append(pruneIDs, old.ID)
+	}
+	return all[:maxRetainedAudit], pruneIDs
+}
+
+func planCommandRetention(existing []model.DeviceCommand, added model.DeviceCommand) (kept []model.DeviceCommand, pruneIDs []string) {
+	totalAfter := len(existing) + 1
+	if totalAfter <= maxRetainedCommands {
+		kept = make([]model.DeviceCommand, 0, totalAfter)
+		kept = append(kept, existing...)
+		kept = append(kept, added)
+		return kept, nil
+	}
+	drop := totalAfter - maxRetainedCommands
+	kept = make([]model.DeviceCommand, 0, totalAfter)
+	pruneIDs = make([]string, 0, drop)
+	// Only prune pre-existing completed commands; never prune pending/claimed commands or the newly added command itself.
+	for _, item := range existing {
+		if len(pruneIDs) < drop && item.Status != "pending" && item.Status != "claimed" {
+			pruneIDs = append(pruneIDs, item.ID)
+			continue
 		}
-		s.commands = kept
+		kept = append(kept, item)
+	}
+	kept = append(kept, added)
+	return kept, pruneIDs
+}
+
+func (s *Store) appendCommandLocked(cmd model.DeviceCommand) {
+	kept, pruneIDs := planCommandRetention(s.commands, cmd)
+	s.commands = kept
+	s.dbUpsertCommandLocked(cmd)
+	for _, oldID := range pruneIDs {
+		if s.db != nil {
+			_, _ = s.db.Exec(`DELETE FROM device_commands WHERE id = ?`, oldID)
+		}
 	}
 	s.emitEventLocked("command.updated", cmd)
 }
@@ -423,6 +466,25 @@ func (s *Store) SMS(query string, page, pageSize int) model.SMSList {
 }
 
 func (s *Store) SMSFiltered(query, deviceID, category string, page, pageSize int) model.SMSList {
+	return s.SMSFilteredWithSender(query, deviceID, category, "", page, pageSize)
+}
+
+func newSMSEpoch() string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err == nil {
+		return hex.EncodeToString(raw[:])
+	}
+	return fmt.Sprintf("%x", time.Now().UnixNano())
+}
+
+func (s *Store) smsVersionTokenLocked() string {
+	if s.smsEpoch == "" {
+		s.smsEpoch = newSMSEpoch()
+	}
+	return fmt.Sprintf("%s-%d", s.smsEpoch, s.smsVersion)
+}
+
+func (s *Store) SMSFilteredWithSender(query, deviceID, category, sender string, page, pageSize int) model.SMSList {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -432,10 +494,14 @@ func (s *Store) SMSFiltered(query, deviceID, category string, page, pageSize int
 	q := strings.ToLower(strings.TrimSpace(query))
 	devFilter := strings.TrimSpace(deviceID)
 	catFilter := strings.TrimSpace(category)
-	if q != "" || devFilter != "" || catFilter != "" {
+	senderFilter := strings.TrimSpace(sender)
+	if q != "" || devFilter != "" || catFilter != "" || senderFilter != "" {
 		filtered := make([]model.SMSMessage, 0, len(items))
 		for _, item := range items {
 			if devFilter != "" && devFilter != "all" && item.DeviceID != devFilter {
+				continue
+			}
+			if senderFilter != "" && !strings.EqualFold(strings.TrimSpace(item.Sender), senderFilter) {
 				continue
 			}
 			switch catFilter {
@@ -471,6 +537,14 @@ func (s *Store) SMSFiltered(query, deviceID, category string, page, pageSize int
 	if pageSize < 1 || pageSize > 200 {
 		pageSize = 50
 	}
+	if len(items) > 0 {
+		totalPages := (len(items) + pageSize - 1) / pageSize
+		if page > totalPages {
+			page = totalPages
+		}
+	} else {
+		page = 1
+	}
 	start := (page - 1) * pageSize
 	end := start + pageSize
 	if start > len(items) {
@@ -483,7 +557,7 @@ func (s *Store) SMSFiltered(query, deviceID, category string, page, pageSize int
 	if len(s.sms) > 0 {
 		earliest = s.sms[len(s.sms)-1].Timestamp
 	}
-	return model.SMSList{Items: items[start:end], Total: len(items), Page: page, PageSize: pageSize, TotalAll: len(s.sms), EarliestAt: earliest}
+	return model.SMSList{Items: items[start:end], Total: len(items), Page: page, PageSize: pageSize, TotalAll: len(s.sms), Version: s.smsVersionTokenLocked(), EarliestAt: earliest}
 }
 
 func (s *Store) DeleteSMS(id string) error {
@@ -494,6 +568,8 @@ func (s *Store) DeleteSMS(id string) error {
 	for i, item := range s.sms {
 		if item.ID == targetID {
 			s.sms = append(s.sms[:i], s.sms[i+1:]...)
+			s.smsVersion++
+			s.removeSMSDeliveriesLocked(item.ID)
 			s.dbDeleteSMSLocked(item.ID)
 			s.appendAuditLocked(model.AuditLog{
 				ID:               s.nextIDStringLocked("audit"),
@@ -519,10 +595,14 @@ func (s *Store) UpdateSMSDeliveryStatus(id, status, summary string) (model.SMSMe
 	targetID := strings.TrimSpace(id)
 	for i := range s.sms {
 		if s.sms[i].ID == targetID {
-			s.sms[i].DeliveryStatus = status
-			s.sms[i].DeliverySummary = summary
 			updated := s.sms[i]
-			s.dbUpsertSMSLocked(updated)
+			updated.DeliveryStatus = status
+			updated.DeliverySummary = summary
+			if err := s.dbUpsertSMSLocked(updated); err != nil {
+				return model.SMSMessage{}, false
+			}
+			s.sms[i] = updated
+			s.smsVersion++
 			s.emitEventLocked("sms.updated", updated)
 			return updated, true
 		}
@@ -781,12 +861,38 @@ func (s *Store) DeleteAppriseTarget(targetID string) error {
 		if target.ID == targetID {
 			s.appriseTargets = append(s.appriseTargets[:i], s.appriseTargets[i+1:]...)
 			s.dbDeleteAppriseTargetLocked(targetID)
+			// Cascade-prune deleted target ID from routing rules and eSIM subscriptions so they remain editable.
+			for j := range s.rules {
+				if filtered, removed := removeStringItem(s.rules[j].TargetIDs, targetID); removed {
+					s.rules[j].TargetIDs = filtered
+					s.dbUpsertRuleLocked(s.rules[j])
+				}
+			}
+			for j := range s.esimSubscriptions {
+				if filtered, removed := removeStringItem(s.esimSubscriptions[j].TargetIDs, targetID); removed {
+					s.esimSubscriptions[j].TargetIDs = filtered
+					s.dbUpsertSubscriptionLocked(s.esimSubscriptions[j])
+				}
+			}
 			s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), Actor: "admin", DeviceName: "-", Action: "delete_apprise_target", ParameterSummary: target.Name, Result: "success", CreatedAt: time.Now()})
 			s.dbSaveNextIDLocked()
 			return nil
 		}
 	}
 	return wrapStoreErr(ErrNotFound, "apprise target not found")
+}
+
+func removeStringItem(items []string, target string) ([]string, bool) {
+	removed := false
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if item == target {
+			removed = true
+			continue
+		}
+		out = append(out, item)
+	}
+	return out, removed
 }
 
 func (s *Store) UpdateAppriseTargetStatus(targetID, status, description string) {
@@ -1505,19 +1611,26 @@ func (s *Store) StartKeepaliveRun(sub model.EsimSubscription) (model.EsimKeepali
 	s.dbUpsertKeepaliveRunLocked(run)
 	if len(s.keepaliveRuns) > maxRetainedKeepaliveRuns {
 		drop := len(s.keepaliveRuns) - maxRetainedKeepaliveRuns
-		kept := make([]model.EsimKeepaliveRun, 0, maxRetainedKeepaliveRuns)
-		removed := 0
-		for _, item := range s.keepaliveRuns {
-			if removed < drop && (item.Stage == "completed" || item.Stage == "failed") && item.NotificationSent {
-				if s.db != nil {
-					_, _ = s.db.Exec(`DELETE FROM keepalive_runs WHERE id = ?`, item.ID)
-				}
-				removed++
-				continue
+		evictBy := func(requireNotified bool) {
+			if drop <= 0 {
+				return
 			}
-			kept = append(kept, item)
+			kept := make([]model.EsimKeepaliveRun, 0, len(s.keepaliveRuns))
+			for _, item := range s.keepaliveRuns {
+				isTerminal := item.Stage == "completed" || item.Stage == "failed"
+				if drop > 0 && isTerminal && (!requireNotified || item.NotificationSent) {
+					if s.db != nil {
+						_, _ = s.db.Exec(`DELETE FROM keepalive_runs WHERE id = ?`, item.ID)
+					}
+					drop--
+					continue
+				}
+				kept = append(kept, item)
+			}
+			s.keepaliveRuns = kept
 		}
-		s.keepaliveRuns = kept
+		evictBy(true)
+		evictBy(false)
 	}
 	s.dbSaveNextIDLocked()
 	return run, nil
@@ -1529,15 +1642,21 @@ func (s *Store) AdvanceKeepaliveRuns() []model.EsimKeepaliveRun {
 
 	completed := make([]model.EsimKeepaliveRun, 0)
 	idChanged := false
+	now := time.Now()
 	for i := range s.keepaliveRuns {
 		run := &s.keepaliveRuns[i]
 		if run.Stage == "completed" || run.Stage == "failed" {
 			if !run.NotificationSent {
+				expired := !run.UpdatedAt.IsZero() && now.Sub(run.UpdatedAt) > maxKeepaliveNotificationAge
+				if run.NotificationAttempts >= maxKeepaliveNotificationAttempts || expired {
+					run.NotificationSent = true
+					s.dbUpsertKeepaliveRunLocked(*run)
+					continue
+				}
 				completed = append(completed, *run)
 			}
 			continue
 		}
-		now := time.Now()
 		device, ok := s.findDeviceLocked(run.DeviceID)
 		if !ok {
 			run.Stage, run.Error = "failed", "终端不存在"
@@ -1656,11 +1775,18 @@ func (s *Store) AdvanceKeepaliveRuns() []model.EsimKeepaliveRun {
 }
 
 func (s *Store) MarkKeepaliveRunNotified(id string) {
+	s.RecordKeepaliveNotificationAttempt(id, true)
+}
+
+func (s *Store) RecordKeepaliveNotificationAttempt(id string, sent bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.keepaliveRuns {
 		if s.keepaliveRuns[i].ID == id {
-			s.keepaliveRuns[i].NotificationSent = true
+			s.keepaliveRuns[i].NotificationAttempts++
+			if sent || s.keepaliveRuns[i].NotificationAttempts >= maxKeepaliveNotificationAttempts {
+				s.keepaliveRuns[i].NotificationSent = true
+			}
 			s.dbUpsertKeepaliveRunLocked(s.keepaliveRuns[i])
 			return
 		}
@@ -1848,10 +1974,15 @@ func (s *Store) updateCommandAuditLocked(commandID, status string) {
 func (s *Store) Commands() []model.DeviceCommand {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.commands == nil {
+	if len(s.commands) == 0 {
 		return []model.DeviceCommand{}
 	}
-	return append([]model.DeviceCommand{}, s.commands...)
+	// Return newest-first so REST responses align with WebSocket command.updated prepending.
+	out := make([]model.DeviceCommand, len(s.commands))
+	for i, cmd := range s.commands {
+		out[len(s.commands)-1-i] = cmd
+	}
+	return out
 }
 
 func (s *Store) CreateDeviceCommand(req model.CreateDeviceCommandRequest) (model.DeviceCommand, error) {
@@ -1894,6 +2025,61 @@ func (s *Store) createDeviceCommand(req model.CreateDeviceCommandRequest, source
 	s.appendAuditLocked(model.AuditLog{ID: s.nextIDStringLocked("audit"), CommandID: cmd.ID, Actor: actor, DeviceName: device.Name, Action: cmdType, ParameterSummary: summarizePayload(payload), Result: "pending", CreatedAt: time.Now()})
 	s.dbSaveNextIDLocked()
 	s.notifyCommandCreatedLocked(cmd, device)
+	return cmd, nil
+}
+
+// RecordBridgePowerCommand atomically persists a completed/failed bridge slot power command,
+// its audit entry, and next_id in a single SQLite transaction BEFORE mutating in-memory state.
+// If persistence fails, memory is left untouched and an error is returned so callers never expose
+// an unpersisted command ID.
+func (s *Store) RecordBridgePowerCommand(deviceOrTerminalID, cmdType string, payload map[string]interface{}, status, result string) (model.DeviceCommand, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if payload == nil {
+		payload = map[string]interface{}{}
+	}
+	targetID := strings.TrimSpace(deviceOrTerminalID)
+	deviceName := targetID
+	if dev, ok := s.findDeviceLocked(targetID); ok {
+		targetID = dev.ID
+		deviceName = dev.Name
+	}
+	now := time.Now()
+	cmdNextID := s.nextID + 1
+	auditNextID := cmdNextID + 1
+	cmd := model.DeviceCommand{
+		ID:          fmt.Sprintf("cmd-%d", cmdNextID),
+		DeviceID:    targetID,
+		Type:        strings.TrimSpace(cmdType),
+		Payload:     payload,
+		Status:      firstNonEmpty(strings.TrimSpace(status), "succeeded"),
+		Result:      result,
+		CreatedAt:   now,
+		ClaimedAt:   &now,
+		CompletedAt: &now,
+	}
+	audit := model.AuditLog{
+		ID:               fmt.Sprintf("audit-%d", auditNextID),
+		CommandID:        cmd.ID,
+		Actor:            "admin",
+		DeviceName:       deviceName,
+		Action:           cmd.Type,
+		ParameterSummary: summarizePayload(payload),
+		Result:           cmd.Status,
+		CreatedAt:        now,
+	}
+	keptCommands, pruneCmdIDs := planCommandRetention(s.commands, cmd)
+	keptAudit, pruneAuditIDs := planAuditRetention(s.audit, audit)
+	if err := s.dbInsertCommandWithAuditLocked(cmd, audit, auditNextID, pruneCmdIDs, pruneAuditIDs); err != nil {
+		return model.DeviceCommand{}, fmt.Errorf("persist bridge power command failed: %w", err)
+	}
+
+	s.nextID = auditNextID
+	s.commands = keptCommands
+	s.audit = keptAudit
+	s.emitEventLocked("command.updated", cmd)
+	s.emitEventLocked("audit.created", audit)
 	return cmd, nil
 }
 
@@ -2233,8 +2419,9 @@ func (s *Store) StoreTerminalSMS(req model.TerminalSMSRequest) (model.SMSMessage
 	}
 	now := time.Now()
 	timestamp, _ := pdu.NormalizeSCTSTimestamp(req.Timestamp, now, time.Local)
+	candidateNextID := s.nextID + 1
 	message := model.SMSMessage{
-		ID:                s.nextIDStringLocked("sms"),
+		ID:                fmt.Sprintf("sms-%d", candidateNextID),
 		TerminalMessageID: req.TerminalMessageID,
 		DeviceID:          device.ID,
 		DeviceName:        device.Name,
@@ -2247,14 +2434,38 @@ func (s *Store) StoreTerminalSMS(req model.TerminalSMSRequest) (model.SMSMessage
 		DeliverySummary:   "已入库",
 		ConcatInfo:        firstNonEmpty(req.ConcatInfo, "1/1"),
 	}
-	if s.onSMSStored != nil && len(s.routedAppriseTargetsLocked(message)) > 0 {
+	var deliveries []model.SMSDeliveryTask
+	matchedTargets := s.routedAppriseTargetsLocked(message)
+	if len(matchedTargets) > 0 {
 		message.DeliveryStatus = "retrying"
 		message.DeliverySummary = "正在转发通知..."
+		deliveries = make([]model.SMSDeliveryTask, 0, len(matchedTargets))
+		for _, tgt := range matchedTargets {
+			deliveries = append(deliveries, model.SMSDeliveryTask{
+				SMSID:     message.ID,
+				TargetID:  tgt.ID,
+				Status:    "pending",
+				Attempts:  0,
+				UpdatedAt: now,
+			})
+		}
 	}
+
+	// Persist SMS + durable per-target delivery queue atomically BEFORE mutating memory or returning success,
+	// so disk-full / SQLite write failures never cause the modem to delete the original SMS via AT+CMGD.
+	if err := s.dbInsertSMSWithDeliveriesLocked(message, deliveries, candidateNextID); err != nil {
+		return model.SMSMessage{}, false, fmt.Errorf("persist sms failed: %w", err)
+	}
+
+	s.nextID = candidateNextID
 	s.sms = append([]model.SMSMessage{message}, s.sms...)
-	s.dbUpsertSMSLocked(message)
+	s.smsVersion++
+	if len(deliveries) > 0 {
+		s.smsDeliveries = append(s.smsDeliveries, deliveries...)
+	}
 	if len(s.sms) > maxRetainedSMS {
 		for _, old := range s.sms[maxRetainedSMS:] {
+			s.removeSMSDeliveriesLocked(old.ID)
 			s.dbDeleteSMSLocked(old.ID)
 		}
 		s.sms = s.sms[:maxRetainedSMS]
@@ -2264,6 +2475,89 @@ func (s *Store) StoreTerminalSMS(req model.TerminalSMSRequest) (model.SMSMessage
 	s.emitEventLocked("sms.created", message)
 	s.notifySMSStoredLocked(message)
 	return message, true, nil
+}
+
+func (s *Store) removeSMSDeliveriesLocked(smsID string) {
+	if len(s.smsDeliveries) == 0 {
+		return
+	}
+	kept := s.smsDeliveries[:0]
+	for _, task := range s.smsDeliveries {
+		if task.SMSID != smsID {
+			kept = append(kept, task)
+		}
+	}
+	s.smsDeliveries = kept
+}
+
+func (s *Store) SMSDeliveryTasks(smsID string) []model.SMSDeliveryTask {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.SMSDeliveryTask
+	for _, task := range s.smsDeliveries {
+		if task.SMSID == smsID {
+			out = append(out, task)
+		}
+	}
+	return out
+}
+
+func (s *Store) RecordSMSDeliveryResult(smsID, targetID, status, errMsg string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for i := range s.smsDeliveries {
+		if s.smsDeliveries[i].SMSID == smsID && s.smsDeliveries[i].TargetID == targetID {
+			updated := s.smsDeliveries[i]
+			updated.Status = status
+			updated.Attempts++
+			updated.LastError = errMsg
+			updated.UpdatedAt = now
+			if err := s.dbUpsertSMSDeliveryLocked(updated); err != nil {
+				return err
+			}
+			s.smsDeliveries[i] = updated
+			return nil
+		}
+	}
+	task := model.SMSDeliveryTask{
+		SMSID:     smsID,
+		TargetID:  targetID,
+		Status:    status,
+		Attempts:  1,
+		LastError: errMsg,
+		UpdatedAt: now,
+	}
+	if err := s.dbUpsertSMSDeliveryLocked(task); err != nil {
+		return err
+	}
+	s.smsDeliveries = append(s.smsDeliveries, task)
+	return nil
+}
+
+func (s *Store) PendingDeliverySMS() []model.SMSMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pendingIDs := make(map[string]struct{})
+	for _, task := range s.smsDeliveries {
+		if task.Status == "pending" {
+			pendingIDs[task.SMSID] = struct{}{}
+		}
+	}
+	var out []model.SMSMessage
+	for _, msg := range s.sms {
+		if _, ok := pendingIDs[msg.ID]; ok {
+			out = append(out, msg)
+			continue
+		}
+		// Include both legacy retrying records and retrying records whose delivery tasks all completed
+		// before the aggregate sms_messages.delivery_status update committed, so startup reconciles
+		// the final summary without re-sending any already-finished target.
+		if msg.DeliveryStatus == "retrying" {
+			out = append(out, msg)
+		}
+	}
+	return out
 }
 
 func (s *Store) StoreTerminalLogs(req model.TerminalLogRequest) error {
@@ -2900,6 +3194,10 @@ func (s *Store) UpsertVoWiFiConfig(req model.VoWiFiConfig) (model.VoWiFiConfig, 
 		}
 	}
 	if foundIdx >= 0 {
+		req.ProxyURL = preserveMaskedProxyPassword(req.ProxyURL, s.vowifiConfigs[foundIdx].ProxyURL)
+	}
+	req.HasProxyPassword = false
+	if foundIdx >= 0 {
 		s.vowifiConfigs[foundIdx] = req
 	} else {
 		s.vowifiConfigs = append(s.vowifiConfigs, req)
@@ -2916,6 +3214,32 @@ func (s *Store) UpsertVoWiFiConfig(req model.VoWiFiConfig) (model.VoWiFiConfig, 
 	})
 	s.dbSaveNextIDLocked()
 	return req, nil
+}
+
+func preserveMaskedProxyPassword(incoming, existing string) string {
+	incURL, err := url.Parse(strings.TrimSpace(incoming))
+	if err != nil || incURL.User == nil {
+		return incoming
+	}
+	pass, hasPass := incURL.User.Password()
+	if !hasPass || pass != "***" {
+		return incoming
+	}
+	extURL, extErr := url.Parse(strings.TrimSpace(existing))
+	if extErr != nil || extURL.User == nil {
+		return incoming
+	}
+	extPass, extHasPass := extURL.User.Password()
+	if !extHasPass {
+		return incoming
+	}
+	if strings.EqualFold(incURL.Scheme, extURL.Scheme) &&
+		strings.EqualFold(incURL.Host, extURL.Host) &&
+		incURL.User.Username() == extURL.User.Username() {
+		incURL.User = url.UserPassword(incURL.User.Username(), extPass)
+		return incURL.String()
+	}
+	return incoming
 }
 
 func (s *Store) UpdateDeviceVoWiFiRuntime(deviceID, status, summary string) {

@@ -68,7 +68,7 @@ func resolveLANEndpointURL(endpointURL string) string {
 func (s *Server) mcpSettingsView(r *http.Request, cfg model.MCPSettings) mcpSettingsResponse {
 	baseURL := s.publicBaseURL
 	if baseURL == "" {
-		baseURL = inferredBaseURL(r)
+		baseURL = s.inferredBaseURL(r)
 	}
 	endpoint := baseURL + "/mcp"
 	return mcpSettingsResponse{

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,15 +41,28 @@ type adminDisableBackend interface {
 }
 
 type concatKey struct {
-	Sender     string
-	Ref        int
-	Total      int
-	TimeBucket int64 // 30-minute SCTS bucket so stale orphaned segments never merge with days-later messages
+	Sender            string
+	Ref               int
+	Total             int
+	ClusterAnchorUnix int64 // earliest segment Unix timestamp in a ±30m proximity cluster
+	FirstIndex        int   // smallest modem ME index in this cluster, separating same-second same-Ref messages
+}
+
+// cmgsRejectedError marks an explicit, whitelisted SMSC/network rejection (+CMS ERROR),
+// distinguishing definite non-delivery from ambiguous timeouts (e.g. +CMS ERROR: 332) or link drops.
+type cmgsRejectedError struct {
+	code   int
+	detail string
+}
+
+func (e *cmgsRejectedError) Error() string {
+	return e.detail
 }
 
 const (
-	apduExclusiveWatchdog = 60 * time.Second
-	orphanSegmentMaxAge   = 5 * time.Minute
+	apduExclusiveWatchdog   = 60 * time.Second
+	orphanSegmentMaxAge     = 5 * time.Minute
+	multipartClusterMaxSpan = 30 * time.Minute
 )
 
 // SlotSession drives one physical 4G modem slot over a serialmux.SlotPort.
@@ -59,25 +73,27 @@ type SlotSession struct {
 	deviceID  string
 	store     StoreBackend
 
-	opMu         sync.Mutex
-	wire         *wireEngine
-	esimClient   *esim.Client
-	apduMu       sync.Mutex
-	apduSession  *esim.APDUSession
-	apduActive   atomic.Bool
-	apduLastUnix atomic.Int64
+	opMu          sync.Mutex
+	wire          *wireEngine
+	esimClient    *esim.Client
+	apduMu        sync.Mutex
+	apduSession   *esim.APDUSession
+	apduActive    atomic.Bool
+	apduLastUnix  atomic.Int64
+	reservedSIMCh atomic.Int32
 
-	active          atomic.Bool
-	concatSeq       atomic.Uint32
-	concatFirstSeen map[concatKey]time.Time
-	smsWakeCh       chan struct{}
-	ussdCh          chan string
-	pingURCCh       chan string
-	cmdQueue        chan model.DeviceCommand
-	queuedMu        sync.Mutex
-	queuedIDs       map[string]struct{}
-	done            chan struct{}
-	closeOnce       sync.Once
+	active                atomic.Bool
+	concatSeq             atomic.Uint32
+	concatFirstSeen       map[concatKey]time.Time
+	ambiguousConcatLogged map[string]struct{}
+	smsWakeCh             chan struct{}
+	ussdCh                chan string
+	pingURCCh             chan string
+	cmdQueue              chan model.DeviceCommand
+	queuedMu              sync.Mutex
+	queuedIDs             map[string]struct{}
+	lifecycleMu           sync.Mutex
+	done                  chan struct{}
 
 	stateMu           sync.RWMutex
 	modemModel        string
@@ -203,7 +219,11 @@ func (w *wireEngine) ExecAT(ctx context.Context, cmd string, timeout time.Durati
 		w.mu.Unlock()
 	}()
 
-	cleanCmd := strings.TrimRight(cmd, "\r\n") + "\r"
+	trimmedCmd := strings.TrimRight(cmd, "\r\n")
+	if strings.ContainsAny(trimmedCmd, "\r\n") {
+		return "", errors.New("AT command must not contain embedded line breaks")
+	}
+	cleanCmd := trimmedCmd + "\r"
 	if _, err := w.slot.Write([]byte(cleanCmd)); err != nil {
 		return "", err
 	}
@@ -285,7 +305,11 @@ func (w *wireEngine) SendCMGSPDU(ctx context.Context, tpduLen int, pduHex string
 		}
 		if done, ok := hasCompleteATFinalResponse(current); done && !ok {
 			pduPromptPending = false
-			return current, errors.New(extractATErrorSummary(current))
+			summary := extractATErrorSummary(current)
+			if code, explicit := isExplicitSMSCRejection(summary); explicit {
+				return current, &cmgsRejectedError{code: code, detail: summary}
+			}
+			return current, errors.New(summary)
 		}
 
 		select {
@@ -333,7 +357,11 @@ func (w *wireEngine) SendCMGSPDU(ctx context.Context, tpduLen int, pduHex string
 				w.mu.Unlock()
 			}
 			if !ok {
-				return current, errors.New(extractATErrorSummary(current))
+				summary := extractATErrorSummary(current)
+				if code, explicit := isExplicitSMSCRejection(summary); explicit {
+					return current, &cmgsRejectedError{code: code, detail: summary}
+				}
+				return current, errors.New(summary)
 			}
 			return current, nil
 		}
@@ -353,28 +381,45 @@ func (w *wireEngine) SendCMGSPDU(ctx context.Context, tpduLen int, pduHex string
 func NewSlotSession(bridge *serialmux.Bridge, slot *serialmux.SlotPort, slotIndex int, store StoreBackend) *SlotSession {
 	deviceID := fmt.Sprintf("%s-slot%d", bridge.Info().BridgeID, slotIndex)
 	s := &SlotSession{
-		bridge:          bridge,
-		slot:            slot,
-		slotIndex:       slotIndex,
-		deviceID:        deviceID,
-		store:           store,
-		concatFirstSeen: make(map[concatKey]time.Time),
-		smsWakeCh:       make(chan struct{}, 1),
-		ussdCh:          make(chan string, 4),
-		pingURCCh:       make(chan string, 32),
-		cmdQueue:        make(chan model.DeviceCommand, 64),
-		queuedIDs:       make(map[string]struct{}),
-		done:            make(chan struct{}),
-		csq:             99,
+		bridge:                bridge,
+		slot:                  slot,
+		slotIndex:             slotIndex,
+		deviceID:              deviceID,
+		store:                 store,
+		concatFirstSeen:       make(map[concatKey]time.Time),
+		ambiguousConcatLogged: make(map[string]struct{}),
+		smsWakeCh:             make(chan struct{}, 1),
+		ussdCh:                make(chan string, 4),
+		pingURCCh:             make(chan string, 32),
+		cmdQueue:              make(chan model.DeviceCommand, 64),
+		queuedIDs:             make(map[string]struct{}),
+		csq:                   99,
 	}
 	s.wire = newWireEngine(slot, s.handleURCLine)
 	s.esimClient = esim.NewClient(s.wire)
+	s.esimClient.SetReservedChannelCheck(s.isReservedSIMChannel)
 	s.apduSession = esim.NewAPDUSession(s.wire)
 	// Immediately stop workerLoop self-healing if PowerOff is invoked directly on SlotPort or synced from HELLO_ACK.
 	slot.SetPowerOffListener(func() {
 		s.Stop()
 	})
 	return s
+}
+
+func (s *SlotSession) setReservedSIMChannel(ch int) {
+	if ch > 0 {
+		s.reservedSIMCh.Store(int32(ch))
+	}
+}
+
+func (s *SlotSession) clearReservedSIMChannel(ch int) {
+	if ch > 0 {
+		s.reservedSIMCh.CompareAndSwap(int32(ch), 0)
+	}
+}
+
+func (s *SlotSession) isReservedSIMChannel(ch int) bool {
+	return ch > 0 && int(s.reservedSIMCh.Load()) == ch
 }
 
 func (s *SlotSession) isAdminDisabled() bool {
@@ -502,11 +547,14 @@ func (s *SlotSession) startWithMode(ctx context.Context, allowPowerPulse bool) b
 		return false
 	}
 
+	s.lifecycleMu.Lock()
 	if s.active.Swap(true) {
+		s.lifecycleMu.Unlock()
 		return false
 	}
-	s.closeOnce = sync.Once{}
-	s.done = make(chan struct{})
+	doneCh := make(chan struct{})
+	s.done = doneCh
+	s.lifecycleMu.Unlock()
 	info := s.bridge.Info()
 	s.stateMu.RLock()
 	hwModel := fmt.Sprintf("%s · %s Slot %d", s.modemModel, s.bridge.PortName(), s.slotIndex)
@@ -530,17 +578,30 @@ func (s *SlotSession) startWithMode(ctx context.Context, allowPowerPulse bool) b
 	s.opMu.Unlock()
 	s.pushHeartbeat()
 
-	go s.workerLoop(ctx)
+	go s.workerLoop(ctx, doneCh)
 	return true
 }
 
+func (s *SlotSession) sessionDone() <-chan struct{} {
+	s.lifecycleMu.Lock()
+	ch := s.done
+	s.lifecycleMu.Unlock()
+	return ch
+}
+
 func (s *SlotSession) Stop() {
-	s.closeOnce.Do(func() {
-		close(s.done)
-		if s.active.Swap(false) {
-			_ = s.store.MarkTerminalOffline(s.deviceID)
-		}
-	})
+	s.lifecycleMu.Lock()
+	doneCh := s.done
+	s.done = nil
+	wasActive := s.active.Swap(false)
+	s.lifecycleMu.Unlock()
+
+	if doneCh != nil {
+		close(doneCh)
+	}
+	if wasActive {
+		_ = s.store.MarkTerminalOffline(s.deviceID)
+	}
 }
 
 func (s *SlotSession) EnqueueCommand(cmd model.DeviceCommand) bool {
@@ -675,7 +736,7 @@ func (s *SlotSession) handleURCLine(line string) {
 	}
 }
 
-func (s *SlotSession) workerLoop(ctx context.Context) {
+func (s *SlotSession) workerLoop(ctx context.Context, doneCh <-chan struct{}) {
 	defer s.Stop()
 
 	pollTicker := time.NewTicker(15 * time.Second)
@@ -697,7 +758,7 @@ func (s *SlotSession) workerLoop(ctx context.Context) {
 			return
 		case <-s.bridge.Done():
 			return
-		case <-s.done:
+		case <-doneCh:
 			return
 
 		case cmd := <-s.cmdQueue:
@@ -713,6 +774,8 @@ func (s *SlotSession) workerLoop(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-s.bridge.Done():
+				return
+			case <-doneCh:
 				return
 			}
 			s.opMu.Lock()
@@ -1137,6 +1200,7 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 	entries := parseCMGL(resp)
 	if len(entries) == 0 {
 		clear(s.concatFirstSeen)
+		clear(s.ambiguousConcatLogged)
 		return
 	}
 
@@ -1144,7 +1208,12 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 		index int
 		msg   pdu.DeliveredSMS
 	}
-	grouped := make(map[concatKey][]partRecord)
+	type concatBaseKey struct {
+		Sender string
+		Ref    int
+		Total  int
+	}
+	byBase := make(map[concatBaseKey][]partRecord)
 	now := time.Now()
 
 	for _, entry := range entries {
@@ -1180,25 +1249,114 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 				ConcatInfo:        "1/1",
 			}); storeErr == nil {
 				_, _ = s.wire.ExecAT(ctx, fmt.Sprintf("AT+CMGD=%d", entry.Index), 5*time.Second)
+			} else {
+				s.logWarn(fmt.Sprintf("短信持久化失败 index=%d，保留模组原件待重试: %v", entry.Index, storeErr))
 			}
 			continue
 		}
 
-		bucket := int64(0)
-		if !decoded.Timestamp.IsZero() {
-			bucket = decoded.Timestamp.UTC().Unix() / 1800
+		base := concatBaseKey{Sender: decoded.Sender, Ref: decoded.Concat.Ref, Total: decoded.Concat.Total}
+		byBase[base] = append(byBase[base], partRecord{index: entry.Index, msg: decoded})
+	}
+
+	// Partition segments of the same (Sender, Ref, Total) into time-connected windows separated by
+	// > multipartClusterMaxSpan. Within any single time window, if a part number appears more than
+	// once (e.g. interleaved A1, B1, B2, A2 at the same second), multiple valid pairings exist and
+	// modem slot order cannot prove ownership: preserve the raw segments on the modem, mark ambiguity,
+	// and never forward a guessed stitch or delete the original segments.
+	type concatCluster struct {
+		key     concatKey
+		records []partRecord
+	}
+	var allClusters []concatCluster
+	activeKeys := make(map[concatKey]struct{})
+	activeAmbiguous := make(map[string]struct{})
+	if s.ambiguousConcatLogged == nil {
+		s.ambiguousConcatLogged = make(map[string]struct{})
+	}
+	for base, recs := range byBase {
+		sort.SliceStable(recs, func(i, j int) bool {
+			if !recs[i].msg.Timestamp.Equal(recs[j].msg.Timestamp) {
+				return recs[i].msg.Timestamp.Before(recs[j].msg.Timestamp)
+			}
+			return recs[i].index < recs[j].index
+		})
+		var windows [][]partRecord
+		for _, rec := range recs {
+			if len(windows) == 0 {
+				windows = append(windows, []partRecord{rec})
+				continue
+			}
+			lastWin := windows[len(windows)-1]
+			prev := lastWin[len(lastWin)-1]
+			if !prev.msg.Timestamp.IsZero() && !rec.msg.Timestamp.IsZero() && rec.msg.Timestamp.Sub(prev.msg.Timestamp) > multipartClusterMaxSpan {
+				windows = append(windows, []partRecord{rec})
+			} else {
+				windows[len(windows)-1] = append(lastWin, rec)
+			}
 		}
-		key := concatKey{Sender: decoded.Sender, Ref: decoded.Concat.Ref, Total: decoded.Concat.Total, TimeBucket: bucket}
-		grouped[key] = append(grouped[key], partRecord{index: entry.Index, msg: decoded})
+
+		for _, win := range windows {
+			partCounts := make(map[int]int, len(win))
+			hasDuplicatePart := false
+			for _, rec := range win {
+				partCounts[rec.msg.Concat.Part]++
+				if partCounts[rec.msg.Concat.Part] > 1 {
+					hasDuplicatePart = true
+				}
+			}
+			if hasDuplicatePart {
+				segTokens := make([]string, 0, len(win))
+				for _, rec := range win {
+					segTokens = append(segTokens, fmt.Sprintf("idx=%d(part=%d/%d)", rec.index, rec.msg.Concat.Part, rec.msg.Concat.Total))
+				}
+				sig := fmt.Sprintf("%s|%d|%d|%s", base.Sender, base.Ref, base.Total, strings.Join(segTokens, ","))
+				activeAmbiguous[sig] = struct{}{}
+				if _, already := s.ambiguousConcatLogged[sig]; !already {
+					s.ambiguousConcatLogged[sig] = struct{}{}
+					s.logWarn(fmt.Sprintf("长短信分片存在多种合法配对歧义，已保留模组原始分片且未拼接转发/删除: sender=%s ref=%d total=%d segments=[%s]",
+						base.Sender, base.Ref, base.Total, strings.Join(segTokens, ", ")))
+				}
+				continue
+			}
+
+			anchorUnix := int64(0)
+			if !win[0].msg.Timestamp.IsZero() {
+				anchorUnix = win[0].msg.Timestamp.UTC().Unix()
+			}
+			firstIndex := win[0].index
+			for _, r := range win[1:] {
+				if r.index < firstIndex {
+					firstIndex = r.index
+				}
+			}
+			key := concatKey{
+				Sender:            base.Sender,
+				Ref:               base.Ref,
+				Total:             base.Total,
+				ClusterAnchorUnix: anchorUnix,
+				FirstIndex:        firstIndex,
+			}
+			activeKeys[key] = struct{}{}
+			allClusters = append(allClusters, concatCluster{key: key, records: win})
+		}
+	}
+
+	for sig := range s.ambiguousConcatLogged {
+		if _, active := activeAmbiguous[sig]; !active {
+			delete(s.ambiguousConcatLogged, sig)
+		}
 	}
 
 	for seenKey := range s.concatFirstSeen {
-		if _, active := grouped[seenKey]; !active {
+		if _, active := activeKeys[seenKey]; !active {
 			delete(s.concatFirstSeen, seenKey)
 		}
 	}
 
-	for key, records := range grouped {
+	for _, cl := range allClusters {
+		key := cl.key
+		records := cl.records
 		firstSeen, ok := s.concatFirstSeen[key]
 		if !ok {
 			firstSeen = now
@@ -1206,10 +1364,8 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 		}
 
 		parts := make(map[int]partRecord, key.Total)
-		allIndexes := make([]int, 0, len(records))
 		var earliestTS time.Time
 		for _, rec := range records {
-			allIndexes = append(allIndexes, rec.index)
 			if earliestTS.IsZero() || (!rec.msg.Timestamp.IsZero() && rec.msg.Timestamp.Before(earliestTS)) {
 				earliestTS = rec.msg.Timestamp
 			}
@@ -1225,6 +1381,7 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 		}
 
 		ordered := make([]pdu.DeliveredSMS, 0, key.Total)
+		usedIndexes := make([]int, 0, len(parts))
 		var hashInput strings.Builder
 		var firstTS time.Time
 		for partNum := 1; partNum <= key.Total; partNum++ {
@@ -1239,6 +1396,7 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 				firstTS = rec.msg.Timestamp
 			}
 			ordered = append(ordered, rec.msg)
+			usedIndexes = append(usedIndexes, rec.index)
 			hashInput.WriteString(rec.msg.Body)
 		}
 		fullBody := pdu.StitchMultipartBodies(ordered)
@@ -1257,10 +1415,12 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 			Timestamp:         firstTS,
 			ConcatInfo:        concatLabel,
 		}); storeErr == nil {
-			for _, idx := range allIndexes {
+			for _, idx := range usedIndexes {
 				_, _ = s.wire.ExecAT(ctx, fmt.Sprintf("AT+CMGD=%d", idx), 5*time.Second)
 			}
 			delete(s.concatFirstSeen, key)
+		} else {
+			s.logWarn(fmt.Sprintf("长短信持久化失败 ref=%d，保留模组原件待重试: %v", key.Ref, storeErr))
 		}
 	}
 }
@@ -1316,7 +1476,13 @@ func (s *SlotSession) sendSMSLocked(ctx context.Context, phone, body, explicitSM
 		_, _ = s.wire.ExecAT(context.Background(), "AT+CMEE=2", 1500*time.Millisecond)
 	}()
 
-	trySend := func(targetSMSC string) error {
+	type sendAttemptResult struct {
+		confirmedParts  int
+		totalParts      int
+		canFallbackSMSC bool
+		err             error
+	}
+	trySend := func(targetSMSC, source string) sendAttemptResult {
 		if strings.TrimSpace(liveCSCA) == "" && strings.HasPrefix(targetSMSC, "+") {
 			// Populate volatile/SIM CSCA when EF_SMSP is blank (+CSCA: "",128) for Cat.1 firmwares that check it
 			_, _ = s.wire.ExecAT(ctx, fmt.Sprintf(`AT+CSCA="%s",145`, targetSMSC), 2*time.Second)
@@ -1324,34 +1490,68 @@ func (s *SlotSession) sendSMSLocked(ctx context.Context, phone, body, explicitSM
 		ref := uint8(s.concatSeq.Add(1))
 		segments, encErr := pdu.EncodeSubmit(phone, body, targetSMSC, ref)
 		if encErr != nil {
-			return fmt.Errorf("PDU 编码失败: %w", encErr)
+			return sendAttemptResult{err: fmt.Errorf("PDU 编码失败: %w", encErr)}
 		}
+		confirmed := 0
 		for _, seg := range segments {
 			if _, sendErr := s.wire.SendCMGSPDU(ctx, seg.TPDULength, seg.PDUHex, 45*time.Second); sendErr != nil {
-				return fmt.Errorf("发送第 %d/%d 段失败 (SMSC=%s [%s]): %s",
-					seg.Part, seg.Total, targetSMSC, smscSource, explainCMSError(sendErr.Error(), imsi, carrierHint))
+				var rejected *cmgsRejectedError
+				explicitlyRejected := errors.As(sendErr, &rejected)
+				explained := explainCMSError(sendErr.Error(), imsi, carrierHint)
+				if confirmed > 0 {
+					return sendAttemptResult{
+						confirmedParts:  confirmed,
+						totalParts:      seg.Total,
+						canFallbackSMSC: false,
+						err: fmt.Errorf("长短信已确认发送 %d/%d 段，第 %d/%d 段失败 (SMSC=%s [%s]): %s；已停止切换备用 SMSC 以免重复计费",
+							confirmed, seg.Total, seg.Part, seg.Total, targetSMSC, source, explained),
+					}
+				}
+				if !explicitlyRejected {
+					return sendAttemptResult{
+						confirmedParts:  0,
+						totalParts:      seg.Total,
+						canFallbackSMSC: false,
+						err: fmt.Errorf("发送第 %d/%d 段结果未知 (SMSC=%s [%s]): %s；已停止自动切换备用 SMSC 以免重复计费",
+							seg.Part, seg.Total, targetSMSC, source, explained),
+					}
+				}
+				return sendAttemptResult{
+					confirmedParts:  0,
+					totalParts:      seg.Total,
+					canFallbackSMSC: true,
+					err: fmt.Errorf("发送第 %d/%d 段被短信中心拒绝 (SMSC=%s [%s]): %s",
+						seg.Part, seg.Total, targetSMSC, source, explained),
+				}
 			}
+			confirmed++
 		}
-		return nil
+		return sendAttemptResult{confirmedParts: confirmed, totalParts: len(segments)}
 	}
 
-	err := trySend(resolvedSMSC)
-	if err != nil && (smscSource == "provider_dict" || smscSource == "imsi_dict") {
+	res := trySend(resolvedSMSC, smscSource)
+	if res.err != nil && res.canFallbackSMSC && (smscSource == "provider_dict" || smscSource == "imsi_dict") {
+		baseSource := smscSource
 		for _, alt := range smsc.AlternateSMSCs(imsi, resolvedSMSC) {
-			smscSource = smscSource + "_alt"
-			if altErr := trySend(alt); altErr == nil {
+			altSource := baseSource + "_alt"
+			altRes := trySend(alt, altSource)
+			if altRes.err == nil {
 				resolvedSMSC = alt
-				err = nil
+				smscSource = altSource
+				res = altRes
+				break
+			}
+			res = altRes
+			if !altRes.canFallbackSMSC {
 				break
 			}
 		}
 	}
-	if err != nil {
-		return "", err
+	if res.err != nil {
+		return "", res.err
 	}
 
-	segments, _ := pdu.EncodeSubmit(phone, body, resolvedSMSC, 1)
-	segCount := max(1, len(segments))
+	segCount := max(1, res.totalParts)
 	summary := fmt.Sprintf("短信发送成功 (%d/%d 段, SMSC=%s [%s])", segCount, segCount, resolvedSMSC, smscSource)
 	s.logInfo(summary)
 	return summary, nil
@@ -1836,6 +2036,7 @@ func (s *SlotSession) execMPINGBatchLocked(ctx context.Context, host string, cou
 	waitDur := time.Duration(count*6+4) * time.Second
 	timer := time.NewTimer(waitDur)
 	defer timer.Stop()
+	doneCh := s.sessionDone()
 
 	for {
 		select {
@@ -1855,6 +2056,10 @@ func (s *SlotSession) execMPINGBatchLocked(ctx context.Context, host string, cou
 			if isMPINGEchoSuccess(line) {
 				echoReplies++
 			}
+		case <-s.bridge.Done():
+			return count, echoReplies, serialmux.ErrClosed
+		case <-doneCh:
+			return count, echoReplies, errors.New("模组会话已停止")
 		case <-ctx.Done():
 			return count, echoReplies, ctx.Err()
 		case <-timer.C:

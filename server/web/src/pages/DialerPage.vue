@@ -87,7 +87,51 @@ const currentDevice = computed(() => props.devices.find((d) => d.id === selected
 const currentState = computed<VoWiFiStateSnapshot | null>(
   () => props.vowifiStates.find((s) => s.deviceId === currentDevice.value?.id) ?? null
 )
+const safeActionUrl = computed(() => {
+  const raw = (currentState.value?.actionUrl || '').trim()
+  if (!raw) return ''
+  try {
+    const parsed = new URL(raw)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : ''
+  } catch {
+    return ''
+  }
+})
 const isML307R = computed(() => (currentDevice.value?.hardwareModel || '').toUpperCase().includes('ML307R'))
+
+function openWebsheetAction() {
+  const url = safeActionUrl.value
+  if (!url) return
+  const postData = (currentState.value?.actionPostData || '').trim()
+  if (!postData) {
+    window.open(url, '_blank', 'noopener,noreferrer')
+    return
+  }
+  const form = document.createElement('form')
+  form.method = 'POST'
+  form.action = url
+  form.target = '_blank'
+  form.rel = 'noopener noreferrer'
+  const params = new URLSearchParams(postData)
+  if ([...params.keys()].length > 0) {
+    for (const [key, val] of params.entries()) {
+      const input = document.createElement('input')
+      input.type = 'hidden'
+      input.name = key
+      input.value = val
+      form.appendChild(input)
+    }
+  } else {
+    const input = document.createElement('input')
+    input.type = 'hidden'
+    input.name = 'data'
+    input.value = postData
+    form.appendChild(input)
+  }
+  document.body.appendChild(form)
+  form.submit()
+  form.remove()
+}
 
 const configForm = ref<VoWiFiConfig>({
   deviceId: '',
@@ -106,45 +150,59 @@ const configForm = ref<VoWiFiConfig>({
   geolocationCountry: ''
 })
 
+const lastSyncedDeviceId = ref('')
+const lastSyncedConfigJson = ref('')
+
+function buildConfigForm(devId: string, existing?: VoWiFiConfig): VoWiFiConfig {
+  if (existing) {
+    return {
+      deviceId: devId,
+      enabled: existing.enabled,
+      autoSmsOverIms: existing.autoSmsOverIms,
+      imei: existing.imei || '',
+      epdg: existing.epdg || '',
+      proxyUrl: existing.proxyUrl || '',
+      ikePort: existing.ikePort || 0,
+      transport: existing.transport || '',
+      sipPort: existing.sipPort || 0,
+      homeDomain: existing.homeDomain || '',
+      privateIdentity: existing.privateIdentity || '',
+      publicIdentity: existing.publicIdentity || '',
+      userAgent: existing.userAgent || '',
+      geolocationCountry: existing.geolocationCountry || ''
+    }
+  }
+  return {
+    deviceId: devId,
+    enabled: false,
+    autoSmsOverIms: true,
+    imei: '',
+    epdg: '',
+    proxyUrl: '',
+    ikePort: 0,
+    transport: '',
+    sipPort: 0,
+    homeDomain: '',
+    privateIdentity: '',
+    publicIdentity: '',
+    userAgent: '',
+    geolocationCountry: ''
+  }
+}
+
 watch(
   [() => currentDevice.value?.id, () => props.vowifiConfigs],
   ([devId]) => {
     if (!devId) return
     const existing = props.vowifiConfigs.find((c) => c.deviceId === devId)
-    if (existing) {
-      configForm.value = {
-        deviceId: devId,
-        enabled: existing.enabled,
-        autoSmsOverIms: existing.autoSmsOverIms,
-        imei: existing.imei || '',
-        epdg: existing.epdg || '',
-        proxyUrl: existing.proxyUrl || '',
-        ikePort: existing.ikePort || 0,
-        transport: existing.transport || '',
-        sipPort: existing.sipPort || 0,
-        homeDomain: existing.homeDomain || '',
-        privateIdentity: existing.privateIdentity || '',
-        publicIdentity: existing.publicIdentity || '',
-        userAgent: existing.userAgent || '',
-        geolocationCountry: existing.geolocationCountry || ''
-      }
-    } else {
-      configForm.value = {
-        deviceId: devId,
-        enabled: false,
-        autoSmsOverIms: true,
-        imei: '',
-        epdg: '',
-        proxyUrl: '',
-        ikePort: 0,
-        transport: '',
-        sipPort: 0,
-        homeDomain: '',
-        privateIdentity: '',
-        publicIdentity: '',
-        userAgent: '',
-        geolocationCountry: ''
-      }
+    const next = buildConfigForm(devId, existing)
+    const nextJson = JSON.stringify(next)
+    const deviceSwitched = devId !== lastSyncedDeviceId.value
+    const isDirty = lastSyncedDeviceId.value === devId && JSON.stringify(configForm.value) !== lastSyncedConfigJson.value
+    if (deviceSwitched || !isDirty) {
+      configForm.value = next
+      lastSyncedDeviceId.value = devId
+      lastSyncedConfigJson.value = nextJson
     }
   },
   { immediate: true, deep: true }
@@ -275,12 +333,15 @@ function generatePhoneImei() {
 
 function submitSaveConfig() {
   if (!currentDevice.value) return
-  emit('saveVoWiFi', {
+  const payload: VoWiFiConfig = {
     ...configForm.value,
     deviceId: currentDevice.value.id,
     ikePort: Number(configForm.value.ikePort || 0),
     sipPort: Number(configForm.value.sipPort || 0)
-  })
+  }
+  lastSyncedDeviceId.value = currentDevice.value.id
+  lastSyncedConfigJson.value = JSON.stringify(payload)
+  emit('saveVoWiFi', payload)
 }
 
 function triggerQuickUssd(code: string) {
@@ -547,10 +608,24 @@ function submitUssd() {
               </div>
             </details>
 
-            <div v-if="currentState?.actionUrl" class="alert warn-alert">
+            <div v-if="safeActionUrl" class="alert warn-alert">
               <b>运营商要求先登记紧急联络地址 (E911 Websheet)</b>
               <div class="top-gap">
-                <a class="btn small primary" :href="currentState.actionUrl" target="_blank" rel="noopener noreferrer">
+                <button
+                  v-if="currentState?.actionPostData"
+                  class="btn small primary"
+                  type="button"
+                  @click="openWebsheetAction"
+                >
+                  提交并打开运营商地址登记页面 ↗
+                </button>
+                <a
+                  v-else
+                  class="btn small primary"
+                  :href="safeActionUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
                   打开运营商地址登记页面 ↗
                 </a>
               </div>

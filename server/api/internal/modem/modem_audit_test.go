@@ -1,0 +1,530 @@
+package modem
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"sms-forwarding/server/api/internal/model"
+	"sms-forwarding/server/api/internal/pdu"
+	"sms-forwarding/server/api/internal/serialmux"
+)
+
+type stubStoreBackend struct {
+	mu          sync.Mutex
+	storeSMSErr error
+	storedSMS   []model.TerminalSMSRequest
+	activeSMSC  string
+	logs        []model.TerminalLogRequest
+}
+
+func (s *stubStoreBackend) RegisterTerminal(req model.TerminalRegisterRequest) (model.Device, error) {
+	return model.Device{ID: "dev-1", DeviceID: req.DeviceID, Name: req.Name}, nil
+}
+func (s *stubStoreBackend) Heartbeat(model.TerminalHeartbeatRequest) (model.Device, error) {
+	return model.Device{ID: "dev-1"}, nil
+}
+func (s *stubStoreBackend) MarkTerminalOffline(string) error { return nil }
+func (s *stubStoreBackend) StoreTerminalSMS(req model.TerminalSMSRequest) (model.SMSMessage, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.storeSMSErr != nil {
+		return model.SMSMessage{}, false, s.storeSMSErr
+	}
+	s.storedSMS = append(s.storedSMS, req)
+	return model.SMSMessage{ID: fmt.Sprintf("sms-%d", len(s.storedSMS)), Sender: req.Sender, Body: req.Body}, true, nil
+}
+func (s *stubStoreBackend) StoreTerminalLogs(req model.TerminalLogRequest) error {
+	s.mu.Lock()
+	s.logs = append(s.logs, req)
+	s.mu.Unlock()
+	return nil
+}
+func (s *stubStoreBackend) UpdateCommandStatus(string, model.TerminalCommandResultRequest) (model.DeviceCommand, error) {
+	return model.DeviceCommand{}, nil
+}
+func (s *stubStoreBackend) CompleteCommand(string, model.TerminalCommandResultRequest) (model.DeviceCommand, error) {
+	return model.DeviceCommand{}, nil
+}
+func (s *stubStoreBackend) ReplaceTerminalEsimProfiles(model.TerminalEsimProfilesRequest) ([]model.EsimProfile, error) {
+	return nil, nil
+}
+func (s *stubStoreBackend) ActiveProfileSMSC(string, string) string { return s.activeSMSC }
+
+func startTestBridgeSession(t *testing.T, st StoreBackend, atResponder func(cmd string, waitingPDU bool, pduLine string) (reply string, expectPDU bool)) (*SlotSession, func()) {
+	t.Helper()
+	hostSide, mcuSide := net.Pipe()
+
+	go func() {
+		var dec serialmux.Decoder
+		buf := make([]byte, 2048)
+		var frames []serialmux.Frame
+		var rxBuf bytes.Buffer
+		waitingPDU := false
+
+		sendSlot0 := func(text string) {
+			if text == "" {
+				return
+			}
+			wire, _ := serialmux.EncodeFrame(serialmux.Frame{
+				Channel: serialmux.ChannelSlot0,
+				Type:    serialmux.TypeUARTData,
+				Payload: []byte(text),
+			})
+			_, _ = mcuSide.Write(wire)
+		}
+
+		for {
+			n, err := mcuSide.Read(buf)
+			if err != nil {
+				return
+			}
+			frames = dec.Feed(buf[:n], frames[:0])
+			for _, f := range frames {
+				switch {
+				case f.Channel == serialmux.ChannelControl && f.Type == serialmux.TypeHello:
+					ack, _ := serialmux.EncodeFrame(serialmux.Frame{
+						Channel: serialmux.ChannelControl,
+						Type:    serialmux.TypeHelloAck,
+						Payload: []byte(`{"bridgeId":"c3-audit001","proto":1,"fw":"2.0.0-usb-bridge","slots":2,"uptimeMs":1000,"freeHeap":200000}`),
+					})
+					_, _ = mcuSide.Write(ack)
+				case f.Channel == serialmux.ChannelControl && f.Type == serialmux.TypePing:
+					ack, _ := serialmux.EncodeFrame(serialmux.Frame{
+						Channel: serialmux.ChannelControl,
+						Type:    serialmux.TypePong,
+						Payload: f.Payload,
+					})
+					_, _ = mcuSide.Write(ack)
+				case f.Channel == serialmux.ChannelSlot0 && f.Type == serialmux.TypeUARTData:
+					rxBuf.Write(f.Payload)
+					for {
+						data := rxBuf.Bytes()
+						if waitingPDU {
+							idx := bytes.IndexByte(data, 0x1A)
+							if idx < 0 {
+								if esc := bytes.IndexByte(data, 0x1B); esc >= 0 {
+									rxBuf.Next(esc + 1)
+									waitingPDU = false
+									continue
+								}
+								break
+							}
+							pduHex := string(data[:idx])
+							rxBuf.Next(idx + 1)
+							waitingPDU = false
+							reply, _ := atResponder("", true, pduHex)
+							sendSlot0(reply)
+							continue
+						}
+						cr := bytes.IndexByte(data, '\r')
+						if cr < 0 {
+							break
+						}
+						cmd := strings.TrimSpace(string(data[:cr]))
+						rxBuf.Next(cr + 1)
+						if cmd == "" {
+							continue
+						}
+						reply, nextPDU := atResponder(cmd, false, "")
+						waitingPDU = nextPDU
+						sendSlot0(reply)
+					}
+				}
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	bridge, err := serialmux.ConnectBridge(ctx, "pipe-test", hostSide)
+	if err != nil {
+		t.Fatalf("ConnectBridge failed: %v", err)
+	}
+	sess := NewSlotSession(bridge, bridge.Slot(serialmux.ChannelSlot0), 1, st)
+	cleanup := func() {
+		sess.Stop()
+		_ = bridge.Close()
+		_ = hostSide.Close()
+		_ = mcuSide.Close()
+	}
+	return sess, cleanup
+}
+
+// buildDeliverPDU converts a single SMS-SUBMIT segment into a valid SMS-DELIVER PDU hex string
+// with the specified sender and 7-byte SCTS.
+func buildDeliverPDU(t *testing.T, submitHex string, senderDigits string, scts []byte) string {
+	t.Helper()
+	raw, err := hex.DecodeString(submitHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scaLen := int(raw[0])
+	sca := raw[:1+scaLen]
+	tpdu := raw[1+scaLen:]
+	hasUDH := (tpdu[0] & 0x40) != 0
+	daDigits := int(tpdu[2])
+	daBytesLen := 2 + (daDigits+1)/2
+	pid := tpdu[2+daBytesLen]
+	dcs := tpdu[2+daBytesLen+1]
+	udlAndUD := tpdu[2+daBytesLen+3:]
+
+	firstDeliver := byte(0x04)
+	if hasUDH {
+		firstDeliver |= 0x40
+	}
+	// Encode OA as international (+digits)
+	digits := strings.TrimPrefix(senderDigits, "+")
+	oa := []byte{byte(len(digits)), 0x91}
+	for i := 0; i < len(digits); i += 2 {
+		lo := digits[i] - '0'
+		hi := byte(0x0F)
+		if i+1 < len(digits) {
+			hi = digits[i+1] - '0'
+		}
+		oa = append(oa, (hi<<4)|lo)
+	}
+
+	out := make([]byte, 0, len(raw)+8)
+	out = append(out, sca...)
+	out = append(out, firstDeliver)
+	out = append(out, oa...)
+	out = append(out, pid, dcs)
+	out = append(out, scts...)
+	out = append(out, udlAndUD...)
+	return strings.ToUpper(hex.EncodeToString(out))
+}
+
+func TestScanStoredSMSDoesNotDeleteModemSMSWhenStoreFails(t *testing.T) {
+	st := &stubStoreBackend{storeSMSErr: errors.New("disk full")}
+	segs, err := pdu.EncodeSubmit("+8613800138000", "Critical OTP 998877", "", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// SCTS: 2026-12-04 09:50:00 +08:00
+	scts := []byte{0x62, 0x21, 0x40, 0x90, 0x05, 0x00, 0x23}
+	deliverHex := buildDeliverPDU(t, segs[0].PDUHex, "+8610086", scts)
+
+	var mu sync.Mutex
+	var cmgdCalls []string
+	sess, cleanup := startTestBridgeSession(t, st, func(cmd string, _ bool, _ string) (string, bool) {
+		switch {
+		case cmd == "AT+CMGL=4":
+			return fmt.Sprintf("\r\n+CMGL: 7,0,,%d\r\n%s\r\nOK\r\n", len(deliverHex)/2-1, deliverHex), false
+		case strings.HasPrefix(cmd, "AT+CMGD="):
+			mu.Lock()
+			cmgdCalls = append(cmgdCalls, cmd)
+			mu.Unlock()
+			return "\r\nOK\r\n", false
+		default:
+			return "\r\nOK\r\n", false
+		}
+	})
+	defer cleanup()
+
+	sess.scanStoredSMSLocked(context.Background())
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(cmgdCalls) != 0 {
+		t.Fatalf("expected ZERO AT+CMGD commands when StoreTerminalSMS fails, got %v", cmgdCalls)
+	}
+}
+
+func TestScanStoredSMSPreservesAmbiguousInterleavedMultipartSegments(t *testing.T) {
+	st := &stubStoreBackend{}
+	bodyA := strings.Repeat("A", 160) + "TAIL_ALPHA_END"
+	bodyB := strings.Repeat("B", 160) + "TAIL_BETA_END"
+
+	// Exact counterexample: same sender, concat ref=0x2A, total=2, identical second, interleaved order A1, B1, B2, A2!
+	segsA, err := pdu.EncodeSubmit("+8613800138000", bodyA, "", 0x2A)
+	if err != nil || len(segsA) != 2 {
+		t.Fatalf("EncodeSubmit A failed: len=%d err=%v", len(segsA), err)
+	}
+	segsB, err := pdu.EncodeSubmit("+8613800138000", bodyB, "", 0x2A)
+	if err != nil || len(segsB) != 2 {
+		t.Fatalf("EncodeSubmit B failed: len=%d err=%v", len(segsB), err)
+	}
+
+	scts := []byte{0x62, 0x21, 0x40, 0x90, 0x55, 0x00, 0x23} // identical second
+	pduA1 := buildDeliverPDU(t, segsA[0].PDUHex, "+8610086", scts)
+	pduB1 := buildDeliverPDU(t, segsB[0].PDUHex, "+8610086", scts)
+	pduB2 := buildDeliverPDU(t, segsB[1].PDUHex, "+8610086", scts)
+	pduA2 := buildDeliverPDU(t, segsA[1].PDUHex, "+8610086", scts)
+
+	var mu sync.Mutex
+	var cmgdCalls []string
+	sess, cleanup := startTestBridgeSession(t, st, func(cmd string, _ bool, _ string) (string, bool) {
+		switch {
+		case cmd == "AT+CMGL=4":
+			return fmt.Sprintf(
+				"\r\n+CMGL: 1,0,,%d\r\n%s\r\n+CMGL: 2,0,,%d\r\n%s\r\n+CMGL: 3,0,,%d\r\n%s\r\n+CMGL: 4,0,,%d\r\n%s\r\nOK\r\n",
+				len(pduA1)/2-1, pduA1,
+				len(pduB1)/2-1, pduB1,
+				len(pduB2)/2-1, pduB2,
+				len(pduA2)/2-1, pduA2,
+			), false
+		case strings.HasPrefix(cmd, "AT+CMGD="):
+			mu.Lock()
+			cmgdCalls = append(cmgdCalls, cmd)
+			mu.Unlock()
+			return "\r\nOK\r\n", false
+		default:
+			return "\r\nOK\r\n", false
+		}
+	})
+	defer cleanup()
+
+	sess.scanStoredSMSLocked(context.Background())
+
+	st.mu.Lock()
+	got := append([]model.TerminalSMSRequest(nil), st.storedSMS...)
+	logs := append([]model.TerminalLogRequest(nil), st.logs...)
+	st.mu.Unlock()
+	if len(got) != 0 {
+		t.Fatalf("expected 0 guessed/stitched SMS for ambiguous interleaved segments, got %d: %+v", len(got), got)
+	}
+	mu.Lock()
+	deletedCount := len(cmgdCalls)
+	mu.Unlock()
+	if deletedCount != 0 {
+		t.Fatalf("expected 0 AT+CMGD deletions for ambiguous interleaved segments, got %v", cmgdCalls)
+	}
+	foundWarn := false
+	for _, entry := range logs {
+		for _, item := range entry.Logs {
+			if item.Level == "warn" && strings.Contains(item.Message, "歧义") {
+				foundWarn = true
+			}
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected ambiguity warning log, got logs=%+v", logs)
+	}
+}
+
+func TestScanStoredSMSReassemblesDisjointTimeWindowSameRefMultipartMessages(t *testing.T) {
+	st := &stubStoreBackend{}
+	bodyA := strings.Repeat("A", 160) + "TAIL_ALPHA_END"
+	bodyB := strings.Repeat("B", 160) + "TAIL_BETA_END"
+
+	segsA, err := pdu.EncodeSubmit("+8613800138000", bodyA, "", 0x2A)
+	if err != nil || len(segsA) != 2 {
+		t.Fatalf("EncodeSubmit A failed: len=%d err=%v", len(segsA), err)
+	}
+	segsB, err := pdu.EncodeSubmit("+8613800138000", bodyB, "", 0x2A)
+	if err != nil || len(segsB) != 2 {
+		t.Fatalf("EncodeSubmit B failed: len=%d err=%v", len(segsB), err)
+	}
+
+	// Separated by 2 hours (> 30m multipartClusterMaxSpan): uniquely pairable with zero ambiguity
+	sctsA := []byte{0x62, 0x21, 0x40, 0x90, 0x00, 0x00, 0x23} // 2026-12-04 09:00:00 +08:00
+	sctsB := []byte{0x62, 0x21, 0x40, 0x11, 0x00, 0x00, 0x23} // 2026-12-04 11:00:00 +08:00
+	pduA1 := buildDeliverPDU(t, segsA[0].PDUHex, "+8610086", sctsA)
+	pduA2 := buildDeliverPDU(t, segsA[1].PDUHex, "+8610086", sctsA)
+	pduB1 := buildDeliverPDU(t, segsB[0].PDUHex, "+8610086", sctsB)
+	pduB2 := buildDeliverPDU(t, segsB[1].PDUHex, "+8610086", sctsB)
+
+	var mu sync.Mutex
+	var cmgdCalls []string
+	sess, cleanup := startTestBridgeSession(t, st, func(cmd string, _ bool, _ string) (string, bool) {
+		switch {
+		case cmd == "AT+CMGL=4":
+			return fmt.Sprintf(
+				"\r\n+CMGL: 1,0,,%d\r\n%s\r\n+CMGL: 2,0,,%d\r\n%s\r\n+CMGL: 3,0,,%d\r\n%s\r\n+CMGL: 4,0,,%d\r\n%s\r\nOK\r\n",
+				len(pduA1)/2-1, pduA1,
+				len(pduB1)/2-1, pduB1,
+				len(pduA2)/2-1, pduA2,
+				len(pduB2)/2-1, pduB2,
+			), false
+		case strings.HasPrefix(cmd, "AT+CMGD="):
+			mu.Lock()
+			cmgdCalls = append(cmgdCalls, cmd)
+			mu.Unlock()
+			return "\r\nOK\r\n", false
+		default:
+			return "\r\nOK\r\n", false
+		}
+	})
+	defer cleanup()
+
+	sess.scanStoredSMSLocked(context.Background())
+
+	st.mu.Lock()
+	got := append([]model.TerminalSMSRequest(nil), st.storedSMS...)
+	st.mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("expected 2 separate reassembled multipart SMS across disjoint windows, got %d: %+v", len(got), got)
+	}
+	bodies := map[string]bool{got[0].Body: true, got[1].Body: true}
+	if !bodies[bodyA] || !bodies[bodyB] {
+		t.Fatalf("expected both distinct bodies preserved, got %q and %q", got[0].Body, got[1].Body)
+	}
+	mu.Lock()
+	deletedCount := len(cmgdCalls)
+	mu.Unlock()
+	if deletedCount != 4 {
+		t.Fatalf("expected all 4 segment indexes deleted individually, got %v", cmgdCalls)
+	}
+}
+
+func TestSendSMSDoesNotFallbackSMSCOnCMS332NetworkTimeout(t *testing.T) {
+	st := &stubStoreBackend{}
+	var mu sync.Mutex
+	cmgsAttempts := 0
+	var cscaWrites []string
+
+	sess, cleanup := startTestBridgeSession(t, st, func(cmd string, waitingPDU bool, _ string) (string, bool) {
+		if waitingPDU {
+			mu.Lock()
+			cmgsAttempts++
+			mu.Unlock()
+			// +CMS ERROR: 332 = Network timeout (outcome unknown!) -> MUST NOT retry on alternate SMSC
+			return "\r\n+CMS ERROR: 332\r\n", false
+		}
+		switch {
+		case cmd == "AT+CEREG?":
+			return "\r\n+CEREG: 0,1\r\nOK\r\n", false
+		case cmd == "AT+CPIN?":
+			return "\r\n+CPIN: READY\r\nOK\r\n", false
+		case cmd == "AT+CIMI":
+			return "\r\n234101234567890\r\nOK\r\n", false
+		case cmd == "AT+CSCA?":
+			return "\r\n+CSCA: \"\",128\r\nOK\r\n", false
+		case strings.HasPrefix(cmd, "AT+CSCA="):
+			mu.Lock()
+			cscaWrites = append(cscaWrites, cmd)
+			mu.Unlock()
+			return "\r\nOK\r\n", false
+		case strings.HasPrefix(cmd, "AT+CMGS="):
+			return "\r\n> ", true
+		default:
+			return "\r\nOK\r\n", false
+		}
+	})
+	defer cleanup()
+
+	_, err := sess.sendSMSLocked(context.Background(), "+447700900123", "Hello single SMS", "")
+	if err == nil {
+		t.Fatal("expected error on +CMS ERROR: 332")
+	}
+	if !strings.Contains(err.Error(), "结果未知") {
+		t.Fatalf("expected unknown-outcome explanation on CMS 332, got: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if cmgsAttempts != 1 {
+		t.Fatalf("expected exactly 1 CMGS attempt on +CMS ERROR: 332 (must NOT fallback to alternate SMSC), got %d (cscaWrites=%v)", cmgsAttempts, cscaWrites)
+	}
+}
+
+func TestSendSMSFallbacksSMSCOnExplicitFirstSegmentRejection(t *testing.T) {
+	st := &stubStoreBackend{}
+	var mu sync.Mutex
+	cmgsAttempts := 0
+
+	sess, cleanup := startTestBridgeSession(t, st, func(cmd string, waitingPDU bool, _ string) (string, bool) {
+		if waitingPDU {
+			mu.Lock()
+			cmgsAttempts++
+			attempt := cmgsAttempts
+			mu.Unlock()
+			if attempt == 1 {
+				// +CMS ERROR: 330 = SMSC address unknown (whitelisted explicit rejection before acceptance)
+				return "\r\n+CMS ERROR: 330\r\n", false
+			}
+			return "\r\n+CMGS: 22\r\nOK\r\n", false
+		}
+		switch {
+		case cmd == "AT+CEREG?":
+			return "\r\n+CEREG: 0,1\r\nOK\r\n", false
+		case cmd == "AT+CPIN?":
+			return "\r\n+CPIN: READY\r\nOK\r\n", false
+		case cmd == "AT+CIMI":
+			return "\r\n234101234567890\r\nOK\r\n", false
+		case cmd == "AT+CSCA?":
+			return "\r\n+CSCA: \"\",128\r\nOK\r\n", false
+		case strings.HasPrefix(cmd, "AT+CMGS="):
+			return "\r\n> ", true
+		default:
+			return "\r\nOK\r\n", false
+		}
+	})
+	defer cleanup()
+
+	summary, err := sess.sendSMSLocked(context.Background(), "+447700900123", "Hello fallback SMS", "")
+	if err != nil {
+		t.Fatalf("expected backup SMSC fallback to succeed on +CMS ERROR: 330, got err=%v", err)
+	}
+	if !strings.Contains(summary, "_alt") {
+		t.Fatalf("expected summary to indicate alternate SMSC source, got %q", summary)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if cmgsAttempts != 2 {
+		t.Fatalf("expected 2 CMGS attempts (primary 330 -> alt OK), got %d", cmgsAttempts)
+	}
+}
+
+func TestSendSMSDoesNotFallbackSMSCAfterPartialSegmentSuccess(t *testing.T) {
+	st := &stubStoreBackend{}
+	var mu sync.Mutex
+	cmgsAttempts := 0
+	var cscaWrites []string
+
+	sess, cleanup := startTestBridgeSession(t, st, func(cmd string, waitingPDU bool, _ string) (string, bool) {
+		if waitingPDU {
+			mu.Lock()
+			cmgsAttempts++
+			attempt := cmgsAttempts
+			mu.Unlock()
+			if attempt == 1 {
+				return "\r\n+CMGS: 11\r\nOK\r\n", false
+			}
+			// Reject segment 2 explicitly -> must NOT switch to alternate SMSC and re-send segment 1
+			return "\r\n+CMS ERROR: 500\r\n", false
+		}
+		switch {
+		case cmd == "AT+CEREG?":
+			return "\r\n+CEREG: 0,1\r\nOK\r\n", false
+		case cmd == "AT+CPIN?":
+			return "\r\n+CPIN: READY\r\nOK\r\n", false
+		case cmd == "AT+CIMI":
+			// 23410 = O2 UK / giffgaff (has alternate SMSC in built-in smsc dict!)
+			return "\r\n234101234567890\r\nOK\r\n", false
+		case cmd == "AT+CSCA?":
+			return "\r\n+CSCA: \"\",128\r\nOK\r\n", false
+		case strings.HasPrefix(cmd, "AT+CSCA="):
+			mu.Lock()
+			cscaWrites = append(cscaWrites, cmd)
+			mu.Unlock()
+			return "\r\nOK\r\n", false
+		case strings.HasPrefix(cmd, "AT+CMGS="):
+			return "\r\n> ", true
+		default:
+			return "\r\nOK\r\n", false
+		}
+	})
+	defer cleanup()
+
+	longBody := strings.Repeat("Hello multipart SMS test! ", 8) // 208 GSM-7 chars -> 2 segments
+	_, err := sess.sendSMSLocked(context.Background(), "+447700900123", longBody, "")
+	if err == nil {
+		t.Fatal("expected partial multipart failure error")
+	}
+	if !strings.Contains(err.Error(), "已确认发送 1/2 段") {
+		t.Fatalf("expected error to report 1/2 confirmed segments, got: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if cmgsAttempts != 2 {
+		t.Fatalf("expected exactly 2 CMGS attempts (no backup SMSC re-send from part 1), got %d (cscaWrites=%v)", cmgsAttempts, cscaWrites)
+	}
+}

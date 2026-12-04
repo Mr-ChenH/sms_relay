@@ -67,6 +67,17 @@ CREATE INDEX IF NOT EXISTS idx_sms_ts ON sms_messages(ts_unix DESC);
 CREATE INDEX IF NOT EXISTS idx_sms_dev_ts ON sms_messages(device_id, ts_unix DESC);
 CREATE INDEX IF NOT EXISTS idx_sms_dedup ON sms_messages(device_id, terminal_message_id);
 
+CREATE TABLE IF NOT EXISTS sms_deliveries (
+	sms_id TEXT NOT NULL,
+	target_id TEXT NOT NULL,
+	status TEXT NOT NULL,
+	attempts INTEGER NOT NULL DEFAULT 0,
+	last_error TEXT NOT NULL DEFAULT '',
+	updated_unix INTEGER NOT NULL,
+	PRIMARY KEY (sms_id, target_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sms_deliveries_status ON sms_deliveries(status, updated_unix);
+
 CREATE TABLE IF NOT EXISTS apprise_services (
 	id TEXT PRIMARY KEY,
 	updated_unix INTEGER NOT NULL,
@@ -267,6 +278,12 @@ func (s *Store) bulkInsertCurrentStateTx(ctx context.Context, tx *sql.Tx) error 
 			return err
 		}
 	}
+	for _, task := range s.smsDeliveries {
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO sms_deliveries(sms_id, target_id, status, attempts, last_error, updated_unix) VALUES (?, ?, ?, ?, ?, ?)`,
+			task.SMSID, task.TargetID, task.Status, task.Attempts, task.LastError, task.UpdatedAt.UnixNano()); err != nil {
+			return err
+		}
+	}
 	for _, item := range s.appriseServices {
 		raw, _ := json.Marshal(item)
 		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO apprise_services(id, updated_unix, payload) VALUES (?, ?, ?)`, item.ID, item.UpdatedAt.UnixNano(), string(raw)); err != nil {
@@ -376,6 +393,9 @@ func (s *Store) loadFromRelationalTables(ctx context.Context) error {
 	if s.sms, err = scanPayloads[model.SMSMessage](ctx, s.db, `SELECT payload FROM sms_messages ORDER BY ts_unix DESC, id DESC`); err != nil {
 		return err
 	}
+	if s.smsDeliveries, err = s.loadSMSDeliveries(ctx); err != nil {
+		return err
+	}
 	if s.appriseServices, err = scanPayloads[model.AppriseService](ctx, s.db, `SELECT payload FROM apprise_services ORDER BY id ASC`); err != nil {
 		return err
 	}
@@ -458,24 +478,90 @@ func (s *Store) dbDeleteDeviceCascadeLocked(devID string) {
 	_, _ = s.db.Exec(`DELETE FROM device_logs WHERE device_id = ?`, devID)
 }
 
-func (s *Store) dbUpsertSMSLocked(item model.SMSMessage) {
+func (s *Store) loadSMSDeliveries(ctx context.Context) ([]model.SMSDeliveryTask, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT sms_id, target_id, status, attempts, last_error, updated_unix FROM sms_deliveries ORDER BY updated_unix ASC, sms_id ASC, target_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.SMSDeliveryTask
+	for rows.Next() {
+		var item model.SMSDeliveryTask
+		var updatedUnix int64
+		if err := rows.Scan(&item.SMSID, &item.TargetID, &item.Status, &item.Attempts, &item.LastError, &updatedUnix); err != nil {
+			return nil, err
+		}
+		if updatedUnix > 0 {
+			item.UpdatedAt = time.Unix(0, updatedUnix)
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) dbInsertSMSWithDeliveriesLocked(item model.SMSMessage, deliveries []model.SMSDeliveryTask, nextID int) error {
 	if s.db == nil {
-		return
+		return nil
 	}
 	raw, err := json.Marshal(item)
 	if err != nil {
-		return
+		return err
 	}
-	_, _ = s.db.Exec(`INSERT INTO sms_messages(id, device_id, terminal_message_id, sender, recipient, body, tag, delivery_status, ts_unix, payload)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`INSERT INTO sms_messages(id, device_id, terminal_message_id, sender, recipient, body, tag, delivery_status, ts_unix, payload)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		item.ID, item.DeviceID, item.TerminalMessageID, item.Sender, item.Recipient, item.Body, item.Tag, item.DeliveryStatus, item.Timestamp.UnixNano(), string(raw)); err != nil {
+		return err
+	}
+	for _, task := range deliveries {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO sms_deliveries(sms_id, target_id, status, attempts, last_error, updated_unix)
+			VALUES (?, ?, ?, ?, ?, ?)`,
+			task.SMSID, task.TargetID, task.Status, task.Attempts, task.LastError, task.UpdatedAt.UnixNano()); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO store_meta(key, int_value, text_value) VALUES ('next_id', ?, '') ON CONFLICT(key) DO UPDATE SET int_value = excluded.int_value`, nextID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) dbUpsertSMSDeliveryLocked(task model.SMSDeliveryTask) error {
+	if s.db == nil {
+		return nil
+	}
+	_, err := s.db.Exec(`INSERT INTO sms_deliveries(sms_id, target_id, status, attempts, last_error, updated_unix)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(sms_id, target_id) DO UPDATE SET status=excluded.status, attempts=excluded.attempts, last_error=excluded.last_error, updated_unix=excluded.updated_unix`,
+		task.SMSID, task.TargetID, task.Status, task.Attempts, task.LastError, task.UpdatedAt.UnixNano())
+	return err
+}
+
+func (s *Store) dbUpsertSMSLocked(item model.SMSMessage) error {
+	if s.db == nil {
+		return nil
+	}
+	raw, err := json.Marshal(item)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO sms_messages(id, device_id, terminal_message_id, sender, recipient, body, tag, delivery_status, ts_unix, payload)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET recipient=excluded.recipient, delivery_status=excluded.delivery_status, payload=excluded.payload`,
 		item.ID, item.DeviceID, item.TerminalMessageID, item.Sender, item.Recipient, item.Body, item.Tag, item.DeliveryStatus, item.Timestamp.UnixNano(), string(raw))
+	return err
 }
 
 func (s *Store) dbDeleteSMSLocked(id string) {
 	if s.db == nil {
 		return
 	}
+	_, _ = s.db.Exec(`DELETE FROM sms_deliveries WHERE sms_id = ?`, id)
 	_, _ = s.db.Exec(`DELETE FROM sms_messages WHERE id = ?`, id)
 }
 
@@ -666,6 +752,48 @@ func (s *Store) dbUpsertCommandLocked(item model.DeviceCommand) {
 	_, _ = s.db.Exec(`INSERT INTO device_commands(id, device_id, status, created_unix, payload) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET status=excluded.status, payload=excluded.payload`,
 		item.ID, item.DeviceID, item.Status, item.CreatedAt.UnixNano(), string(raw))
+}
+
+func (s *Store) dbInsertCommandWithAuditLocked(cmd model.DeviceCommand, audit model.AuditLog, nextID int, pruneCmdIDs, pruneAuditIDs []string) error {
+	if s.db == nil {
+		return nil
+	}
+	cmdRaw, err := json.Marshal(cmd)
+	if err != nil {
+		return err
+	}
+	auditRaw, err := json.Marshal(audit)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`INSERT INTO device_commands(id, device_id, status, created_unix, payload) VALUES (?, ?, ?, ?, ?)`,
+		cmd.ID, cmd.DeviceID, cmd.Status, cmd.CreatedAt.UnixNano(), string(cmdRaw)); err != nil {
+		return err
+	}
+	for _, oldID := range pruneCmdIDs {
+		if _, err := tx.Exec(`DELETE FROM device_commands WHERE id = ?`, oldID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO audit_logs(id, created_unix, payload) VALUES (?, ?, ?)`,
+		audit.ID, audit.CreatedAt.UnixNano(), string(auditRaw)); err != nil {
+		return err
+	}
+	for _, oldID := range pruneAuditIDs {
+		if _, err := tx.Exec(`DELETE FROM audit_logs WHERE id = ?`, oldID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO store_meta(key, int_value, text_value) VALUES ('next_id', ?, '') ON CONFLICT(key) DO UPDATE SET int_value = excluded.int_value`, nextID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) flushDirtyDevicesLocked() {

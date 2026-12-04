@@ -46,7 +46,9 @@ const availableProfiles = computed(() =>
 )
 const selectableProfiles = computed(() => (props.editingId ? dialogProfiles.value : availableProfiles.value))
 const selectedProfile = computed(() => dialogProfiles.value.find((p) => p.id === form.value.profileId) ?? null)
-const enabledTargets = computed(() => props.channels.filter((item) => item.enabled))
+const selectableTargets = computed(() =>
+  props.channels.filter((item) => item.enabled || form.value.targetIds.includes(item.id))
+)
 
 function profileOptionLabel(profile: EsimProfile) {
   const name = profile.nickname || profile.profileName || profile.provider || '未命名 Profile'
@@ -206,9 +208,9 @@ const keepaliveDataOptions: UiSelectOption[] = [
 
         <div class="form-section">
           <label>结果通知渠道 Target（点选一个或多个）</label>
-          <div v-if="enabledTargets.length > 0" class="multi-check-grid">
+          <div v-if="selectableTargets.length > 0" class="multi-check-grid">
             <button
-              v-for="target in enabledTargets"
+              v-for="target in selectableTargets"
               :key="target.id"
               type="button"
               :class="['check-chip', { selected: form.targetIds.includes(target.id) }]"
@@ -218,7 +220,7 @@ const keepaliveDataOptions: UiSelectOption[] = [
                 <AppIcon v-if="form.targetIds.includes(target.id)" name="check" :size="12" />
               </span>
               <span class="check-chip-label">{{ target.name }}</span>
-              <small>{{ target.serviceName }}</small>
+              <small>{{ target.enabled ? target.serviceName : '已停用 · 点击移除' }}</small>
             </button>
           </div>
           <small v-else class="text-danger">

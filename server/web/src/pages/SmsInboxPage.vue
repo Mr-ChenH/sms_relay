@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { api } from '../api'
 import AppIcon from '../components/AppIcon.vue'
 import PaginationBar from '../components/PaginationBar.vue'
 import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
@@ -28,6 +29,7 @@ const props = defineProps<{
   devices: Device[]
   drafts: Record<string, SmsDraft>
   deletingId: string
+  lastDeletedSms?: { id: string; seq: number }
   quickSending?: boolean
 }>()
 
@@ -61,10 +63,31 @@ const deviceById = computed(() => {
 })
 const hasActiveFilter = computed(() => Boolean(query.value.trim() || deviceFilter.value !== 'all' || categoryFilter.value !== 'all'))
 
+const fullThreadKey = ref('')
+const fullThreadMessages = ref<SMSMessage[]>([])
+const fullThreadTotal = ref(0)
+const fullThreadPage = ref(1)
+const fullThreadVersion = ref<string | null>(null)
+const fullThreadStatus = ref<'idle' | 'loading' | 'loaded' | 'error'>('idle')
+const fullThreadLoadingMore = ref(false)
+const fullThreadLoadMoreError = ref(false)
+const THREAD_PAGE_SIZE = 200
+const MAX_SNAPSHOT_RETRIES = 3
+let threadFetchSeq = 0
+let threadFetchAbort: AbortController | null = null
+let threadMoreAbort: AbortController | null = null
+
+const isPaginated = computed(() => props.sms.total > props.sms.items.length)
+
 const otpById = computed(() => {
   const map: Record<string, string> = {}
   for (const item of props.sms.items) {
     map[item.id] = extractVerificationCode(item.body, item.tag)
+  }
+  for (const item of fullThreadMessages.value) {
+    if (!map[item.id]) {
+      map[item.id] = extractVerificationCode(item.body, item.tag)
+    }
   }
   return map
 })
@@ -137,9 +160,260 @@ const selectedThread = computed<SmsThread | null>(() => {
 
 const activeMessages = computed<SMSMessage[]>(() => {
   if (viewMode.value === 'threads' && selectedThread.value) {
+    if (fullThreadKey.value === selectedThread.value.key && fullThreadMessages.value.length > 0) {
+      return fullThreadMessages.value
+    }
     return selectedThread.value.messages
   }
   return selectedSms.value ? [selectedSms.value] : []
+})
+
+function mergeMessagesAsc(base: SMSMessage[], incoming: SMSMessage[]): SMSMessage[] {
+  const byId = new Map<string, SMSMessage>()
+  for (const item of base) {
+    byId.set(item.id, item)
+  }
+  for (const item of incoming) {
+    byId.set(item.id, item)
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    const diff = new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+    if (diff !== 0) return diff
+    return a.id.localeCompare(b.id)
+  })
+}
+
+async function fetchConversationPage(thread: SmsThread, page: number, signal: AbortSignal): Promise<SMSList> {
+  const params = new URLSearchParams({
+    deviceId: thread.deviceId,
+    sender: thread.sender,
+    page: String(page),
+    pageSize: String(THREAD_PAGE_SIZE)
+  })
+  return api.get<SMSList>(`/api/admin/sms?${params.toString()}`, signal)
+}
+
+function normalizeListVersion(raw: string | number | undefined): string | null {
+  if (raw === undefined || raw === null || raw === '') return null
+  return String(raw)
+}
+
+interface ConsistentConversationSnapshot {
+  items: SMSMessage[]
+  total: number
+  loadedPages: number
+  version: string | null
+}
+
+// Fetch pages 1..pagesToFetch under a single consistent SMS dataset snapshot (instance epoch + revision AND total).
+// If a concurrent mutation or service restart changes either the version token or total between pages,
+// discard the mixed snapshot and restart from page 1 so no deleted IDs persist or boundary items disappear.
+async function fetchConsistentPages(
+  thread: SmsThread,
+  pagesToFetch: number,
+  signal: AbortSignal
+): Promise<ConsistentConversationSnapshot> {
+  let lastPage1: SMSList | null = null
+  for (let attempt = 0; attempt < MAX_SNAPSHOT_RETRIES; attempt++) {
+    const page1 = await fetchConversationPage(thread, 1, signal)
+    lastPage1 = page1
+    const baseVersion = normalizeListVersion(page1.version)
+    const baseTotal = page1.total
+    const maxServerPages = Math.max(1, Math.ceil(page1.total / THREAD_PAGE_SIZE))
+    const targetPages = Math.min(Math.max(1, pagesToFetch), maxServerPages)
+
+    const collected: SMSMessage[] = [...page1.items]
+    let loadedPages = 1
+    let drifted = false
+
+    for (let p = 2; p <= targetPages; p++) {
+      const nextRes = await fetchConversationPage(thread, p, signal)
+      const nextVersion = normalizeListVersion(nextRes.version)
+      const versionChanged =
+        (baseVersion !== null && nextVersion !== null && nextVersion !== baseVersion) ||
+        nextRes.total !== baseTotal
+      if (versionChanged) {
+        drifted = true
+        break
+      }
+      if (nextRes.page < p || nextRes.items.length === 0) {
+        break
+      }
+      collected.push(...nextRes.items)
+      loadedPages = p
+      if (nextRes.items.length < THREAD_PAGE_SIZE) {
+        break
+      }
+    }
+
+    if (!drifted) {
+      return {
+        items: mergeMessagesAsc([], collected),
+        total: baseTotal,
+        loadedPages,
+        version: baseVersion
+      }
+    }
+  }
+
+  const fallback = lastPage1 ?? (await fetchConversationPage(thread, 1, signal))
+  return {
+    items: mergeMessagesAsc([], fallback.items),
+    total: fallback.total,
+    loadedPages: 1,
+    version: normalizeListVersion(fallback.version)
+  }
+}
+
+async function loadFullConversation(thread: SmsThread | null) {
+  if (threadFetchAbort) {
+    threadFetchAbort.abort()
+    threadFetchAbort = null
+  }
+  if (threadMoreAbort) {
+    threadMoreAbort.abort()
+    threadMoreAbort = null
+  }
+  fullThreadLoadingMore.value = false
+  fullThreadLoadMoreError.value = false
+
+  if (!thread || viewMode.value !== 'threads') {
+    fullThreadKey.value = ''
+    fullThreadMessages.value = []
+    fullThreadTotal.value = 0
+    fullThreadPage.value = 1
+    fullThreadVersion.value = null
+    fullThreadStatus.value = 'idle'
+    return
+  }
+
+  const sameThreadRefresh = fullThreadKey.value === thread.key && fullThreadStatus.value === 'loaded'
+  const pagesToRefresh = sameThreadRefresh ? Math.max(1, fullThreadPage.value) : 1
+  const seq = ++threadFetchSeq
+  const controller = new AbortController()
+  threadFetchAbort = controller
+  if (!sameThreadRefresh) {
+    fullThreadStatus.value = 'loading'
+    fullThreadPage.value = 1
+    fullThreadVersion.value = null
+  }
+  try {
+    const snap = await fetchConsistentPages(thread, pagesToRefresh, controller.signal)
+    if (seq !== threadFetchSeq) return
+    fullThreadMessages.value = snap.items
+    fullThreadPage.value = snap.loadedPages
+    fullThreadKey.value = thread.key
+    fullThreadTotal.value = snap.total
+    fullThreadVersion.value = snap.version
+    fullThreadStatus.value = 'loaded'
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return
+    if (seq === threadFetchSeq) {
+      fullThreadKey.value = ''
+      fullThreadMessages.value = []
+      fullThreadTotal.value = 0
+      fullThreadPage.value = 1
+      fullThreadVersion.value = null
+      fullThreadStatus.value = 'error'
+    }
+  } finally {
+    if (threadFetchAbort === controller) {
+      threadFetchAbort = null
+    }
+  }
+}
+
+async function loadEarlierMessages() {
+  const thread = selectedThread.value
+  if (
+    !thread ||
+    viewMode.value !== 'threads' ||
+    fullThreadKey.value !== thread.key ||
+    fullThreadStatus.value !== 'loaded' ||
+    fullThreadLoadingMore.value ||
+    fullThreadMessages.value.length >= fullThreadTotal.value
+  ) {
+    return
+  }
+  if (threadMoreAbort) {
+    threadMoreAbort.abort()
+    threadMoreAbort = null
+  }
+  const seq = threadFetchSeq
+  const nextPage = fullThreadPage.value + 1
+  const controller = new AbortController()
+  threadMoreAbort = controller
+  fullThreadLoadingMore.value = true
+  fullThreadLoadMoreError.value = false
+  try {
+    const res = await fetchConversationPage(thread, nextPage, controller.signal)
+    if (seq !== threadFetchSeq || fullThreadKey.value !== thread.key) return
+    const resVersion = normalizeListVersion(res.version)
+    const drifted =
+      (fullThreadVersion.value !== null && resVersion !== null && resVersion !== fullThreadVersion.value) ||
+      res.total !== fullThreadTotal.value
+    if (drifted) {
+      const snap = await fetchConsistentPages(thread, nextPage, controller.signal)
+      if (seq !== threadFetchSeq || fullThreadKey.value !== thread.key) return
+      fullThreadMessages.value = snap.items
+      fullThreadTotal.value = snap.total
+      fullThreadPage.value = snap.loadedPages
+      fullThreadVersion.value = snap.version
+    } else {
+      fullThreadMessages.value = mergeMessagesAsc(fullThreadMessages.value, res.items)
+      fullThreadTotal.value = res.total
+      fullThreadPage.value = nextPage
+      fullThreadVersion.value = resVersion
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') return
+    if (seq === threadFetchSeq) {
+      fullThreadLoadMoreError.value = true
+    }
+  } finally {
+    if (seq === threadFetchSeq) {
+      fullThreadLoadingMore.value = false
+    }
+    if (threadMoreAbort === controller) {
+      threadMoreAbort = null
+    }
+  }
+}
+
+function retryFullConversation() {
+  void loadFullConversation(selectedThread.value)
+}
+
+watch(
+  () => props.lastDeletedSms?.seq,
+  () => {
+    const deletedId = props.lastDeletedSms?.id
+    if (!deletedId) return
+    if (fullThreadMessages.value.some((item) => item.id === deletedId)) {
+      const next = fullThreadMessages.value.filter((item) => item.id !== deletedId)
+      fullThreadMessages.value = next
+      fullThreadTotal.value = Math.max(next.length, fullThreadTotal.value - 1)
+    }
+  }
+)
+
+watch(
+  [() => viewMode.value, () => selectedThread.value?.key, () => props.sms.items],
+  () => {
+    void loadFullConversation(selectedThread.value)
+  },
+  { immediate: true }
+)
+
+onBeforeUnmount(() => {
+  if (threadFetchAbort) {
+    threadFetchAbort.abort()
+    threadFetchAbort = null
+  }
+  if (threadMoreAbort) {
+    threadMoreAbort.abort()
+    threadMoreAbort = null
+  }
 })
 
 const activeAnchorSms = computed<SMSMessage | null>(() => {
@@ -278,7 +552,7 @@ function submitQuickReply() {
         <div class="sms-stream-top-bar">
           <div class="topbar-seg" role="tablist" aria-label="短信视图模式">
             <button :class="['topbar-seg-tab', { active: viewMode === 'threads' }]" type="button" @click="viewMode = 'threads'">
-              会话 ({{ threads.length }})
+              {{ isPaginated ? `当前页会话 (${threads.length})` : `会话 (${threads.length})` }}
             </button>
             <button :class="['topbar-seg-tab', { active: viewMode === 'flat' }]" type="button" @click="viewMode = 'flat'">
               全部 ({{ sms.total }})
@@ -457,7 +731,12 @@ function submitQuickReply() {
               <b class="mono sms-reader-sender">{{ activeAnchorSms.sender }}</b>
               <small>
                 {{ slotDisplayLabel(activeAnchorSms) }}
-                <template v-if="activeMessages.length > 1"> · 当前页 {{ activeMessages.length }} 条消息</template>
+                <template v-if="viewMode === 'threads'">
+                  <template v-if="fullThreadStatus === 'loading' && fullThreadKey !== activeConversationKey"> · 正在加载完整对话...</template>
+                  <template v-else-if="fullThreadStatus === 'error'"> · 仅显示当前页，可重试</template>
+                  <template v-else-if="fullThreadStatus === 'loaded' && fullThreadKey === activeConversationKey && fullThreadTotal > activeMessages.length"> · 已加载最近 {{ activeMessages.length }} / 共 {{ fullThreadTotal }} 条对话</template>
+                  <template v-else-if="fullThreadStatus === 'loaded' && fullThreadKey === activeConversationKey && activeMessages.length > 1"> · 完整对话共 {{ activeMessages.length }} 条消息</template>
+                </template>
               </small>
             </div>
           </div>
@@ -471,6 +750,34 @@ function submitQuickReply() {
 
         <!-- Scrollable Chronological Conversation Bubbles -->
         <div class="sms-reader-canvas">
+          <div
+            v-if="viewMode === 'threads' && fullThreadStatus === 'error'"
+            class="toolbar"
+            style="justify-content: center; gap: 8px; padding: 6px 10px; font-size: 12px; color: var(--muted)"
+          >
+            <span>完整对话加载失败，当前仅显示当前页中的 {{ activeMessages.length }} 条消息</span>
+            <button class="btn small" type="button" @click="retryFullConversation">重试</button>
+          </div>
+          <div
+            v-else-if="viewMode === 'threads' && fullThreadStatus === 'loaded' && fullThreadKey === activeConversationKey && fullThreadTotal > fullThreadMessages.length"
+            class="toolbar"
+            style="justify-content: center; gap: 8px; padding: 6px 10px"
+          >
+            <button
+              class="btn small"
+              type="button"
+              :disabled="fullThreadLoadingMore"
+              @click="loadEarlierMessages"
+            >
+              {{
+                fullThreadLoadingMore
+                  ? '正在加载更早消息...'
+                  : fullThreadLoadMoreError
+                    ? '加载失败，点击重试更早消息'
+                    : `加载更早消息（还有 ${fullThreadTotal - fullThreadMessages.length} 条）`
+              }}
+            </button>
+          </div>
           <div v-for="msg in activeMessages" :key="msg.id" class="sms-bubble-group">
             <div class="sms-bubble-meta">
               <time>{{ formatFullTime(msg.timestamp) }}</time>

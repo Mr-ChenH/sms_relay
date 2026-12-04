@@ -76,8 +76,10 @@ function toLocalDateTimeInput(value?: string): string {
 
 const initHash = parseHashState()
 const page = ref<Page>(initHash.page)
-const showComposeDrawer = ref(initHash.compose)
+const pendingInitialCompose = ref(initHash.compose)
+const showComposeDrawer = ref(false)
 const loadedPages = ref<Set<Page>>(new Set())
+const globalRefreshTick = ref(0)
 const loading = ref(true)
 const refreshing = ref(false)
 const error = ref('')
@@ -94,6 +96,7 @@ const deviceSavingId = ref('')
 const deviceDeletingId = ref('')
 const sms = ref<SMSList | null>(null)
 const smsDeletingId = ref('')
+const lastDeletedSms = ref<{ id: string; seq: number }>({ id: '', seq: 0 })
 const channels = ref<AppriseTarget[]>([])
 const appriseServices = ref<AppriseService[]>([])
 const rules = ref<RoutingRule[]>([])
@@ -112,6 +115,7 @@ const globalSearch = ref('')
 const selectedDeviceId = ref('')
 
 const smsQuery = ref('')
+const smsCommittedQuery = ref('')
 const smsDeviceFilter = ref('all')
 const smsCategoryFilter = ref('all')
 const smsPage = ref(1)
@@ -119,10 +123,14 @@ const smsPageSize = ref(10)
 const selectedSmsId = ref('')
 // Session-scoped SMS quick-reply drafts keyed by (deviceId::sender), surviving top-level page switches and cleared on logout
 const smsDrafts = reactive<Record<string, SmsDraft>>({})
+const ussdResponses = reactive<Record<string, USSDResponse>>({})
 
 function clearSessionDrafts() {
   for (const key of Object.keys(smsDrafts)) {
     delete smsDrafts[key]
+  }
+  for (const key of Object.keys(ussdResponses)) {
+    delete ussdResponses[key]
   }
   sendForm.value.phone = ''
   sendForm.value.body = ''
@@ -146,7 +154,10 @@ const dialChannel = ref<'auto' | 'vowifi' | 'cellular'>('auto')
 const dialBusy = ref(false)
 const vowifiBusy = ref(false)
 const ussdBusy = ref(false)
-const ussdResponse = ref<USSDResponse | null>(null)
+const currentUssdResponse = computed<USSDResponse | null>(() => {
+  const devId = selectedDeviceId.value || preferredDefaultDevice()?.id || ''
+  return devId ? (ussdResponses[devId] ?? null) : null
+})
 const audioStatus = ref<AudioBridgeStatus>({ connected: false, micActive: false, micLevel: 0, error: '' })
 const callAudio = new BrowserCallAudio()
 callAudio.onStatusChange((nextStatus) => {
@@ -196,7 +207,16 @@ function preferredDefaultDevice(devs = devices.value): Device | undefined {
 
 function applyDeviceDefaults(devs = devices.value) {
   const preferred = preferredDefaultDevice(devs)
-  if (!preferred) return
+  if (!preferred) {
+    selectedDeviceId.value = ''
+    sendForm.value.deviceId = ''
+    toolDeviceId.value = ''
+    subscriptionDialogDeviceId.value = ''
+    if (smsDeviceFilter.value !== 'all') {
+      smsDeviceFilter.value = 'all'
+    }
+    return
+  }
   if (!selectedDeviceId.value || !devs.some((d) => d.id === selectedDeviceId.value)) {
     selectedDeviceId.value = preferred.id
   }
@@ -208,6 +228,9 @@ function applyDeviceDefaults(devs = devices.value) {
   }
   if (!subscriptionDialogDeviceId.value || !devs.some((d) => d.id === subscriptionDialogDeviceId.value)) {
     subscriptionDialogDeviceId.value = preferred.id
+  }
+  if (smsDeviceFilter.value !== 'all' && !devs.some((d) => d.id === smsDeviceFilter.value)) {
+    smsDeviceFilter.value = 'all'
   }
 }
 
@@ -226,9 +249,24 @@ function scheduleSmsRefresh() {
   smsRefreshDebounce = window.setTimeout(() => {
     smsRefreshDebounce = null
     if (page.value === 'sms') {
-      void searchSms(smsPage.value).catch(() => undefined)
+      void searchSms(smsPage.value, { useCommittedQuery: true }).catch(() => undefined)
     }
   }, 220)
+}
+
+let vowifiStateRefreshDebounce: number | null = null
+function scheduleVoWiFiStatesRefresh() {
+  if (vowifiStateRefreshDebounce !== null) return
+  vowifiStateRefreshDebounce = window.setTimeout(async () => {
+    vowifiStateRefreshDebounce = null
+    if (page.value !== 'dialer') return
+    try {
+      const vw = await api.get<VoWiFiOverview>('/api/admin/vowifi')
+      vowifiStates.value = vw.states || []
+    } catch {
+      // ignore background refresh error
+    }
+  }, 250)
 }
 
 let profileRefreshDebounce: number | null = null
@@ -251,6 +289,7 @@ function handleWsEvent(event: WsEventEnvelope) {
       const dev = event.payload as Device | undefined
       if (!dev?.id) return
       const idx = devices.value.findIndex((item) => item.id === dev.id)
+      const prevVowifiStatus = idx >= 0 ? devices.value[idx].vowifiStatus : undefined
       if (idx >= 0) {
         const next = [...devices.value]
         next[idx] = dev
@@ -260,6 +299,9 @@ function handleWsEvent(event: WsEventEnvelope) {
       }
       applyDeviceDefaults()
       syncDashboardCountsFromDevices()
+      if (page.value === 'dialer' && dev.vowifiStatus !== prevVowifiStatus) {
+        scheduleVoWiFiStatesRefresh()
+      }
       break
     }
     case 'device.deleted': {
@@ -306,10 +348,19 @@ function handleWsEvent(event: WsEventEnvelope) {
     case 'sms.deleted': {
       const payload = event.payload as { id?: string } | undefined
       if (!payload?.id) return
+      lastDeletedSms.value = { id: payload.id, seq: lastDeletedSms.value.seq + 1 }
       if (dashboard.value) {
         dashboard.value = {
           ...dashboard.value,
           recentSms: dashboard.value.recentSms.filter((item) => item.id !== payload.id)
+        }
+      }
+      if (sms.value && sms.value.items.some((item) => item.id === payload.id)) {
+        const nextItems = sms.value.items.filter((item) => item.id !== payload.id)
+        sms.value = {
+          ...sms.value,
+          items: nextItems,
+          total: Math.max(nextItems.length, sms.value.total - 1)
         }
       }
       if (page.value === 'sms') {
@@ -326,7 +377,7 @@ function handleWsEvent(event: WsEventEnvelope) {
         next[idx] = cmd
         commands.value = next
       } else {
-        commands.value = [cmd, ...commands.value].slice(0, 500)
+        commands.value = [cmd, ...commands.value].slice(0, 1500)
       }
       syncSendResult(commands.value)
       break
@@ -393,10 +444,30 @@ function handleWsEvent(event: WsEventEnvelope) {
       logs.value = []
       break
     }
+    case 'backup.restored': {
+      void onBackupRestored()
+      break
+    }
   }
 }
 
-const { connected: wsConnected, connect: connectWs, disconnect: disconnectWs, restart: restartWs } = useWebSocketEvents(handleWsEvent)
+async function probeAuthOnWsFailure() {
+  if (showLoginModal.value) return
+  try {
+    const status = await api.authStatus()
+    authRequired.value = status.authRequired
+    if (status.authRequired && !status.authenticated) {
+      endAdminSession()
+    }
+  } catch {
+    // ignore transient network outage
+  }
+}
+
+const { connected: wsConnected, connect: connectWs, disconnect: disconnectWs, restart: restartWs } = useWebSocketEvents(
+  handleWsEvent,
+  probeAuthOnWsFailure
+)
 
 function openComposeDrawer(deviceId?: string, phone?: string) {
   if (deviceId) {
@@ -773,15 +844,17 @@ async function disconnectVoWiFiAction(deviceId: string) {
 
 async function sendUssdAction(code: string, reply: boolean, cancel: boolean) {
   if (!selectedDeviceId.value || ussdBusy.value) return
+  const targetDeviceId = selectedDeviceId.value
   ussdBusy.value = true
   try {
-    ussdResponse.value = await api.post<USSDResponse>('/api/admin/ussd', {
-      deviceId: selectedDeviceId.value,
+    const res = await api.post<USSDResponse>('/api/admin/ussd', {
+      deviceId: targetDeviceId,
       channel: dialChannel.value,
       code,
       reply,
       cancel
     })
+    ussdResponses[targetDeviceId] = { ...res, deviceId: res.deviceId || targetDeviceId }
   } catch (err) {
     toastError(err instanceof Error ? err.message : 'USSD 查询失败')
   } finally {
@@ -798,7 +871,12 @@ watch(
       return
     }
     if (cur.state === 'ringing') {
-      callAudio.startRingtone(cur.direction === 'incoming')
+      if (cur.direction === 'incoming' || !audioStatus.value.connected) {
+        callAudio.startRingtone(cur.direction === 'incoming')
+      }
+      if (cur.channel === 'vowifi' && callAudio.activeCallId === cur.id) {
+        callAudio.setMuted(Boolean(cur.muted))
+      }
       return
     }
     callAudio.stopRingtone()
@@ -870,9 +948,35 @@ async function loadPageData(target: Page) {
   }
 }
 
-async function onBackupRestored() {
+function resetCachedAppState() {
+  dashboard.value = null
+  sms.value = null
+  selectedSmsId.value = ''
+  devices.value = []
+  profiles.value = []
+  esimTasks.value = []
+  esimSubscriptions.value = []
+  logs.value = []
+  audit.value = []
+  commands.value = []
+  calls.value = []
+  appriseServices.value = []
+  channels.value = []
+  rules.value = []
+  vowifiConfigs.value = []
+  vowifiStates.value = []
   loadedPages.value = new Set()
+  applyDeviceDefaults([])
+}
+
+async function onBackupRestored() {
+  clearSessionDrafts()
+  resetCachedAppState()
   await loadAll({ background: false })
+  await Promise.all([
+    page.value === 'overview' ? Promise.resolve() : loadOverview().catch(() => undefined),
+    page.value === 'dialer' ? Promise.resolve() : pollCallsQuietly()
+  ])
 }
 
 watch(selectedDeviceId, (deviceId) => {
@@ -885,22 +989,27 @@ watch(selectedDeviceId, (deviceId) => {
   }
 })
 
+let loadAllSeq = 0
 async function loadAll(options: { background?: boolean } = {}) {
   const isBackground = Boolean(options.background)
+  const seq = ++loadAllSeq
   if (!isBackground && !loadedPages.value.has(page.value)) {
     loading.value = true
   }
   refreshing.value = true
   if (!isBackground) {
     error.value = ''
+    globalRefreshTick.value++
   }
   const targetPage = page.value
   try {
     await loadPageData(targetPage)
+    if (seq !== loadAllSeq) return
     const nextSet = new Set(loadedPages.value)
     nextSet.add(targetPage)
     loadedPages.value = nextSet
   } catch (err) {
+    if (seq !== loadAllSeq) return
     if (err instanceof UnauthorizedError) {
       return
     }
@@ -908,23 +1017,63 @@ async function loadAll(options: { background?: boolean } = {}) {
       error.value = err instanceof Error ? err.message : '加载失败'
     }
   } finally {
-    loading.value = false
-    refreshing.value = false
+    if (seq === loadAllSeq) {
+      loading.value = false
+      refreshing.value = false
+    }
   }
 }
 
-async function searchSms(pageNumber = 1) {
-  smsPage.value = pageNumber
+let smsSearchSeq = 0
+let smsSearchAbort: AbortController | null = null
+async function searchSms(pageNumber = 1, options: { useCommittedQuery?: boolean } = {}) {
+  if (!options.useCommittedQuery) {
+    smsCommittedQuery.value = smsQuery.value.trim()
+  }
+  const seq = ++smsSearchSeq
+  if (smsSearchAbort) {
+    smsSearchAbort.abort()
+  }
+  const controller = new AbortController()
+  smsSearchAbort = controller
+
+  const targetPage = Math.max(1, pageNumber)
+  smsPage.value = targetPage
   const params = new URLSearchParams({
-    page: String(smsPage.value),
+    page: String(targetPage),
     pageSize: String(smsPageSize.value),
-    q: smsQuery.value.trim(),
+    q: smsCommittedQuery.value,
     deviceId: smsDeviceFilter.value === 'all' ? '' : smsDeviceFilter.value,
     category: smsCategoryFilter.value === 'all' ? '' : smsCategoryFilter.value
   })
-  sms.value = await api.get<SMSList>(`/api/admin/sms?${params.toString()}`)
-  if (!selectedSmsId.value || !sms.value.items.some((item) => item.id === selectedSmsId.value)) {
-    selectedSmsId.value = sms.value.items[0]?.id || ''
+  try {
+    let res = await api.get<SMSList>(`/api/admin/sms?${params.toString()}`, controller.signal)
+    if (seq !== smsSearchSeq) return
+    if (res.items.length === 0 && res.total > 0 && res.page > 1) {
+      const clampedPage = Math.max(1, Math.ceil(res.total / Math.max(1, res.pageSize)))
+      if (clampedPage !== res.page) {
+        smsPage.value = clampedPage
+        params.set('page', String(clampedPage))
+        res = await api.get<SMSList>(`/api/admin/sms?${params.toString()}`, controller.signal)
+        if (seq !== smsSearchSeq) return
+      }
+    }
+    smsPage.value = res.page || 1
+    sms.value = res
+    if (!selectedSmsId.value || !sms.value.items.some((item) => item.id === selectedSmsId.value)) {
+      selectedSmsId.value = sms.value.items[0]?.id || ''
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return
+    }
+    if (seq === smsSearchSeq) {
+      throw err
+    }
+  } finally {
+    if (smsSearchAbort === controller) {
+      smsSearchAbort = null
+    }
   }
 }
 
@@ -944,6 +1093,7 @@ async function deleteSmsMessage(message: SMSMessage) {
   smsDeletingId.value = message.id
   try {
     await api.delete(`/api/admin/sms/${message.id}`)
+    lastDeletedSms.value = { id: message.id, seq: lastDeletedSms.value.seq + 1 }
     await searchSms(smsPage.value)
     toastSuccess('已删除该条短信记录')
   } catch (err) {
@@ -985,23 +1135,33 @@ function exportCurrentSms() {
   link.href = url
   link.download = `sms-export-page-${smsPage.value}.csv`
   link.click()
-  URL.revokeObjectURL(url)
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   toastSuccess('已导出当前页短信 CSV')
 }
 
 async function createSendTask() {
   if (sendSubmitting.value) return
   sendSubmitting.value = true
+  let created: CommandResult
   try {
-    sendResult.value = await api.post<CommandResult>('/api/admin/outbound-sms', sendForm.value)
-    commands.value = await api.get<DeviceCommand[]>('/api/admin/commands')
-    syncSendResult(commands.value)
-    toastSuccess(`短信任务已提交（${sendResult.value.commandId}）`)
-    sendForm.value.body = ''
+    created = await api.post<CommandResult>('/api/admin/outbound-sms', sendForm.value)
   } catch (err) {
     toastError(err instanceof Error ? err.message : '创建外发短信任务失败')
-  } finally {
     sendSubmitting.value = false
+    return
+  }
+
+  sendResult.value = created
+  sendForm.value.body = ''
+  toastSuccess(`短信任务已提交（${created.commandId}）`)
+  sendSubmitting.value = false
+
+  // Refresh command history independently so a transient GET failure never reports an already-queued SMS as failed
+  try {
+    commands.value = await api.get<DeviceCommand[]>('/api/admin/commands')
+    syncSendResult(commands.value)
+  } catch {
+    // WebSocket command.updated or next manual refresh will populate the row
   }
 }
 
@@ -1189,10 +1349,16 @@ function openEsimSubscriptionDialog() {
   showEsimSubscriptionDialog.value = true
 }
 
+function validExistingTargetIds(rawIds?: string[]): string[] {
+  const existing = new Set(channels.value.map((target) => target.id))
+  return (rawIds || []).filter((id) => existing.has(id))
+}
+
 function editEsimSubscription(sub: EsimSubscription) {
   editingEsimSubscriptionId.value = sub.id
   subscriptionError.value = ''
   subscriptionDialogDeviceId.value = sub.deviceId
+  const prunedTargetIds = validExistingTargetIds(sub.targetIds)
   esimSubscriptionForm.value = {
     profileId: sub.profileId,
     enabled: sub.enabled,
@@ -1202,7 +1368,7 @@ function editEsimSubscription(sub: EsimSubscription) {
     rechargeAmount: sub.rechargeAmount || '20 CNY',
     keepaliveNumber: sub.keepaliveNumber || '10086',
     keepaliveMessage: sub.keepaliveMessage || 'CXLL',
-    targetIds: sub.targetIds?.length ? [...sub.targetIds] : channels.value.filter((target) => target.enabled).map((target) => target.id),
+    targetIds: prunedTargetIds.length ? prunedTargetIds : channels.value.filter((target) => target.enabled).map((target) => target.id),
     note: sub.note || ''
   }
   showEsimSubscriptionDialog.value = true
@@ -1276,6 +1442,14 @@ async function saveEsimSubscription() {
 
 async function toggleSubscriptionEnabled(sub: EsimSubscription) {
   togglingEsimSubscriptionId.value = sub.id
+  const validTargets = validExistingTargetIds(sub.targetIds)
+  const fallbackTargets = validTargets.length ? validTargets : channels.value.filter((target) => target.enabled).map((target) => target.id)
+  if (!fallbackTargets.length) {
+    togglingEsimSubscriptionId.value = ''
+    toastError('该保活计划原通知目标已删除，请先编辑并选择新的通知目标')
+    editEsimSubscription(sub)
+    return
+  }
   try {
     const updated = await api.put<EsimSubscription>(`/api/admin/esim/subscriptions/${sub.id}`, {
       profileId: sub.profileId,
@@ -1286,7 +1460,7 @@ async function toggleSubscriptionEnabled(sub: EsimSubscription) {
       rechargeAmount: sub.rechargeAmount,
       keepaliveNumber: sub.keepaliveNumber,
       keepaliveMessage: sub.keepaliveMessage,
-      targetIds: sub.targetIds,
+      targetIds: fallbackTargets,
       note: sub.note
     })
     esimSubscriptions.value = esimSubscriptions.value.map((item) => (item.id === updated.id ? updated : item))
@@ -1334,6 +1508,10 @@ async function submitAdminLogin() {
     restartWs()
     await loadAll({ background: false })
     await pollCallsQuietly()
+    if (pendingInitialCompose.value) {
+      pendingInitialCompose.value = false
+      openComposeDrawer()
+    }
     toastSuccess('已解锁管理员控制台')
   } catch (err) {
     loginError.value = err instanceof Error ? err.message : '登录失败，请检查管理访问令牌'
@@ -1343,8 +1521,11 @@ async function submitAdminLogin() {
 }
 
 function endAdminSession() {
+  callAudio.detachCall()
   clearSessionDrafts()
   showComposeDrawer.value = false
+  showEsimSubscriptionDialog.value = false
+  resetCachedAppState()
   disconnectWs()
   showLoginModal.value = true
 }
@@ -1359,6 +1540,7 @@ async function handleLogout() {
 }
 
 function onUnauthorized() {
+  authRequired.value = true
   endAdminSession()
 }
 
@@ -1413,11 +1595,19 @@ onMounted(async () => {
       connectWs()
       void loadAll({ background: false })
       void pollCallsQuietly()
+      if (pendingInitialCompose.value) {
+        pendingInitialCompose.value = false
+        openComposeDrawer()
+      }
     }
   } catch {
     connectWs()
     void loadAll({ background: false })
     void pollCallsQuietly()
+    if (pendingInitialCompose.value) {
+      pendingInitialCompose.value = false
+      openComposeDrawer()
+    }
   }
 
   fallbackTimer = window.setInterval(() => {
@@ -1444,6 +1634,8 @@ onBeforeUnmount(() => {
   if (fallbackTimer !== undefined) window.clearInterval(fallbackTimer)
   if (smsRefreshDebounce !== null) window.clearTimeout(smsRefreshDebounce)
   if (profileRefreshDebounce !== null) window.clearTimeout(profileRefreshDebounce)
+  if (vowifiStateRefreshDebounce !== null) window.clearTimeout(vowifiStateRefreshDebounce)
+  if (smsSearchAbort) smsSearchAbort.abort()
 })
 </script>
 
@@ -1489,6 +1681,7 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
+    <template v-if="!showLoginModal">
     <div v-if="error" class="alert danger" style="display: flex; align-items: center; justify-content: space-between; gap: 12px">
       <span>{{ error }}</span>
       <button class="btn small" type="button" @click="error = ''">关闭</button>
@@ -1510,6 +1703,7 @@ onBeforeUnmount(() => {
       :devices="devices"
       :saving-id="deviceSavingId"
       :deleting-id="deviceDeletingId"
+      :refresh-tick="globalRefreshTick"
       @rename="renameDevice"
       @delete-device="deleteDeviceRecord"
       @refresh="loadAll({ background: false })"
@@ -1534,7 +1728,7 @@ onBeforeUnmount(() => {
       :dial-busy="dialBusy"
       :vowifi-busy="vowifiBusy"
       :ussd-busy="ussdBusy"
-      :ussd-response="ussdResponse"
+      :ussd-response="currentUssdResponse"
       @dial="dialCallAction"
       @answer="answerCallAction"
       @hangup="hangupCallAction"
@@ -1558,6 +1752,7 @@ onBeforeUnmount(() => {
       :devices="devices"
       :drafts="smsDrafts"
       :deleting-id="smsDeletingId"
+      :last-deleted-sms="lastDeletedSms"
       :quick-sending="quickReplySubmitting"
       @search="searchSms"
       @page-size-change="changeSmsPageSize"
@@ -1575,6 +1770,7 @@ onBeforeUnmount(() => {
       v-model:rules="rules"
       :devices="devices"
       :public-base-url="publicBaseURL"
+      :refresh-tick="globalRefreshTick"
     />
 
     <EsimWorkspacePage
@@ -1695,6 +1891,7 @@ onBeforeUnmount(() => {
       @save="saveEsimSubscription"
       @select-device="selectSubscriptionDialogDevice"
     />
+    </template>
 
     <!-- Admin Token Unlock Modal -->
     <div v-if="showLoginModal" class="modal-backdrop">
