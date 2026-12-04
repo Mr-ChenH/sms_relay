@@ -108,7 +108,7 @@ const keepaliveDataOptions: UiSelectOption[] = [
 </script>
 
 <template>
-  <div v-if="open" class="modal-backdrop" @click.self="emit('close')">
+  <div v-if="open" class="modal-backdrop">
     <form class="card modal structured-modal" @submit.prevent="emit('save')">
       <div class="card-head modal-sticky-head">
         <div>

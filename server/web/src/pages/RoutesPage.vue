@@ -1252,7 +1252,7 @@ async function deleteRoutingRule(rule: RoutingRule) {
     </section>
 
     <!-- Schema-Driven Service Modal -->
-    <div v-if="showServiceForm" class="modal-backdrop" @click.self="resetServiceForm">
+    <div v-if="showServiceForm" class="modal-backdrop">
       <form class="card form modal" @submit.prevent="saveService">
         <div class="card-head">
           <div>
@@ -1315,7 +1315,7 @@ async function deleteRoutingRule(rule: RoutingRule) {
     </div>
 
     <!-- Schema-Driven Target Modal -->
-    <div v-if="showTargetForm" class="modal-backdrop" @click.self="resetTargetForm">
+    <div v-if="showTargetForm" class="modal-backdrop">
       <form class="card form modal routes-target-modal" @submit.prevent="saveTarget">
         <div class="card-head">
           <div><b>{{ editingTargetId ? '编辑推送渠道' : '新增推送渠道' }}</b><small>绑定通知服务、目标参数与正文模板</small></div>
@@ -1367,7 +1367,7 @@ async function deleteRoutingRule(rule: RoutingRule) {
     </div>
 
     <!-- Routing Rule Modal -->
-    <div v-if="showRoutingRuleForm" class="modal-backdrop" @click.self="resetRoutingRuleForm">
+    <div v-if="showRoutingRuleForm" class="modal-backdrop">
       <form class="card modal structured-modal routes-rule-modal" @submit.prevent="saveRoutingRule">
         <div class="card-head modal-sticky-head">
           <div><b>{{ editingRoutingRuleId ? '编辑路由规则' : '新增路由规则' }}</b><small>同一规则内的非空条件需同时满足</small></div>

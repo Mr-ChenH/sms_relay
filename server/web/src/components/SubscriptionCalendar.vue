@@ -215,7 +215,7 @@ function goToday() {
       <div v-if="monthAgendaEvents.length === 0" class="empty muted">本月暂无已排期的充值提醒或保活任务。</div>
     </div>
 
-    <div v-if="selectedDayEvents" class="modal-backdrop" @click.self="selectedDayEvents = null">
+    <div v-if="selectedDayEvents" class="modal-backdrop">
       <div class="card sx-event-detail">
         <div class="sx-event-detail-head">
           <div style="flex: 1; min-width: 0">
@@ -241,7 +241,7 @@ function goToday() {
       </div>
     </div>
 
-    <div v-if="selectedEvent" class="modal-backdrop" @click.self="selectedEvent = null">
+    <div v-if="selectedEvent" class="modal-backdrop">
       <div class="card sx-event-detail">
         <div class="sx-event-detail-head">
           <span :class="selectedEvent.type"></span>

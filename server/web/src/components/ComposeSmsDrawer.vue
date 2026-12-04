@@ -75,7 +75,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown))
 
 <template>
   <Transition name="drawer-fade">
-    <div v-if="open" class="drawer-backdrop" role="dialog" aria-modal="true" aria-label="发送短信" @click.self="emit('close')">
+    <div v-if="open" class="drawer-backdrop" role="dialog" aria-modal="true" aria-label="发送短信">
       <aside class="drawer-panel">
         <header class="drawer-head">
           <div>

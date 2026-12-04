@@ -23,7 +23,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown))
     class="modal-backdrop confirm-backdrop"
     role="dialog"
     aria-modal="true"
-    @click.self="resolveConfirmDialog(false)"
   >
     <div class="card confirm-modal">
       <div class="confirm-head">

@@ -91,12 +91,6 @@ function closeSearchDialog(restoreFocus = true) {
   }
 }
 
-function onSearchDialogBackdropClick(ev: MouseEvent) {
-  if (ev.target === searchDialogRef.value) {
-    closeSearchDialog(true)
-  }
-}
-
 function onSearchDialogKeyDown(ev: KeyboardEvent) {
   if (ev.key !== 'Tab') return
   const dlg = searchDialogRef.value
@@ -377,7 +371,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeyDown))
         class="cmd-search-dialog"
         aria-label="全局搜索短信"
         @cancel.prevent="closeSearchDialog(true)"
-        @click="onSearchDialogBackdropClick"
         @keydown="onSearchDialogKeyDown"
       >
         <form class="card cmd-search-box" @submit.prevent="submitGlobalSearch">

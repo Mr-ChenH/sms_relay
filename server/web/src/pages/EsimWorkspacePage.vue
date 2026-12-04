@@ -806,7 +806,7 @@ async function createEsimTask() {
     </div>
 
     <!-- Download New eSIM Modal -->
-    <div v-if="showEsimTaskDialog" class="modal-backdrop" @click.self="showEsimTaskDialog = false">
+    <div v-if="showEsimTaskDialog" class="modal-backdrop">
       <form class="card esim-task-form esim-task-modal" @submit.prevent="createEsimTask">
         <div class="card-head">
           <div><b>下载安装新 eSIM</b><small>{{ selectedEsimDevice?.name || '未选择终端' }}</small></div>
