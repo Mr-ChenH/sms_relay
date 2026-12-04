@@ -375,6 +375,94 @@ func TestScanStoredSMSReassemblesDisjointTimeWindowSameRefMultipartMessages(t *t
 	}
 }
 
+func TestScanStoredSMSWaitsForRemainingPartsOfDelayedHistoricalMultipartSMS(t *testing.T) {
+	st := &stubStoreBackend{}
+	fullBody := "Hey traveler, welcome to China. Make sure your account is in credit to use roaming services here. " +
+		"Calls cost 1.0/min, texts 30p, data 20p/MB. For more info on using your phone abroad, setting spending caps, " +
+		"and the fair use policy, check out your account dashboard online. " +
+		"You can see your plan allowance, monitor usage, manage spending, switch notifications on/off or turn roaming off. " +
+		"Cheers and safe travels across all four concatenated GSM-7 segments!"
+
+	segs, err := pdu.EncodeSubmit("+447700900123", fullBody, "", 0x5B)
+	if err != nil || len(segs) < 3 {
+		t.Fatalf("EncodeSubmit failed: len=%d err=%v", len(segs), err)
+	}
+
+	// Historical SCTS > 2 days in the past (2026-12-02 20:50:50 +08:00), simulating queued roaming SMS arriving after reconnect.
+	oldSCTS := []byte{0x62, 0x21, 0x20, 0x02, 0x05, 0x05, 0x23}
+	pdus := make([]string, len(segs))
+	for i, seg := range segs {
+		pdus[i] = buildDeliverPDU(t, seg.PDUHex, "+447700900999", oldSCTS)
+	}
+
+	var mu sync.Mutex
+	stage := 1 // Stage 1: only first 2 segments have arrived on the modem; Stage 2: all segments present
+	var cmgdCalls []string
+	sess, cleanup := startTestBridgeSession(t, st, func(cmd string, _ bool, _ string) (string, bool) {
+		switch {
+		case cmd == "AT+CMGL=4":
+			mu.Lock()
+			curStage := stage
+			mu.Unlock()
+			var sb strings.Builder
+			sb.WriteString("\r\n")
+			limit := 2
+			if curStage >= 2 {
+				limit = len(pdus)
+			}
+			for i := 0; i < limit; i++ {
+				sb.WriteString(fmt.Sprintf("+CMGL: %d,0,,%d\r\n%s\r\n", i+1, len(pdus[i])/2-1, pdus[i]))
+			}
+			sb.WriteString("OK\r\n")
+			return sb.String(), false
+		case strings.HasPrefix(cmd, "AT+CMGD="):
+			mu.Lock()
+			cmgdCalls = append(cmgdCalls, cmd)
+			mu.Unlock()
+			return "\r\nOK\r\n", false
+		default:
+			return "\r\nOK\r\n", false
+		}
+	})
+	defer cleanup()
+
+	// First scan: only parts 1..2 arrived; even though SCTS is days old, must WAIT and NOT flush/delete prematurely!
+	sess.scanStoredSMSLocked(context.Background())
+
+	st.mu.Lock()
+	afterStage1 := len(st.storedSMS)
+	st.mu.Unlock()
+	mu.Lock()
+	deletedStage1 := len(cmgdCalls)
+	stage = 2
+	mu.Unlock()
+	if afterStage1 != 0 || deletedStage1 != 0 {
+		t.Fatalf("delayed multipart SMS flushed prematurely on partial arrival: stored=%d deleted=%d", afterStage1, deletedStage1)
+	}
+
+	// Second scan: remaining parts arrived -> must stitch into ONE complete message and delete all segment indexes.
+	sess.scanStoredSMSLocked(context.Background())
+
+	st.mu.Lock()
+	got := append([]model.TerminalSMSRequest(nil), st.storedSMS...)
+	st.mu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("expected 1 complete stitched SMS after all parts arrived, got %d: %+v", len(got), got)
+	}
+	if got[0].Body != fullBody {
+		t.Fatalf("stitched body mismatch:\ngot:  %q\nwant: %q", got[0].Body, fullBody)
+	}
+	if got[0].ConcatInfo != fmt.Sprintf("%d/%d", len(segs), len(segs)) {
+		t.Fatalf("expected ConcatInfo %d/%d, got %q", len(segs), len(segs), got[0].ConcatInfo)
+	}
+	mu.Lock()
+	deletedStage2 := len(cmgdCalls)
+	mu.Unlock()
+	if deletedStage2 != len(segs) {
+		t.Fatalf("expected %d AT+CMGD deletions after complete stitch, got %d (%v)", len(segs), deletedStage2, cmgdCalls)
+	}
+}
+
 func TestSendSMSDoesNotFallbackSMSCOnCMS332NetworkTimeout(t *testing.T) {
 	st := &stubStoreBackend{}
 	var mu sync.Mutex

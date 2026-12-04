@@ -43,6 +43,14 @@ func (s *Server) updateEsimProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: profile})
 }
 
+func (s *Server) deleteEsimProfile(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteEsimProfile(strings.TrimSpace(r.PathValue("id"))); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: map[string]string{"status": "deleted"}})
+}
+
 func (s *Server) esimTasks(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: s.store.EsimTasks()})
 }

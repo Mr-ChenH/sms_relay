@@ -9,6 +9,7 @@ const props = defineProps<{
   devices: Device[]
   subscriptions: EsimSubscription[]
   savingId: string
+  deletingId?: string
   initialQuery?: string
 }>()
 
@@ -17,6 +18,7 @@ const emit = defineEmits<{
   save: [profile: EsimProfile, country: string, phoneNumber: string, smsc: string]
   enableProfile: [profile: EsimProfile]
   configureSubscription: [profile: EsimProfile]
+  deleteProfile: [profile: EsimProfile]
 }>()
 
 type QuickFilter = 'all' | 'enabled' | 'incomplete' | 'subscribed' | 'missing'
@@ -282,7 +284,7 @@ function profileLabel(profile: EsimProfile) {
                     <input
                       v-model="drafts[profile.id].phoneNumber"
                       class="field compact-field mono"
-                      placeholder="本机号码 如 +4479..."
+                      placeholder="本机号码"
                       @keydown.enter="saveEdit(profile)"
                       @keydown.esc="cancelEdit(profile)"
                     />
@@ -333,7 +335,7 @@ function profileLabel(profile: EsimProfile) {
                   <button class="btn small" type="button" @click="cancelEdit(profile)">取消</button>
                 </div>
                 <div v-else class="row-actions-wrap">
-                  <button class="btn small" type="button" :disabled="savingId === profile.id" @click="startEdit(profile)">编辑</button>
+                  <button class="btn small" type="button" :disabled="savingId === profile.id || deletingId === profile.id" @click="startEdit(profile)">编辑</button>
                   <button
                     v-if="profile.available && profile.state !== 'enabled'"
                     class="btn small primary"
@@ -343,8 +345,23 @@ function profileLabel(profile: EsimProfile) {
                   >
                     启用
                   </button>
-                  <button class="btn small" type="button" @click="emit('configureSubscription', profile)">
+                  <button
+                    v-if="profile.available || subscriptionFor(profile)"
+                    class="btn small"
+                    type="button"
+                    :disabled="deletingId === profile.id"
+                    @click="emit('configureSubscription', profile)"
+                  >
                     {{ subscriptionFor(profile) ? '改保号' : '配保号' }}
+                  </button>
+                  <button
+                    v-if="!profile.available"
+                    class="btn small danger"
+                    type="button"
+                    :disabled="deletingId === profile.id"
+                    @click="emit('deleteProfile', profile)"
+                  >
+                    {{ deletingId === profile.id ? '删除中' : '删除' }}
                   </button>
                 </div>
               </td>
@@ -390,7 +407,7 @@ function profileLabel(profile: EsimProfile) {
             </div>
           </div>
           <div v-else class="toolbar">
-            <button class="btn small" type="button" @click="startEdit(profile)">编辑</button>
+            <button class="btn small" type="button" :disabled="deletingId === profile.id" @click="startEdit(profile)">编辑</button>
             <button
               v-if="profile.available && profile.state !== 'enabled'"
               class="btn small primary"
@@ -400,8 +417,23 @@ function profileLabel(profile: EsimProfile) {
             >
               启用
             </button>
-            <button class="btn small" type="button" @click="emit('configureSubscription', profile)">
+            <button
+              v-if="profile.available || subscriptionFor(profile)"
+              class="btn small"
+              type="button"
+              :disabled="deletingId === profile.id"
+              @click="emit('configureSubscription', profile)"
+            >
               {{ subscriptionFor(profile) ? '改保号' : '配保号' }}
+            </button>
+            <button
+              v-if="!profile.available"
+              class="btn small danger"
+              type="button"
+              :disabled="deletingId === profile.id"
+              @click="emit('deleteProfile', profile)"
+            >
+              {{ deletingId === profile.id ? '删除中' : '删除' }}
             </button>
           </div>
         </article>

@@ -617,3 +617,48 @@ func TestStartupReconcilesRetryingSMSWhenAllDeliveryTasksAlreadySucceeded(t *tes
 		t.Fatalf("expected SMS status reconciled to success (2/2), got %+v", items)
 	}
 }
+
+func TestDeleteMissingEsimProfileEndpoint(t *testing.T) {
+	st, err := store.NewSQLiteStore(filepath.Join(t.TempDir(), "esim-http-del.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.RegisterTerminal(model.TerminalRegisterRequest{DeviceID: "slot-1", Name: "Slot 1"}); err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := st.ReplaceTerminalEsimProfiles(model.TerminalEsimProfilesRequest{
+		DeviceID: "slot-1",
+		Profiles: []model.TerminalEsimProfileInput{{ICCID: "8901000000000000088", State: "disabled"}},
+	})
+	if err != nil || len(profiles) != 1 {
+		t.Fatalf("seed profile failed: %+v %v", profiles, err)
+	}
+	profileID := profiles[0].ID
+
+	srv := New(st, notify.NewClient())
+	defer srv.Close()
+	handler := srv.Handler()
+
+	// In-card profile -> 400 Bad Request
+	req1 := httptest.NewRequest(http.MethodDelete, "/api/admin/esim/profiles/"+profileID, nil)
+	res1 := httptest.NewRecorder()
+	handler.ServeHTTP(res1, req1)
+	if res1.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when deleting available profile, got %d: %s", res1.Code, res1.Body.String())
+	}
+
+	// Mark missing via sync -> 200 OK
+	if _, err := st.ReplaceTerminalEsimProfiles(model.TerminalEsimProfilesRequest{DeviceID: "slot-1"}); err != nil {
+		t.Fatal(err)
+	}
+	req2 := httptest.NewRequest(http.MethodDelete, "/api/admin/esim/profiles/"+profileID, nil)
+	res2 := httptest.NewRecorder()
+	handler.ServeHTTP(res2, req2)
+	if res2.Code != http.StatusOK {
+		t.Fatalf("expected 200 when deleting missing profile, got %d: %s", res2.Code, res2.Body.String())
+	}
+	if len(st.EsimProfiles()) != 0 {
+		t.Fatalf("expected 0 remaining profiles, got %+v", st.EsimProfiles())
+	}
+}

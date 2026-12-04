@@ -599,11 +599,11 @@ async function createEsimTask() {
               </div>
               <div>
                 <label>本机号码</label>
-                <input v-model="cardDrafts[profile.id].phoneNumber" class="field compact-field mono" placeholder="+4479..." />
+                <input v-model="cardDrafts[profile.id].phoneNumber" class="field compact-field mono" placeholder="请输入本机号码" />
               </div>
               <div class="sim-edit-full">
                 <label>自定义短信中心 SMSC（留空自动匹配）</label>
-                <input v-model="cardDrafts[profile.id].smsc" class="field compact-field mono" placeholder="如 +447802002606，留空自动兜底" />
+                <input v-model="cardDrafts[profile.id].smsc" class="field compact-field mono" placeholder="留空自动匹配" />
               </div>
             </div>
             <div class="sim-edit-actions">

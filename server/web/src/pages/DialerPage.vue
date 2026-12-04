@@ -496,7 +496,7 @@ function submitUssd() {
               <input
                 v-model="dialNumber"
                 class="dialer-input mono"
-                placeholder="输入号码，如 +447900000000"
+                placeholder="请输入拨打号码"
                 @keydown.enter.prevent="!activeCall && emit('dial')"
               />
               <button v-if="!dialNumber" class="btn small" type="button" title="插入国际区号 +" @click="appendPlus">+</button>

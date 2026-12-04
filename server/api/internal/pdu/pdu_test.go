@@ -8,7 +8,7 @@ import (
 )
 
 func TestEncodeSubmitUCS2WithExplicitSMSC(t *testing.T) {
-	segments, err := EncodeSubmit("+18289199111", "保号短信", "+12063130004", 1)
+	segments, err := EncodeSubmit("+12025550100", "保号短信", "+12063130004", 1)
 	if err != nil {
 		t.Fatalf("EncodeSubmit failed: %v", err)
 	}

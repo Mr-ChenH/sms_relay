@@ -247,6 +247,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/admin/routing-rules/{id}", s.deleteRule)
 	mux.HandleFunc("GET /api/admin/esim/profiles", s.esimProfiles)
 	mux.HandleFunc("PUT /api/admin/esim/profiles/{id}", s.updateEsimProfile)
+	mux.HandleFunc("DELETE /api/admin/esim/profiles/{id}", s.deleteEsimProfile)
 	mux.HandleFunc("GET /api/admin/esim/capabilities", s.esimCapabilities)
 	mux.HandleFunc("GET /api/admin/esim/tasks", s.esimTasks)
 	mux.HandleFunc("POST /api/admin/esim/tasks", s.createEsimTask)

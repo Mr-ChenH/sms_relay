@@ -3,8 +3,8 @@ package smsc
 import "testing"
 
 func TestCleanPhone(t *testing.T) {
-	got, err := CleanPhone(" +1 (828) 919-9111 ")
-	if err != nil || got != "+18289199111" {
+	got, err := CleanPhone(" +1 (202) 555-0100 ")
+	if err != nil || got != "+12025550100" {
 		t.Fatalf("unexpected cleaned phone: %q, err=%v", got, err)
 	}
 	got, err = CleanPhone("10086")
@@ -45,15 +45,15 @@ func TestResolvePriority(t *testing.T) {
 	}
 
 	// 5. UK 23410 giffgaff & Tesco Mobile MVNO resolution + O2 Contract alternate
-	addr, src = ResolveWithProvider("", "", "giffgaff", "234101946640802")
+	addr, src = ResolveWithProvider("", "", "giffgaff", "234101234567890")
 	if addr != "+447802002606" || src != "provider_dict" {
 		t.Fatalf("expected giffgaff SMSC +447802002606, got %q (%s)", addr, src)
 	}
-	addr, src = ResolveWithProvider("", "", "Tesco Mobile", "234101946640802")
+	addr, src = ResolveWithProvider("", "", "Tesco Mobile", "234101234567890")
 	if addr != "+447802092035" || src != "provider_dict" {
 		t.Fatalf("expected Tesco SMSC +447802092035, got %q (%s)", addr, src)
 	}
-	alts := AlternateSMSCs("234101946640802", "+447802002606")
+	alts := AlternateSMSCs("234101234567890", "+447802002606")
 	if len(alts) != 1 || alts[0] != "+447802000332" {
 		t.Fatalf("expected O2 Contract alternate +447802000332, got %v", alts)
 	}

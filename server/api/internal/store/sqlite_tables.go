@@ -637,6 +637,43 @@ func (s *Store) dbUpsertEsimProfileLocked(item model.EsimProfile) {
 		item.ID, item.DeviceID, item.ICCID, string(raw))
 }
 
+func (s *Store) dbDeleteEsimProfileWithAuditLocked(profileID string, subIDs []string, audit model.AuditLog, nextID int, pruneAuditIDs []string) error {
+	if s.db == nil {
+		return nil
+	}
+	auditRaw, err := json.Marshal(audit)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`DELETE FROM esim_profiles WHERE id = ?`, profileID); err != nil {
+		return err
+	}
+	for _, subID := range subIDs {
+		if _, err := tx.Exec(`DELETE FROM esim_subscriptions WHERE id = ?`, subID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO audit_logs(id, created_unix, payload) VALUES (?, ?, ?)`,
+		audit.ID, audit.CreatedAt.UnixNano(), string(auditRaw)); err != nil {
+		return err
+	}
+	for _, oldID := range pruneAuditIDs {
+		if _, err := tx.Exec(`DELETE FROM audit_logs WHERE id = ?`, oldID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO store_meta(key, int_value, text_value) VALUES ('next_id', ?, '') ON CONFLICT(key) DO UPDATE SET int_value = excluded.int_value`, nextID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) dbUpsertEsimTaskLocked(item model.EsimTask) {
 	if s.db == nil {
 		return

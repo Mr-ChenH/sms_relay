@@ -103,6 +103,7 @@ const rules = ref<RoutingRule[]>([])
 const publicBaseURL = ref(window.location.origin)
 const profiles = ref<EsimProfile[]>([])
 const profileSavingId = ref('')
+const profileDeletingId = ref('')
 const profileInitialQuery = ref('')
 const profileCommandBusy = ref<Record<string, boolean>>({})
 const esimTasks = ref<EsimTask[]>([])
@@ -192,7 +193,7 @@ const esimSubscriptionForm = ref<SubscriptionFormState>({
   intervalDays: 30,
   startAt: toLocalDateTimeInput(),
   rechargeAmount: '20 CNY',
-  keepaliveNumber: '10086',
+  keepaliveNumber: '',
   keepaliveMessage: 'CXLL',
   targetIds: [],
   note: ''
@@ -663,6 +664,31 @@ async function saveProfileMetadata(profile: EsimProfile, country: string, phoneN
     toastError(err instanceof Error ? err.message : 'Profile 信息保存失败')
   } finally {
     profileSavingId.value = ''
+  }
+}
+
+async function deleteEsimProfileRecord(profile: EsimProfile) {
+  const hasSub = esimSubscriptions.value.some((sub) => sub.profileId === profile.id)
+  const label = profile.nickname || profile.profileName || profile.provider || profile.iccid || profile.id
+  const ok = await confirmDialog({
+    title: '删除不在卡内的台账记录',
+    message: hasSub
+      ? `确认删除「${label}」(${profile.iccid}) 的台账记录吗？其关联的保号订阅策略将一并移除，历史短信记录会保留。`
+      : `确认删除「${label}」(${profile.iccid}) 的台账记录吗？此操作仅清理台账记录，历史短信会完整保留。`,
+    confirmText: '确认删除',
+    danger: true
+  })
+  if (!ok) return
+  profileDeletingId.value = profile.id
+  try {
+    await api.delete(`/api/admin/esim/profiles/${profile.id}`)
+    profiles.value = profiles.value.filter((item) => item.id !== profile.id)
+    esimSubscriptions.value = esimSubscriptions.value.filter((sub) => sub.profileId !== profile.id)
+    toastSuccess('已移除该 eSIM 台账记录')
+  } catch (err) {
+    toastError(err instanceof Error ? err.message : '删除台账记录失败')
+  } finally {
+    profileDeletingId.value = ''
   }
 }
 
@@ -1341,7 +1367,7 @@ function openEsimSubscriptionDialog() {
     intervalDays: 30,
     startAt: toLocalDateTimeInput(),
     rechargeAmount: '20 CNY',
-    keepaliveNumber: '10086',
+    keepaliveNumber: '',
     keepaliveMessage: 'CXLL',
     targetIds: channels.value.filter((target) => target.enabled).map((target) => target.id),
     note: ''
@@ -1366,7 +1392,7 @@ function editEsimSubscription(sub: EsimSubscription) {
     intervalDays: sub.intervalDays,
     startAt: toLocalDateTimeInput(sub.startAt || sub.nextRunAt),
     rechargeAmount: sub.rechargeAmount || '20 CNY',
-    keepaliveNumber: sub.keepaliveNumber || '10086',
+    keepaliveNumber: sub.keepaliveNumber || '',
     keepaliveMessage: sub.keepaliveMessage || 'CXLL',
     targetIds: prunedTargetIds.length ? prunedTargetIds : channels.value.filter((target) => target.enabled).map((target) => target.id),
     note: sub.note || ''
@@ -1391,7 +1417,7 @@ function openSubscriptionForProfile(profile: EsimProfile) {
     intervalDays: isGiffgaff ? 165 : 90,
     startAt: toLocalDateTimeInput(),
     rechargeAmount: '20 CNY',
-    keepaliveNumber: isGiffgaff ? '1.1.1.1' : '+18289199111',
+    keepaliveNumber: isGiffgaff ? '1.1.1.1' : '',
     keepaliveMessage: isGiffgaff ? '60KB' : 'Keepalive ping',
     targetIds: channels.value.filter((target) => target.enabled).map((target) => target.id),
     note: ''
@@ -1800,11 +1826,13 @@ onBeforeUnmount(() => {
       :devices="devices"
       :subscriptions="esimSubscriptions"
       :saving-id="profileSavingId"
+      :deleting-id="profileDeletingId"
       :initial-query="profileInitialQuery"
       @refresh="loadAll({ background: false })"
       @save="saveProfileMetadata"
       @enable-profile="(profile: EsimProfile) => createProfileCommand(profile, 'esim_enable_profile')"
       @configure-subscription="openSubscriptionForProfile"
+      @delete-profile="deleteEsimProfileRecord"
     />
 
     <EsimSubscriptionsPage

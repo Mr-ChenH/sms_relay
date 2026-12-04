@@ -21,7 +21,7 @@ import (
 // whose AT+CSCA? returns `+CSCA: "",128` (empty SMSC) and IMSI `310260123456789` (T-Mobile US),
 // while Slot 2 is unpopulated. Verifies:
 //  1. Only Slot 1 registers as an online device (Slot 2 produces no ghost device).
-//  2. Outbound SMS (+18289199111, "保号短信") auto-resolves SMSC +12063130004 via IMSI,
+//  2. Outbound SMS (+12025550100, "保号短信") auto-resolves SMSC +12063130004 via IMSI,
 //     sends AT+CMGS=<len>\r (without \n), waits for '>', sends HEX PDU + single 0x1A, and succeeds!
 func TestUSBBridgeEndToEndSendSMSWithBlankCSCA(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "smshub.db")
@@ -142,7 +142,7 @@ func TestUSBBridgeEndToEndSendSMSWithBlankCSCA(t *testing.T) {
 						case cmd == "AT+COPS?":
 							sendSlot0("\r\n+COPS: 0,0,\"CHINA MOBILE\",7\r\nOK\r\n")
 						case cmd == "AT+CNUM":
-							sendSlot0("\r\n+CNUM: \"\",\"+19447927461388\",145\r\nOK\r\n")
+							sendSlot0("\r\n+CNUM: \"\",\"+19447700900123\",145\r\nOK\r\n")
 						case cmd == "AT+CSCA?":
 							sendSlot0("\r\n+CSCA: \"\",128\r\nOK\r\n")
 						case cmd == "AT+CSQ":
@@ -187,14 +187,14 @@ func TestUSBBridgeEndToEndSendSMSWithBlankCSCA(t *testing.T) {
 	if dev.ICCID != "8901260000000000001" {
 		t.Fatalf("expected BCD filler F stripped from ICCID, got %q", dev.ICCID)
 	}
-	if dev.PhoneNumber != "+447927461388" {
-		t.Fatalf("expected giffgaff +19447 prefix normalized to +447927461388, got %q", dev.PhoneNumber)
+	if dev.PhoneNumber != "+447700900123" {
+		t.Fatalf("expected giffgaff +19447 prefix normalized to +447700900123, got %q", dev.PhoneNumber)
 	}
 
 	// Trigger the exact failing SMS task from the user's bug report
 	res, err := st.CreateSendSMSTask(model.SendSMSRequest{
 		DeviceID: dev.ID,
-		Phone:    "+18289199111",
+		Phone:    "+12025550100",
 		Body:     "保号短信",
 	})
 	if err != nil {

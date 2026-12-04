@@ -125,10 +125,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown))
               type="tel"
               inputmode="tel"
               autocomplete="off"
-              placeholder="如 +18289199111、+447900000000 或 10086"
+              placeholder="请输入接收方号码"
               required
             />
-            <small>海外漫游请携带国际区号（如 <code>+1</code> / <code>+44</code> / <code>+86</code>）。</small>
+            <small>海外漫游请携带国际区号。</small>
           </div>
 
           <div class="send-field-group">

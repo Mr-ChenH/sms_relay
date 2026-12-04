@@ -1,6 +1,8 @@
 package store
 
 import (
+	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -55,11 +57,11 @@ func TestReplaceTerminalEsimProfilesMovesProfileAndSubscription(t *testing.T) {
 
 func TestReplaceTerminalEsimProfilesUsesHeartbeatICCIDAsActiveState(t *testing.T) {
 	s := newEsimTaskTestStore(t)
-	s.devices = []model.Device{{ID: "dev-1", DeviceID: "terminal-1", Name: "Terminal 1", ICCID: "8931083924053625066F"}}
+	s.devices = []model.Device{{ID: "dev-1", DeviceID: "terminal-1", Name: "Terminal 1", ICCID: "8931080000000000001F"}}
 
 	profiles, err := s.ReplaceTerminalEsimProfiles(model.TerminalEsimProfilesRequest{DeviceID: "terminal-1", Profiles: []model.TerminalEsimProfileInput{
-		{ICCID: "8931083924053625066", State: "disabled"},
-		{ICCID: "89636626000100558682", State: "disabled"},
+		{ICCID: "8931080000000000001", State: "disabled"},
+		{ICCID: "89636600000000000002", State: "disabled"},
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -88,5 +90,90 @@ func TestUpdateEsimProfileMetadata(t *testing.T) {
 	}
 	if profile.Country != "中国" || profile.PhoneNumber != "+8613800138000" || s.esimSubscriptions[0].Country != "中国" {
 		t.Fatalf("metadata not updated: %+v / %+v", profile, s.esimSubscriptions[0])
+	}
+}
+
+func TestDeleteEsimProfileRejectsAvailableAndDeletesMissingWithSubscription(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "esim-delete.db")
+	st, err := NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stClosed := false
+	defer func() {
+		if !stClosed {
+			_ = st.Close()
+		}
+	}()
+	if _, err := st.RegisterTerminal(model.TerminalRegisterRequest{DeviceID: "terminal-1", Name: "Terminal 1"}); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := st.CreateAppriseService(model.CreateAppriseServiceRequest{
+		Type: "hermes", Name: "Hermes", BaseURL: "http://hermes.local:8644", Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgt, err := st.CreateAppriseTarget(model.CreateAppriseTargetRequest{
+		ServiceID: svc.ID, Name: "Target 1", Config: map[string]string{"route": "r1"}, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := st.ReplaceTerminalEsimProfiles(model.TerminalEsimProfilesRequest{
+		DeviceID: "terminal-1",
+		Profiles: []model.TerminalEsimProfileInput{{ICCID: "8901000000000000099", State: "enabled"}},
+	})
+	if err != nil || len(profiles) != 1 {
+		t.Fatalf("ReplaceTerminalEsimProfiles failed: %+v %v", profiles, err)
+	}
+	profileID := profiles[0].ID
+
+	if _, err := st.CreateEsimSubscription(model.CreateEsimSubscriptionRequest{
+		ProfileID:      profileID,
+		Enabled:        true,
+		Type:           "recharge",
+		IntervalDays:   30,
+		StartAt:        time.Now(),
+		RechargeAmount: "10 GBP",
+		TargetIDs:      []string{tgt.ID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// While profile is still present on card (available=true), ledger deletion must be rejected.
+	if err := st.DeleteEsimProfile(profileID); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected ErrValidation when deleting in-card profile, got %v", err)
+	}
+
+	// Sync empty profile list -> marks profile missing (available=false).
+	if _, err := st.ReplaceTerminalEsimProfiles(model.TerminalEsimProfilesRequest{DeviceID: "terminal-1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now deleting the missing profile must succeed and also remove its orphan subscription.
+	if err := st.DeleteEsimProfile(profileID); err != nil {
+		t.Fatalf("DeleteEsimProfile(missing) failed: %v", err)
+	}
+	if len(st.EsimProfiles()) != 0 {
+		t.Fatalf("expected 0 profiles in memory after delete, got %+v", st.EsimProfiles())
+	}
+	if len(st.EsimSubscriptions()) != 0 {
+		t.Fatalf("expected 0 orphan subscriptions in memory after delete, got %+v", st.EsimSubscriptions())
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stClosed = true
+
+	// Reopen SQLite to confirm persistence across restart.
+	st2, err := NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	if len(st2.EsimProfiles()) != 0 || len(st2.EsimSubscriptions()) != 0 {
+		t.Fatalf("expected deleted profile & subscription absent after restart, got profiles=%d subs=%d",
+			len(st2.EsimProfiles()), len(st2.EsimSubscriptions()))
 	}
 }

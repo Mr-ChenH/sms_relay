@@ -166,14 +166,14 @@ func TestDetectedPhoneAutoPromotesAfterStableObservations(t *testing.T) {
 	device := s.devices[0]
 	start := time.Date(2026, time.August, 28, 12, 0, 0, 0, time.UTC)
 
-	s.updateDetectedProfilePhoneAtLocked(device, "+19447927461388", start)
-	s.updateDetectedProfilePhoneAtLocked(device, "+19447927461388", start.Add(15*time.Second))
+	s.updateDetectedProfilePhoneAtLocked(device, "+19447700900123", start)
+	s.updateDetectedProfilePhoneAtLocked(device, "+19447700900123", start.Add(15*time.Second))
 	if profile := s.esimProfiles[0]; profile.PhoneNumber != "" || profile.DetectedPhoneCount != 2 {
 		t.Fatalf("candidate promoted too early: %+v", profile)
 	}
-	s.updateDetectedProfilePhoneAtLocked(device, "+19447927461388", start.Add(31*time.Second))
+	s.updateDetectedProfilePhoneAtLocked(device, "+19447700900123", start.Add(31*time.Second))
 	profile := s.esimProfiles[0]
-	if profile.PhoneNumber != "+19447927461388" || profile.PhoneNumberSource != "cnum_stable" || profile.DetectedPhoneCount != 3 {
+	if profile.PhoneNumber != "+19447700900123" || profile.PhoneNumberSource != "cnum_stable" || profile.DetectedPhoneCount != 3 {
 		t.Fatalf("stable candidate was not promoted: %+v", profile)
 	}
 }
@@ -218,9 +218,9 @@ func TestSwitchToInvalidEsimClearsPreviousPhoneAndRejectsStaleCache(t *testing.T
 		ID:          "dev-1",
 		DeviceID:    "esp32-test",
 		ICCID:       "8901000000000000001",
-		IMSI:        "204080590246885",
+		IMSI:        "204080000000001",
 		Operator:    "OldCarrier",
-		PhoneNumber: "+1931682018604",
+		PhoneNumber: "+1931600000001",
 	}}
 	s.esimProfiles = []model.EsimProfile{
 		{
@@ -229,7 +229,7 @@ func TestSwitchToInvalidEsimClearsPreviousPhoneAndRejectsStaleCache(t *testing.T
 			ICCID:               "8901000000000000001",
 			State:               "enabled",
 			Available:           true,
-			DetectedPhoneNumber: "+1931682018604",
+			DetectedPhoneNumber: "+1931600000001",
 			PhoneNumberSource:   "cnum_candidate",
 		},
 		{
@@ -263,7 +263,7 @@ func TestSwitchToInvalidEsimClearsPreviousPhoneAndRejectsStaleCache(t *testing.T
 	dev, err := s.Heartbeat(model.TerminalHeartbeatRequest{
 		DeviceID:            "esp32-test",
 		ICCID:               "8901000000000000002",
-		DetectedPhoneNumber: "+1931682018604",
+		DetectedPhoneNumber: "+1931600000001",
 	})
 	if err != nil {
 		t.Fatalf("Heartbeat() error = %v", err)

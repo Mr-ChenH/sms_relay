@@ -77,7 +77,7 @@ watch(
       }
     } else if (nextType === 'sms_keepalive') {
       if (form.value.keepaliveNumber === '1.1.1.1' || form.value.keepaliveNumber === '8.8.8.8') {
-        form.value.keepaliveNumber = '+18289199111'
+        form.value.keepaliveNumber = ''
       }
       if (['60KB', '15KB', '1KB'].includes(form.value.keepaliveMessage)) {
         form.value.keepaliveMessage = 'Keepalive ping'
@@ -198,7 +198,7 @@ const keepaliveDataOptions: UiSelectOption[] = [
         <div v-else class="form-grid-2">
           <div class="form-section">
             <label>保活接收号码（含国际区号）</label>
-            <input v-model="form.keepaliveNumber" class="field mono" placeholder="+18289199111 或 +4479..." required />
+            <input v-model="form.keepaliveNumber" class="field mono" placeholder="请输入保活接收号码" required />
           </div>
           <div class="form-section">
             <label>保活短信正文</label>

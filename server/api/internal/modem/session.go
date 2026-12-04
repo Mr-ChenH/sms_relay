@@ -1364,17 +1364,16 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 		}
 
 		parts := make(map[int]partRecord, key.Total)
-		var earliestTS time.Time
 		for _, rec := range records {
-			if earliestTS.IsZero() || (!rec.msg.Timestamp.IsZero() && rec.msg.Timestamp.Before(earliestTS)) {
-				earliestTS = rec.msg.Timestamp
-			}
 			if _, exists := parts[rec.msg.Concat.Part]; !exists {
 				parts[rec.msg.Concat.Part] = rec
 			}
 		}
 
-		expiredOrphan := len(parts) < key.Total && (now.Sub(firstSeen) >= orphanSegmentMaxAge || (!earliestTS.IsZero() && now.Sub(earliestTS) >= 30*time.Minute))
+		// Always base orphan expiration on how long WE have waited since first seeing this group locally
+		// (firstSeen), never on carrier SCTS age: queued/offline/roaming multipart SMS often carry an
+		// SCTS hours or days in the past while their segments stream over the air seconds apart.
+		expiredOrphan := len(parts) < key.Total && now.Sub(firstSeen) >= orphanSegmentMaxAge
 		if len(parts) < key.Total && !expiredOrphan {
 			// Leave incomplete multipart segments in modem ME storage briefly until remaining parts arrive
 			continue

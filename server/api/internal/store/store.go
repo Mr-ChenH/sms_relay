@@ -1188,6 +1188,66 @@ func (s *Store) ActiveProfileSMSC(deviceID, iccid string) string {
 	return s.activeProfileSMSCLocked(device)
 }
 
+func (s *Store) DeleteEsimProfile(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	targetID := strings.TrimSpace(id)
+	targetIdx := -1
+	for i := range s.esimProfiles {
+		if s.esimProfiles[i].ID == targetID {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		return wrapStoreErr(ErrNotFound, "esim profile not found")
+	}
+	profile := s.esimProfiles[targetIdx]
+	if profile.Available {
+		return wrapStoreErr(ErrValidation, "该 eSIM 仍在卡内，请先在「eSIM 工作台」删除卡内 Profile 后再移除台账记录")
+	}
+
+	deviceName := profile.DeviceID
+	if dev, ok := s.findDeviceLocked(profile.DeviceID); ok {
+		deviceName = dev.Name
+	}
+
+	var removedSubIDs []string
+	keptSubs := make([]model.EsimSubscription, 0, len(s.esimSubscriptions))
+	for _, sub := range s.esimSubscriptions {
+		if sub.ProfileID == profile.ID {
+			removedSubIDs = append(removedSubIDs, sub.ID)
+			continue
+		}
+		keptSubs = append(keptSubs, sub)
+	}
+
+	now := time.Now()
+	candidateNextID := s.nextID + 1
+	audit := model.AuditLog{
+		ID:               fmt.Sprintf("audit-%d", candidateNextID),
+		Actor:            "admin",
+		DeviceName:       deviceName,
+		Action:           "delete_esim_profile_record",
+		ParameterSummary: firstNonEmpty(profile.ICCID, profile.ID),
+		Result:           "success",
+		CreatedAt:        now,
+	}
+	keptAudit, pruneAuditIDs := planAuditRetention(s.audit, audit)
+	if err := s.dbDeleteEsimProfileWithAuditLocked(profile.ID, removedSubIDs, audit, candidateNextID, pruneAuditIDs); err != nil {
+		return fmt.Errorf("delete esim profile failed: %w", err)
+	}
+
+	s.nextID = candidateNextID
+	s.esimProfiles = append(s.esimProfiles[:targetIdx], s.esimProfiles[targetIdx+1:]...)
+	s.esimSubscriptions = keptSubs
+	s.audit = keptAudit
+	s.emitEventLocked("esim.profiles_updated", map[string]string{"deviceId": profile.DeviceID, "deletedId": profile.ID})
+	s.emitEventLocked("audit.created", audit)
+	return nil
+}
+
 func (s *Store) activeProfileSMSCLocked(device model.Device) string {
 	targetICCID := normalizeICCID(device.ICCID)
 	if targetICCID == "" {

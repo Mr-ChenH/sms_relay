@@ -24,13 +24,13 @@ func TestGetEIDAndListProfiles(t *testing.T) {
 			case strings.HasPrefix(cmd, "AT+CCHC="):
 				return "OK\r\n"
 			case strings.Contains(cmd, "BF3E035C015A"):
-				// BF3E 12 5A 10 89086030202200000023000178093010 + SW 9000
-				payload := "BF3E125A10890860302022000000230001780930109000"
+				// BF3E 12 5A 10 89086000000000000000000000000001 + SW 9000
+				payload := "BF3E125A10890860000000000000000000000000019000"
 				return `+CGLA: ` + "46" + `,"` + payload + `"` + "\r\nOK\r\n"
 			case strings.Contains(cmd, "BF2D095C07"):
-				// Build 1 enabled profile: ICCID 89636626000100558682 -> BCD 98366662001000556828
+				// Build 1 enabled profile: ICCID 89636600000000000002
 				var entry []byte
-				iccidBCD, _ := ICCIDToBCD("89636626000100558682")
+				iccidBCD, _ := ICCIDToBCD("89636600000000000002")
 				entry = AppendTLV(entry, 0x5A, iccidBCD)
 				entry = AppendTLV(entry, 0x9F70, []byte{0x01})
 				entry = AppendTLV(entry, 0x90, []byte("US PayGo"))
@@ -50,7 +50,7 @@ func TestGetEIDAndListProfiles(t *testing.T) {
 
 	client := NewClient(at)
 	eid, err := client.GetEID(context.Background())
-	if err != nil || eid != "89086030202200000023000178093010" {
+	if err != nil || eid != "89086000000000000000000000000001" {
 		t.Fatalf("unexpected EID: %q, err=%v", eid, err)
 	}
 
@@ -59,7 +59,7 @@ func TestGetEIDAndListProfiles(t *testing.T) {
 		t.Fatalf("unexpected profiles: %+v, err=%v", profiles, err)
 	}
 	p := profiles[0]
-	if p.ICCID != "89636626000100558682" || p.State != "enabled" || p.Nickname != "US PayGo" || p.ServiceProviderName != "T-Mobile" {
+	if p.ICCID != "89636600000000000002" || p.State != "enabled" || p.Nickname != "US PayGo" || p.ServiceProviderName != "T-Mobile" {
 		t.Fatalf("unexpected parsed profile: %+v", p)
 	}
 }
