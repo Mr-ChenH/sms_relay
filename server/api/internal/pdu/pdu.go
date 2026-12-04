@@ -422,32 +422,121 @@ func decodeSemiOctets(data []byte, maxDigits int, toa byte) string {
 	return b.String()
 }
 
+const (
+	sctsMaxFutureSkew = 5 * time.Minute
+	sctsMaxRepairAge  = 30 * 24 * time.Hour
+)
+
 func decodeSCTS(scts []byte) time.Time {
 	if len(scts) < 7 {
 		return time.Time{}
 	}
-	bcdVal := func(b byte) int {
-		return int(b&0x0F)*10 + int((b>>4)&0x0F)
+	bcdVal := func(b byte) (int, bool) {
+		tens := int(b & 0x0F)
+		units := int((b >> 4) & 0x0F)
+		if tens > 9 || units > 9 {
+			return 0, false
+		}
+		return tens*10 + units, true
 	}
-	year := 2000 + bcdVal(scts[0])
-	month := bcdVal(scts[1])
-	day := bcdVal(scts[2])
-	hour := bcdVal(scts[3])
-	minute := bcdVal(scts[4])
-	second := bcdVal(scts[5])
+	yy, okY := bcdVal(scts[0])
+	month, okMo := bcdVal(scts[1])
+	day, okD := bcdVal(scts[2])
+	hour, okH := bcdVal(scts[3])
+	minute, okMi := bcdVal(scts[4])
+	second, okS := bcdVal(scts[5])
+	if !okY || !okMo || !okD || !okH || !okMi || !okS {
+		return time.Time{}
+	}
+	if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59 {
+		return time.Time{}
+	}
+	year := 2000 + yy
 
 	tzByte := scts[6]
 	negative := (tzByte & 0x08) != 0
-	quarters := int(tzByte&0x07)*10 + int((tzByte>>4)&0x0F)
-	offsetSeconds := quarters * 15 * 60
-	if negative {
-		offsetSeconds = -offsetSeconds
+	tzTens := int(tzByte & 0x07)
+	tzUnits := int((tzByte >> 4) & 0x0F)
+	quarters := tzTens*10 + tzUnits
+
+	loc := time.Local
+	if loc == nil {
+		loc = time.UTC
 	}
-	if month < 1 || month > 12 || day < 1 || day > 31 {
+	validTZ := tzUnits <= 9 && ((!negative && quarters <= 56) || (negative && quarters <= 48))
+	if validTZ {
+		offsetSeconds := quarters * 15 * 60
+		if negative {
+			offsetSeconds = -offsetSeconds
+		}
+		loc = time.FixedZone("SCTS", offsetSeconds)
+	}
+
+	ts := time.Date(year, time.Month(month), day, hour, minute, second, 0, loc)
+	if ts.Year() != year || int(ts.Month()) != month || ts.Day() != day {
 		return time.Time{}
 	}
-	loc := time.FixedZone("SCTS", offsetSeconds)
-	return time.Date(year, time.Month(month), day, hour, minute, second, 0, loc)
+	return ts
+}
+
+// NormalizeSCTSTimestamp sanitizes an incoming SMS PDU timestamp against the server's
+// receive clock. Many carrier SMSCs (e.g. DITO / roaming gateways) stamp local wall-clock
+// time while leaving TP-SCTS timezone at 0x00 (+00:00), or stamp UTC time with a negative
+// timezone offset, producing timestamps hours in the future (e.g. +8h in Asia/Shanghai).
+// Valid timestamps are preserved at their exact instant and converted into localLoc.
+func NormalizeSCTSTimestamp(rawTS time.Time, receivedAt time.Time, localLoc *time.Location) (time.Time, bool) {
+	if localLoc == nil {
+		localLoc = time.Local
+		if localLoc == nil {
+			localLoc = time.UTC
+		}
+	}
+	if receivedAt.IsZero() {
+		receivedAt = time.Now()
+	}
+	receivedLocal := receivedAt.In(localLoc)
+	if rawTS.IsZero() || rawTS.Year() < 2010 {
+		return receivedLocal, true
+	}
+
+	maxAllowed := receivedAt.Add(sctsMaxFutureSkew)
+	if !rawTS.After(maxAllowed) {
+		return rawTS.In(localLoc), false
+	}
+
+	y, mo, d := rawTS.Date()
+	h, mi, sec := rawTS.Clock()
+	nsec := rawTS.Nanosecond()
+
+	candidates := []time.Time{
+		time.Date(y, mo, d, h, mi, sec, nsec, localLoc),
+		time.Date(y, mo, d, h, mi, sec, nsec, time.UTC),
+	}
+
+	var best time.Time
+	var bestDist time.Duration
+	found := false
+	for _, cand := range candidates {
+		if cand.After(maxAllowed) {
+			continue
+		}
+		if receivedAt.Sub(cand) > sctsMaxRepairAge {
+			continue
+		}
+		dist := receivedAt.Sub(cand)
+		if dist < 0 {
+			dist = -dist
+		}
+		if !found || dist < bestDist {
+			best = cand
+			bestDist = dist
+			found = true
+		}
+	}
+	if found {
+		return best.In(localLoc), true
+	}
+	return receivedLocal, true
 }
 
 func parseConcatUDH(udh []byte) ConcatInfo {

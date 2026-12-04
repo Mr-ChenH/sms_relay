@@ -15,6 +15,7 @@ import (
 
 	"sms-forwarding/server/api/internal/model"
 	"sms-forwarding/server/api/internal/notify"
+	"sms-forwarding/server/api/internal/pdu"
 	"sms-forwarding/server/api/internal/smsc"
 
 	_ "modernc.org/sqlite"
@@ -267,7 +268,7 @@ func (s *Store) Dashboard() model.Dashboard {
 		}
 	}
 	for _, item := range s.sms {
-		if item.Timestamp.Format("2006-01-02") == today {
+		if item.Timestamp.In(time.Local).Format("2006-01-02") == today {
 			todaySMS++
 		}
 		if item.DeliveryStatus == "failed" || item.DeliveryStatus == "retrying" {
@@ -286,13 +287,15 @@ func (s *Store) Dashboard() model.Dashboard {
 	for _, d := range s.devices {
 		if deviceStatusAt(d, now) == "offline" {
 			seen := "从未上线"
+			alertTime := ""
 			if !d.LastSeenAt.IsZero() {
-				seen = "最后在线 " + d.LastSeenAt.Format("01-02 15:04")
+				seen = "最后在线 " + d.LastSeenAt.In(time.Local).Format("01-02 15:04")
+				alertTime = d.LastSeenAt.In(time.Local).Format(time.RFC3339)
 			}
 			alerts = append(alerts, model.Alert{
 				Title:   fmt.Sprintf("终端离线 · %s", d.Name),
 				Message: fmt.Sprintf("%s（%s），若为旧版遗留记录可在终端页移除。", d.DeviceID, seen),
-				Time:    d.LastSeenAt.Format("01-02"),
+				Time:    alertTime,
 			})
 		}
 	}
@@ -302,19 +305,27 @@ func (s *Store) Dashboard() model.Dashboard {
 			if dev, ok := s.findDeviceLocked(cmd.DeviceID); ok {
 				devName = dev.Name
 			}
+			alertTime := ""
+			if !cmd.CreatedAt.IsZero() {
+				alertTime = cmd.CreatedAt.In(time.Local).Format(time.RFC3339)
+			}
 			alerts = append(alerts, model.Alert{
 				Title:   fmt.Sprintf("命令失败 · %s (%s)", cmd.Type, devName),
 				Message: firstNonEmpty(strings.TrimSpace(cmd.Result), "执行失败"),
-				Time:    cmd.CreatedAt.Format("15:04"),
+				Time:    alertTime,
 			})
 		}
 	}
 	for _, p := range s.esimProfiles {
 		if p.PhoneNumberConflict != "" && len(alerts) < 6 {
+			alertTime := ""
+			if !p.LastSeenAt.IsZero() {
+				alertTime = p.LastSeenAt.In(time.Local).Format(time.RFC3339)
+			}
 			alerts = append(alerts, model.Alert{
 				Title:   fmt.Sprintf("号码冲突 · %s", firstNonEmpty(p.Nickname, p.ProfileName, p.Provider, p.ICCID)),
 				Message: "检测到 CNUM 号码变更：" + p.PhoneNumberConflict,
-				Time:    p.LastSeenAt.Format("15:04"),
+				Time:    alertTime,
 			})
 		}
 	}
@@ -2220,10 +2231,8 @@ func (s *Store) StoreTerminalSMS(req model.TerminalSMSRequest) (model.SMSMessage
 			return item, false, nil
 		}
 	}
-	timestamp := req.Timestamp
-	if timestamp.IsZero() {
-		timestamp = time.Now()
-	}
+	now := time.Now()
+	timestamp, _ := pdu.NormalizeSCTSTimestamp(req.Timestamp, now, time.Local)
 	message := model.SMSMessage{
 		ID:                s.nextIDStringLocked("sms"),
 		TerminalMessageID: req.TerminalMessageID,

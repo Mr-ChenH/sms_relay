@@ -1157,6 +1157,16 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 			s.logWarn(fmt.Sprintf("PDU 解码失败 index=%d: %v", entry.Index, decErr))
 			continue
 		}
+		rawTS := decoded.Timestamp
+		if normTS, adjusted := pdu.NormalizeSCTSTimestamp(rawTS, now, time.Local); adjusted {
+			decoded.Timestamp = normTS
+			if !rawTS.IsZero() {
+				s.logInfo(fmt.Sprintf("SMS SCTS 时间异常已校正 index=%d: raw=%s -> %s",
+					entry.Index, rawTS.Format(time.RFC3339), normTS.Format(time.RFC3339)))
+			}
+		} else {
+			decoded.Timestamp = normTS
+		}
 
 		if decoded.Concat.Total <= 1 || decoded.Concat.Part <= 0 || decoded.Concat.Part > decoded.Concat.Total {
 			sum := sha1.Sum([]byte(entry.PDU))

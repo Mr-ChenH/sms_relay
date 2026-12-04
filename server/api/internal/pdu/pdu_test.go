@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEncodeSubmitUCS2WithExplicitSMSC(t *testing.T) {
@@ -162,4 +163,109 @@ func submitToDeliverForTest(t *testing.T, submitHex string, sender string) strin
 	out = append(out, scts...)
 	out = append(out, udlAndUD...)
 	return strings.ToUpper(hex.EncodeToString(out))
+}
+
+func TestDecodeSCTSOffsetsAndValidation(t *testing.T) {
+	// 2026-12-04 09:59:54 +08:00 (0x23)
+	gotCST := decodeSCTS([]byte{0x62, 0x21, 0x40, 0x90, 0x95, 0x45, 0x23})
+	wantCST := time.Date(2026, 12, 4, 9, 59, 54, 0, time.FixedZone("SCTS", 8*3600))
+	if !gotCST.Equal(wantCST) {
+		t.Fatalf("CST SCTS = %s, want %s", gotCST.Format(time.RFC3339), wantCST.Format(time.RFC3339))
+	}
+
+	// 2026-12-04 03:59:54 +02:00 (0x80 = 8 quarters, valid EET/CEST)
+	gotEET := decodeSCTS([]byte{0x62, 0x21, 0x40, 0x30, 0x95, 0x45, 0x80})
+	wantEET := time.Date(2026, 12, 4, 3, 59, 54, 0, time.FixedZone("SCTS", 2*3600))
+	if !gotEET.Equal(wantEET) {
+		t.Fatalf("+02:00 SCTS = %s, want %s", gotEET.Format(time.RFC3339), wantEET.Format(time.RFC3339))
+	}
+
+	// 2026-12-03 17:59:54 -08:00 (0x2B = -32 quarters, PST)
+	gotPST := decodeSCTS([]byte{0x62, 0x21, 0x30, 0x71, 0x95, 0x45, 0x2B})
+	wantPST := time.Date(2026, 12, 3, 17, 59, 54, 0, time.FixedZone("SCTS", -8*3600))
+	if !gotPST.Equal(wantPST) {
+		t.Fatalf("PST SCTS = %s, want %s", gotPST.Format(time.RFC3339), wantPST.Format(time.RFC3339))
+	}
+
+	// Invalid BCD / hour / rollover date must return zero time
+	if ts := decodeSCTS([]byte{0x62, 0x21, 0x40, 0x52, 0x00, 0x00, 0x23}); !ts.IsZero() { // hour=25
+		t.Fatalf("expected invalid hour to return zero, got %s", ts)
+	}
+	if ts := decodeSCTS([]byte{0x62, 0x20, 0x13, 0x21, 0x00, 0x00, 0x23}); !ts.IsZero() { // Feb 31
+		t.Fatalf("expected Feb 31 to return zero, got %s", ts)
+	}
+	if ts := decodeSCTS([]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}); !ts.IsZero() {
+		t.Fatalf("expected 0xFF SCTS to return zero, got %s", ts)
+	}
+}
+
+func TestNormalizeSCTSTimestamp(t *testing.T) {
+	shanghai := time.FixedZone("CST", 8*3600)
+	receivedAt := time.Date(2026, 12, 4, 10, 1, 4, 0, shanghai) // 2026-12-04 02:01:04Z
+
+	tests := []struct {
+		name         string
+		raw          time.Time
+		want         time.Time
+		wantAdjusted bool
+	}{
+		{
+			name:         "local wall-clock stamped with +00:00 (DITO/roaming +8h bug)",
+			raw:          time.Date(2026, 12, 4, 9, 59, 54, 0, time.FixedZone("SCTS", 0)),
+			want:         time.Date(2026, 12, 4, 9, 59, 54, 0, shanghai),
+			wantAdjusted: true,
+		},
+		{
+			name:         "queued SMS with local wall-clock stamped with +00:00",
+			raw:          time.Date(2026, 12, 4, 7, 0, 0, 0, time.FixedZone("SCTS", 0)),
+			want:         time.Date(2026, 12, 4, 7, 0, 0, 0, shanghai),
+			wantAdjusted: true,
+		},
+		{
+			name:         "UTC wall-clock stamped with -08:00 (+8h future)",
+			raw:          time.Date(2026, 12, 4, 1, 59, 54, 0, time.FixedZone("SCTS", -8*3600)),
+			want:         time.Date(2026, 12, 4, 9, 59, 54, 0, shanghai),
+			wantAdjusted: true,
+		},
+		{
+			name:         "spec-compliant UK GMT SMS preserved and converted to local",
+			raw:          time.Date(2026, 12, 4, 1, 59, 54, 0, time.FixedZone("SCTS", 0)),
+			want:         time.Date(2026, 12, 4, 9, 59, 54, 0, shanghai),
+			wantAdjusted: false,
+		},
+		{
+			name:         "spec-compliant delayed SMS (6h old) preserved",
+			raw:          time.Date(2026, 12, 4, 4, 0, 0, 0, shanghai),
+			want:         time.Date(2026, 12, 4, 4, 0, 0, 0, shanghai),
+			wantAdjusted: false,
+		},
+		{
+			name:         "nonsensical far-future SMSC clock falls back to receivedAt",
+			raw:          time.Date(2038, 1, 1, 0, 0, 0, 0, time.UTC),
+			want:         receivedAt,
+			wantAdjusted: true,
+		},
+		{
+			name:         "zero timestamp falls back to receivedAt",
+			raw:          time.Time{},
+			want:         receivedAt,
+			wantAdjusted: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, adjusted := NormalizeSCTSTimestamp(tc.raw, receivedAt, shanghai)
+			if adjusted != tc.wantAdjusted {
+				t.Fatalf("adjusted = %v, want %v (got=%s)", adjusted, tc.wantAdjusted, got.Format(time.RFC3339))
+			}
+			if !got.Equal(tc.want) {
+				t.Fatalf("got = %s, want %s", got.Format(time.RFC3339), tc.want.Format(time.RFC3339))
+			}
+			_, gotOffset := got.Zone()
+			if gotOffset != 8*3600 {
+				t.Fatalf("expected normalized output in CST (+08:00), got offset=%d", gotOffset)
+			}
+		})
+	}
 }

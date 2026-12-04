@@ -31,13 +31,15 @@ const recentSmsRows = computed(() =>
   }))
 )
 
-// Only spotlight truly fresh verification codes (< 30 min old) so stale months-old OTPs never hijack the cockpit
+// Only spotlight truly fresh verification codes (< 30 min old, and not anomalously future-dated) so stale or skewed OTPs never hijack the cockpit
 const freshOtp = computed(() => {
-  const cutoff = Date.now() - 30 * 60_000
+  const nowMs = Date.now()
+  const cutoff = nowMs - 30 * 60_000
+  const maxFuture = nowMs + 5 * 60_000
   return recentSmsRows.value.find((row) => {
     if (!row.otp) return false
     const ts = new Date(row.item.timestamp).getTime()
-    return !Number.isNaN(ts) && ts >= cutoff
+    return !Number.isNaN(ts) && ts >= cutoff && ts <= maxFuture
   }) ?? null
 })
 

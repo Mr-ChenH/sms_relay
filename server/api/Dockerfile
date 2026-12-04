@@ -44,7 +44,7 @@ RUN set -eu; \
     esac
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libcurl4 \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libcurl4 tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 smshub \
     && useradd --uid 10001 --gid smshub --groups dialout --create-home --home-dir /app smshub \
@@ -61,7 +61,8 @@ LABEL org.opencontainers.image.title="SMS Hub" \
       org.opencontainers.image.description="Dual-slot USB bridge SMS, eSIM, VoWiFi, and Hermes/MCP server"
 
 WORKDIR /app
-ENV SMS_HUB_API_ADDR=:8080 \
+ENV TZ=Asia/Shanghai \
+    SMS_HUB_API_ADDR=:8080 \
     SMS_HUB_SERIAL_PORTS=auto \
     SMS_HUB_DB_PATH=/data/smshub.db \
     SMS_HUB_WEB_DIR=/app/web \
