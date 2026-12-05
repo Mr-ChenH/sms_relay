@@ -68,13 +68,27 @@ export function sortDevices(devices: Device[]): Device[] {
     const bOnline = b.status === 'online' ? 1 : 0
     if (aOnline !== bOnline) return bOnline - aOnline
 
-    const aSlot = a.slot || a.serialPort ? 1 : 0
-    const bSlot = b.slot || b.serialPort ? 1 : 0
-    if (aSlot !== bSlot) return bSlot - aSlot
+    const aHasSlot = a.slot || a.serialPort || a.bridgeId ? 1 : 0
+    const bHasSlot = b.slot || b.serialPort || b.bridgeId ? 1 : 0
+    if (aHasSlot !== bHasSlot) return bHasSlot - aHasSlot
 
-    const aSeen = new Date(a.lastSeenAt || 0).getTime() || 0
-    const bSeen = new Date(b.lastSeenAt || 0).getTime() || 0
-    return bSeen - aSeen
+    const aBridge = (a.bridgeId || a.serialPort || '').trim()
+    const bBridge = (b.bridgeId || b.serialPort || '').trim()
+    if (aBridge !== bBridge) {
+      return aBridge.localeCompare(bBridge, undefined, { numeric: true, sensitivity: 'base' })
+    }
+
+    const aSlotNum = a.slot && a.slot > 0 ? a.slot : Number.MAX_SAFE_INTEGER
+    const bSlotNum = b.slot && b.slot > 0 ? b.slot : Number.MAX_SAFE_INTEGER
+    if (aSlotNum !== bSlotNum) return aSlotNum - bSlotNum
+
+    const aDevId = (a.deviceId || '').trim()
+    const bDevId = (b.deviceId || '').trim()
+    if (aDevId !== bDevId) {
+      return aDevId.localeCompare(bDevId, undefined, { numeric: true, sensitivity: 'base' })
+    }
+
+    return (a.id || '').localeCompare(b.id || '', undefined, { numeric: true, sensitivity: 'base' })
   })
 }
 

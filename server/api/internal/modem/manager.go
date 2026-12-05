@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -190,6 +191,9 @@ func (m *Manager) Bridges() []model.BridgeStatus {
 				PowerOn:  s.slot.IsDesiredPowerOn(),
 			})
 		}
+		sort.SliceStable(slotStates, func(i, j int) bool {
+			return slotStates[i].Slot < slotStates[j].Slot
+		})
 		out = append(out, model.BridgeStatus{
 			Port:        mb.portName,
 			BridgeID:    info.BridgeID,
@@ -202,6 +206,12 @@ func (m *Manager) Bridges() []model.BridgeStatus {
 			UptimeSec:   int64(info.UptimeMs / 1000),
 		})
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].BridgeID != out[j].BridgeID {
+			return out[i].BridgeID < out[j].BridgeID
+		}
+		return out[i].Port < out[j].Port
+	})
 	return out
 }
 

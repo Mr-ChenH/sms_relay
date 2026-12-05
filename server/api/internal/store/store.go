@@ -400,7 +400,16 @@ func (s *Store) Devices() []model.Device {
 		if out[i].BridgeID != out[j].BridgeID {
 			return out[i].BridgeID < out[j].BridgeID
 		}
-		return out[i].Slot < out[j].Slot
+		if out[i].SerialPort != out[j].SerialPort {
+			return out[i].SerialPort < out[j].SerialPort
+		}
+		if out[i].Slot != out[j].Slot {
+			return out[i].Slot < out[j].Slot
+		}
+		if out[i].DeviceID != out[j].DeviceID {
+			return out[i].DeviceID < out[j].DeviceID
+		}
+		return out[i].ID < out[j].ID
 	})
 	return out
 }

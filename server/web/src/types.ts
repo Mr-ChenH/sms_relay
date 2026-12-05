@@ -38,6 +38,7 @@ export interface Device {
   adminDisabled?: boolean
   hardwareModel: string
   serialPort?: string
+  bridgeId?: string
   slot?: number
   imei?: string
   imsi?: string
