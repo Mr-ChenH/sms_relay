@@ -126,7 +126,7 @@ func parseCSCA(resp string) string {
 }
 
 func parseICCID(resp string) string {
-	for _, prefix := range []string{"+MCCID:", "+ICCID:", "+CCID:"} {
+	for _, prefix := range []string{"+MCCID:", "+ICCID:", "+CCID:", "+QCCID:"} {
 		if idx := strings.Index(resp, prefix); idx >= 0 {
 			rest := resp[idx+len(prefix):]
 			if nl := strings.IndexAny(rest, "\r\n"); nl >= 0 {

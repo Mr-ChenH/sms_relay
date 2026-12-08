@@ -104,12 +104,18 @@ export function formatDeviceOption(device: Device): string {
 
 export function displayDeviceName(name: string): string {
   if (!name || name === '-') return '未命名终端'
-  const c3Match = /^c3-[0-9a-f]{6}([0-9a-f]{6})-(.+)$/i.exec(name.trim())
+  const trimmed = name.trim()
+  const c3Match = /^c3-[0-9a-f]{6}([0-9a-f]{6})-(.+)$/i.exec(trimmed)
   if (c3Match) {
     const suffix = c3Match[2].replace(/^slot(\d+)$/i, '插槽$1')
     return `C3-${c3Match[1].toUpperCase()} · ${suffix}`
   }
-  const espMatch = /^esp32-[0-9a-f]{6}([0-9a-f]{6})$/i.exec(name.trim())
+  const usbMatch = /^usb-([0-9a-z]+)-(slot\d+|直连)$/i.exec(trimmed)
+  if (usbMatch) {
+    const shortId = usbMatch[1].length > 6 ? usbMatch[1].slice(-6).toUpperCase() : usbMatch[1].toUpperCase()
+    return `USB-${shortId} · 直连`
+  }
+  const espMatch = /^esp32-[0-9a-f]{6}([0-9a-f]{6})$/i.exec(trimmed)
   if (espMatch) {
     return `ESP32-${espMatch[1].toUpperCase()}`
   }

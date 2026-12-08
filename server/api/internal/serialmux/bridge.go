@@ -19,10 +19,13 @@ type ctrlWaitEntry struct {
 	ch      chan Frame
 }
 
-// Bridge manages one multiplexed USB connection to an ESP32-C3 Dual-UART Bridge.
+// Bridge manages one multiplexed USB connection to an ESP32-C3 Dual-UART Bridge,
+// or a single-slot direct USB AT modem connection (direct=true).
 type Bridge struct {
 	portName   string
 	rwc        io.ReadWriteCloser
+	direct     bool
+	startedAt  time.Time
 	writeMu    sync.Mutex
 	infoMu     sync.RWMutex
 	info       BridgeInfo
@@ -96,12 +99,18 @@ func (b *Bridge) applyHelloInfo(info BridgeInfo) {
 
 func (b *Bridge) PortName() string { return b.portName }
 
+func (b *Bridge) IsDirect() bool { return b.direct }
+
 func (b *Bridge) Done() <-chan struct{} { return b.done }
 
 func (b *Bridge) Info() BridgeInfo {
 	b.infoMu.RLock()
-	defer b.infoMu.RUnlock()
-	return b.info
+	info := b.info
+	b.infoMu.RUnlock()
+	if b.direct && !b.startedAt.IsZero() {
+		info.UptimeMs = uint64(time.Since(b.startedAt).Milliseconds())
+	}
+	return info
 }
 
 func (b *Bridge) Slot(channel uint8) *SlotPort {
@@ -330,6 +339,16 @@ func (s *SlotPort) notifyPowerOff() {
 }
 
 func (s *SlotPort) Write(p []byte) (int, error) {
+	if s.bridge.direct {
+		select {
+		case <-s.bridge.done:
+			return 0, ErrClosed
+		default:
+		}
+		s.bridge.writeMu.Lock()
+		defer s.bridge.writeMu.Unlock()
+		return s.bridge.rwc.Write(p)
+	}
 	total := 0
 	for start := 0; start < len(p); start += UARTChunk {
 		end := start + UARTChunk
@@ -376,6 +395,9 @@ func (s *SlotPort) setPowerAction(ctx context.Context, action uint8) error {
 }
 
 func (s *SlotPort) PowerOff(ctx context.Context) error {
+	if s.bridge.direct {
+		return ErrDirectNoPowerControl
+	}
 	err := s.setPowerAction(ctx, PowerOff)
 	if err == nil || errors.Is(err, ErrPowerNVSPersist) {
 		// Hardware EN/TX ARE driven LOW now even if NVS commit failed: update RAM state & notify listeners
@@ -386,6 +408,10 @@ func (s *SlotPort) PowerOff(ctx context.Context) error {
 }
 
 func (s *SlotPort) PowerOn(ctx context.Context) error {
+	if s.bridge.direct {
+		s.desiredOff.Store(false)
+		return nil
+	}
 	err := s.setPowerAction(ctx, PowerOn)
 	if err == nil || errors.Is(err, ErrPowerNVSPersist) {
 		s.desiredOff.Store(false)
@@ -397,6 +423,9 @@ func (s *SlotPort) PowerOn(ctx context.Context) error {
 // as manually powered off, so future Rescan / service restarts can still probe it.
 // Falls back cleanly if connected to legacy (< v2.2.2) bridge firmware.
 func (s *SlotPort) PowerPark(ctx context.Context) error {
+	if s.bridge.direct {
+		return nil
+	}
 	payload := [2]byte{s.channel, PowerPark}
 	resp, err := s.bridge.controlRoundTrip(ctx, Frame{Channel: ChannelControl, Type: TypeSlotPower, Payload: payload[:]}, TypeSlotPowerAck, func(f Frame) bool {
 		return len(f.Payload) >= 2 && f.Payload[0] == s.channel && f.Payload[1] == PowerPark
@@ -420,6 +449,9 @@ func (s *SlotPort) PowerPark(ctx context.Context) error {
 }
 
 func (s *SlotPort) PowerReset(ctx context.Context, holdLowMs uint16) error {
+	if s.bridge.direct {
+		return ErrDirectNoPowerControl
+	}
 	if holdLowMs == 0 {
 		holdLowMs = 1200
 	}
@@ -441,6 +473,12 @@ func (s *SlotPort) PowerReset(ctx context.Context, holdLowMs uint16) error {
 }
 
 func (s *SlotPort) ConfigureUART(ctx context.Context, baud uint32, flush bool) error {
+	if s.bridge.direct {
+		if flush {
+			s.drainRx()
+		}
+		return nil
+	}
 	var payload [6]byte
 	payload[0] = s.channel
 	if flush {

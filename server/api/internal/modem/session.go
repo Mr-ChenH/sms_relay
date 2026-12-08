@@ -558,18 +558,25 @@ func (s *SlotSession) startWithMode(ctx context.Context, allowPowerPulse bool) b
 	info := s.bridge.Info()
 	s.stateMu.RLock()
 	hwModel := fmt.Sprintf("%s · %s Slot %d", s.modemModel, s.bridge.PortName(), s.slotIndex)
+	displayName := fmt.Sprintf("%s-插槽%d", info.BridgeID, s.slotIndex)
+	readyMsg := fmt.Sprintf("USB 桥接模组就绪: port=%s slot=%d model=%s", s.bridge.PortName(), s.slotIndex, hwModel)
+	if s.bridge.IsDirect() {
+		hwModel = fmt.Sprintf("%s · %s USB直连", s.modemModel, s.bridge.PortName())
+		displayName = fmt.Sprintf("%s-直连", info.BridgeID)
+		readyMsg = fmt.Sprintf("USB 直连模组就绪: port=%s model=%s", s.bridge.PortName(), hwModel)
+	}
 	s.stateMu.RUnlock()
 
 	_, _ = s.store.RegisterTerminal(model.TerminalRegisterRequest{
 		DeviceID:        s.deviceID,
-		Name:            fmt.Sprintf("%s-插槽%d", info.BridgeID, s.slotIndex),
+		Name:            displayName,
 		FirmwareVersion: info.Firmware,
 		HardwareModel:   hwModel,
 		SerialPort:      s.bridge.PortName(),
 		BridgeID:        info.BridgeID,
 		Slot:            s.slotIndex,
 	})
-	s.logInfo(fmt.Sprintf("USB 桥接模组就绪: port=%s slot=%d model=%s", s.bridge.PortName(), s.slotIndex, hwModel))
+	s.logInfo(readyMsg)
 
 	s.opMu.Lock()
 	s.refreshIdentityLocked(ctx)
@@ -866,7 +873,7 @@ func (s *SlotSession) probeAndInitWithReasonLocked(ctx context.Context, forceRes
 		// without being interrupted by an unnecessary EN/PWRKEY pulse.
 		atOK = pollAT(8, 700*time.Millisecond)
 	}
-	if !atOK {
+	if !atOK && !s.bridge.IsDirect() {
 		// Hardware EN/PWRKEY cycle matching proven ML307 timing (1200ms LOW + 5500ms boot settle)
 		atOK, resetErr = powerPulseAndPoll(1200)
 	}
@@ -1004,6 +1011,11 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 		}
 		if iccid == "" {
 			if r, err := s.wire.ExecAT(ctx, "AT+ICCID", 2500*time.Millisecond); err == nil {
+				iccid = parseICCID(r)
+			}
+		}
+		if iccid == "" {
+			if r, err := s.wire.ExecAT(ctx, "AT+CCID", 2500*time.Millisecond); err == nil {
 				iccid = parseICCID(r)
 			}
 		}
@@ -1156,10 +1168,14 @@ func (s *SlotSession) pushHeartbeat() {
 	if !s.esimSupported {
 		phoneForDevice = s.detectedPhone
 	}
+	hwModel := fmt.Sprintf("%s · %s Slot %d", s.modemModel, s.bridge.PortName(), s.slotIndex)
+	if s.bridge.IsDirect() {
+		hwModel = fmt.Sprintf("%s · %s USB直连", s.modemModel, s.bridge.PortName())
+	}
 	req := model.TerminalHeartbeatRequest{
 		DeviceID:                   s.deviceID,
 		FirmwareVersion:            info.Firmware,
-		HardwareModel:              fmt.Sprintf("%s · %s Slot %d", s.modemModel, s.bridge.PortName(), s.slotIndex),
+		HardwareModel:              hwModel,
 		SerialPort:                 s.bridge.PortName(),
 		BridgeID:                   info.BridgeID,
 		Slot:                       s.slotIndex,
@@ -1725,6 +1741,9 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 
 	case "modem_poweroff":
 		if err := s.PowerOffSlot(ctx); err != nil {
+			if errors.Is(err, serialmux.ErrDirectNoPowerControl) {
+				return false, "USB 直连模组不支持硬件断电关机（无 EN 电源控制脚）"
+			}
 			if errors.Is(err, serialmux.ErrPowerNVSPersist) {
 				return false, "已关机 (EN=LOW, TX=LOW)，但跨重启保存失败（桥接器 NVS 写入异常）"
 			}
@@ -1747,6 +1766,14 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 		return true, "槽位已处于开机在线状态"
 
 	case "modem_hardreset":
+		if s.bridge.IsDirect() {
+			if _, err := s.wire.ExecAT(ctx, "AT+MREBOOT", 3*time.Second); err != nil {
+				if _, fallbackErr := s.wire.ExecAT(ctx, "AT+CFUN=1,1", 3*time.Second); fallbackErr != nil {
+					return false, "USB 直连模组软重启失败: " + fallbackErr.Error()
+				}
+			}
+			return true, "已向 USB 直连模组发送软重启指令（USB 将短暂断开并在数秒后自动重连）"
+		}
 		ok, err := s.probeAndInitWithReasonLocked(ctx, true)
 		if !ok {
 			if errors.Is(err, serialmux.ErrModemPowerOff) {

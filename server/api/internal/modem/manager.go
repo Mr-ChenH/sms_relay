@@ -27,19 +27,21 @@ type managedBridge struct {
 	slots    []*SlotSession
 }
 
-// Manager discovers USB ESP32-C3 Dual-UART Bridges, manages SlotSessions,
-// dispatches device commands, and implements lpa.Transport.
+// Manager discovers USB ESP32-C3 Dual-UART Bridges and direct USB AT modems (e.g. ML307R/ML307A),
+// manages SlotSessions, dispatches device commands, and implements lpa.Transport.
 type Manager struct {
-	store      StoreBackend
-	cfg        Config
-	openPortFn func(name string, baud int) (io.ReadWriteCloser, error)
-	listPortFn func() ([]string, error)
+	store          StoreBackend
+	cfg            Config
+	openPortFn     func(name string, baud int) (io.ReadWriteCloser, error)
+	listPortFn     func() ([]string, error)
+	classifyPortFn func(name string) serialmux.PortKind
 
 	mu                sync.RWMutex
 	runCtx            context.Context
 	bridges           map[string]*managedBridge // keyed by OS portName
-	sessions          map[string]*SlotSession   // keyed by terminal DeviceID (e.g. "c3-xxx-slot1")
+	sessions          map[string]*SlotSession   // keyed by terminal DeviceID (e.g. "c3-xxx-slot1" or "usb-xxx-slot1")
 	probing           map[string]struct{}
+	probeBackoff      map[string]time.Time
 	rescanCh          chan struct{}
 	onCellularCall    func(CellularCallEvent)
 	imsSMSSender      func(ctx context.Context, deviceID, phone, body string, preferIMS bool) (string, bool, error)
@@ -51,14 +53,16 @@ func NewManager(store StoreBackend, cfg Config) *Manager {
 		cfg.BaudRate = serialmux.DefaultBaudRate
 	}
 	return &Manager{
-		store:      store,
-		cfg:        cfg,
-		openPortFn: serialmux.OpenPort,
-		listPortFn: serialmux.ListPorts,
-		bridges:    make(map[string]*managedBridge),
-		sessions:   make(map[string]*SlotSession),
-		probing:    make(map[string]struct{}),
-		rescanCh:   make(chan struct{}, 1),
+		store:          store,
+		cfg:            cfg,
+		openPortFn:     serialmux.OpenPort,
+		listPortFn:     serialmux.ListPorts,
+		classifyPortFn: serialmux.ClassifyPort,
+		bridges:        make(map[string]*managedBridge),
+		sessions:       make(map[string]*SlotSession),
+		probing:        make(map[string]struct{}),
+		probeBackoff:   make(map[string]time.Time),
+		rescanCh:       make(chan struct{}, 1),
 	}
 }
 
@@ -164,6 +168,9 @@ func (m *Manager) Rescan(ctx context.Context) []model.BridgeStatus {
 	}
 
 	if ctx.Err() == nil {
+		m.mu.Lock()
+		clear(m.probeBackoff)
+		m.mu.Unlock()
 		m.scanOnce(runCtx)
 	}
 	return m.Bridges()
@@ -294,6 +301,8 @@ func (m *Manager) PowerSlot(ctx context.Context, bridgeID string, slot int, powe
 	}
 	if err != nil {
 		switch {
+		case errors.Is(err, serialmux.ErrDirectNoPowerControl):
+			return status, errors.New("USB 直连模组不支持硬件断电关机（无 EN 电源控制脚）")
 		case errors.Is(err, serialmux.ErrModemPowerOff):
 			return status, errors.New("外部模组电源 (J1 MODEM_5V) 未接通，无法上电开启槽位")
 		case errors.Is(err, serialmux.ErrPowerNVSPersist) && !powerOn:
@@ -366,6 +375,8 @@ func (m *Manager) executeOfflineSlotPowerCommand(ss *SlotSession, cmd model.Devi
 	if err != nil {
 		status = "failed"
 		switch {
+		case errors.Is(err, serialmux.ErrDirectNoPowerControl):
+			msg = "USB 直连模组不支持硬件断电关机（无 EN 电源控制脚）"
 		case errors.Is(err, serialmux.ErrModemPowerOff):
 			msg = "外部模组电源 (J1 MODEM_5V) 未接通，无法上电开启槽位"
 		case errors.Is(err, serialmux.ErrPowerNVSPersist) && cmd.Type == "modem_poweroff":
@@ -471,7 +482,7 @@ func (m *Manager) SetProfileSwitchedHandler(fn func(deviceID, iccid string)) {
 	}
 }
 
-// AttachReadWriteCloser connects an already-opened stream (used in unit/integration tests or custom transports).
+// AttachReadWriteCloser connects an already-opened ESP32-C3 mux stream (used in tests or custom transports).
 func (m *Manager) AttachReadWriteCloser(ctx context.Context, portName string, rwc io.ReadWriteCloser) error {
 	m.mu.Lock()
 	if m.runCtx == nil {
@@ -479,6 +490,16 @@ func (m *Manager) AttachReadWriteCloser(ctx context.Context, portName string, rw
 	}
 	m.mu.Unlock()
 	return m.attachPort(ctx, portName, rwc)
+}
+
+// AttachDirectReadWriteCloser connects an already-opened direct USB AT modem stream.
+func (m *Manager) AttachDirectReadWriteCloser(ctx context.Context, portName string, rwc io.ReadWriteCloser) error {
+	m.mu.Lock()
+	if m.runCtx == nil {
+		m.runCtx = ctx
+	}
+	m.mu.Unlock()
+	return m.attachDirectPort(ctx, portName, rwc)
 }
 
 func (m *Manager) candidatePorts() []string {
@@ -500,12 +521,33 @@ func (m *Manager) candidatePorts() []string {
 	return out
 }
 
+func (m *Manager) setProbeBackoff(portName string, d time.Duration) {
+	m.mu.Lock()
+	m.probeBackoff[portName] = time.Now().Add(d)
+	m.mu.Unlock()
+}
+
 func (m *Manager) scanOnce(ctx context.Context) {
-	for _, portName := range m.candidatePorts() {
+	candidates := m.candidatePorts()
+	present := make(map[string]struct{}, len(candidates))
+	for _, p := range candidates {
+		present[p] = struct{}{}
+	}
+	now := time.Now()
+	m.mu.Lock()
+	for p := range m.probeBackoff {
+		if _, ok := present[p]; !ok {
+			delete(m.probeBackoff, p)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, portName := range candidates {
 		m.mu.Lock()
 		_, connected := m.bridges[portName]
 		_, inFlight := m.probing[portName]
-		if connected || inFlight {
+		backoffUntil, hasBackoff := m.probeBackoff[portName]
+		if connected || inFlight || (hasBackoff && now.Before(backoffUntil)) {
 			m.mu.Unlock()
 			continue
 		}
@@ -518,14 +560,51 @@ func (m *Manager) scanOnce(ctx context.Context) {
 				delete(m.probing, p)
 				m.mu.Unlock()
 			}()
-			rwc, err := m.openPortFn(p, m.cfg.BaudRate)
-			if err != nil {
-				return
+			kind := serialmux.PortKindUnknown
+			if m.classifyPortFn != nil {
+				kind = m.classifyPortFn(p)
 			}
-			if err := m.attachPort(ctx, p, rwc); err != nil {
-				_ = rwc.Close()
-			}
+			m.probeAndAttachPort(ctx, p, kind)
 		}(portName)
+	}
+}
+
+func (m *Manager) probeAndAttachPort(ctx context.Context, portName string, kind serialmux.PortKind) {
+	openAndAttach := func(direct bool) error {
+		rwc, err := m.openPortFn(portName, m.cfg.BaudRate)
+		if err != nil {
+			return err
+		}
+		if direct {
+			err = m.attachDirectPort(ctx, portName, rwc)
+		} else {
+			err = m.attachPort(ctx, portName, rwc)
+		}
+		if err != nil {
+			_ = rwc.Close()
+		}
+		return err
+	}
+
+	switch kind {
+	case serialmux.PortKindEspressif:
+		if err := openAndAttach(false); err != nil {
+			m.setProbeBackoff(portName, 10*time.Second)
+		}
+	case serialmux.PortKindModemUSB:
+		if err := openAndAttach(true); err != nil {
+			m.setProbeBackoff(portName, 30*time.Second)
+		}
+	default:
+		if err := openAndAttach(false); err == nil {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if err := openAndAttach(true); err != nil {
+			m.setProbeBackoff(portName, 30*time.Second)
+		}
 	}
 }
 
@@ -536,18 +615,42 @@ func (m *Manager) attachPort(ctx context.Context, portName string, rwc io.ReadWr
 	if err != nil {
 		return err
 	}
+	return m.attachConnectedBridge(ctx, portName, bridge)
+}
 
+func (m *Manager) attachDirectPort(ctx context.Context, portName string, rwc io.ReadWriteCloser) error {
+	handshakeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	bridge, err := serialmux.ConnectDirectModem(handshakeCtx, portName, rwc)
+	cancel()
+	if err != nil {
+		return err
+	}
+	return m.attachConnectedBridge(ctx, portName, bridge)
+}
+
+func (m *Manager) attachConnectedBridge(ctx context.Context, portName string, bridge *serialmux.Bridge) error {
 	info := bridge.Info()
-	log.Printf("usb bridge connected port=%s bridgeId=%s fw=%s slots=%d", portName, info.BridgeID, info.Firmware, info.Slots)
+	modeLabel := "usb bridge"
+	if bridge.IsDirect() {
+		modeLabel = "direct usb modem"
+	}
 
-	s0 := NewSlotSession(bridge, bridge.Slot(serialmux.ChannelSlot0), 1, m.store)
-	s1 := NewSlotSession(bridge, bridge.Slot(serialmux.ChannelSlot1), 2, m.store)
 	m.mu.RLock()
 	callFn := m.onCellularCall
 	smsFn := m.imsSMSSender
 	profFn := m.onProfileSwitched
 	m.mu.RUnlock()
-	for _, ss := range []*SlotSession{s0, s1} {
+
+	slots := make([]*SlotSession, 0, 2)
+	if s0Port := bridge.Slot(serialmux.ChannelSlot0); s0Port != nil {
+		slots = append(slots, NewSlotSession(bridge, s0Port, 1, m.store))
+	}
+	if info.Slots >= 2 {
+		if s1Port := bridge.Slot(serialmux.ChannelSlot1); s1Port != nil {
+			slots = append(slots, NewSlotSession(bridge, s1Port, 2, m.store))
+		}
+	}
+	for _, ss := range slots {
 		if callFn != nil {
 			ss.SetCellularCallHandler(callFn)
 		}
@@ -558,7 +661,6 @@ func (m *Manager) attachPort(ctx context.Context, portName string, rwc io.ReadWr
 			ss.SetProfileSwitchedHandler(profFn)
 		}
 	}
-	slots := []*SlotSession{s0, s1}
 
 	mb := &managedBridge{
 		portName: portName,
@@ -567,10 +669,22 @@ func (m *Manager) attachPort(ctx context.Context, portName string, rwc io.ReadWr
 	}
 
 	m.mu.Lock()
+	for existingPort, existingMB := range m.bridges {
+		if existingPort != portName && strings.EqualFold(existingMB.bridge.Info().BridgeID, info.BridgeID) {
+			m.probeBackoff[portName] = time.Now().Add(60 * time.Second)
+			m.mu.Unlock()
+			_ = bridge.Close()
+			log.Printf("skipping duplicate %s on port=%s (bridgeId=%s already active on %s)", modeLabel, portName, info.BridgeID, existingPort)
+			return errors.New("duplicate bridgeId already connected")
+		}
+	}
+	delete(m.probeBackoff, portName)
 	m.bridges[portName] = mb
 	m.mu.Unlock()
 
-	// Probe both hardware UART slots concurrently so startup is fast
+	log.Printf("%s connected port=%s bridgeId=%s fw=%s slots=%d", modeLabel, portName, info.BridgeID, info.Firmware, len(slots))
+
+	// Probe hardware UART slots concurrently so startup is fast
 	var wg sync.WaitGroup
 	for _, slot := range slots {
 		wg.Add(1)
@@ -605,7 +719,7 @@ func (m *Manager) attachPort(ctx context.Context, portName string, rwc io.ReadWr
 			delete(m.bridges, portName)
 		}
 		m.mu.Unlock()
-		log.Printf("usb bridge disconnected port=%s bridgeId=%s", portName, info.BridgeID)
+		log.Printf("%s disconnected port=%s bridgeId=%s", modeLabel, portName, info.BridgeID)
 	}()
 
 	return nil

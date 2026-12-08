@@ -26,6 +26,10 @@ const hasInactiveBridgeSlot = computed(() =>
   bridges.value.some((b) => (b.slotStates || []).some((s) => !s.active))
 )
 
+function isDirectBridge(b: BridgeStatus): boolean {
+  return b.firmware === 'direct-usb-at'
+}
+
 function formatUptime(sec: number) {
   if (!sec || sec <= 0) return '-'
   if (sec < 60) return `${sec} 秒`
@@ -113,14 +117,14 @@ watch(
         </span>
         <div>
           <div class="toolbar">
-            <b>ESP32-C3 USB 多串口透明桥</b>
+            <b>ESP32-C3 透明桥 / USB 直连模组</b>
             <span :class="['status', bridges.length > 0 ? 'ok' : 'gray']">
-              {{ bridges.length > 0 ? `已连接 ${bridges.length} 台` : '未检测到硬件桥' }}
+              {{ bridges.length > 0 ? `已连接 ${bridges.length} 台` : '未检测到硬件设备' }}
             </span>
             <span class="slot-tag mono">策略 {{ publicConfig?.serialPorts || 'auto' }}</span>
           </div>
           <small v-if="bridges.length === 0">
-            将刷入 <code>2.0.0-usb-bridge</code> 固件的 ESP32-C3 接入电脑 USB 数据口即可自动上线双路模组插槽。
+            支持接入刷入 <code>usb-bridge</code> 固件的 ESP32-C3 透明桥，或直接将 ML307 / CLM920 等 4G 模组通过 USB 插入宿主机自动识别。
           </small>
         </div>
       </div>
@@ -150,8 +154,9 @@ watch(
         </div>
         <div class="bridge-card-stats">
           <div><span>活跃模组插槽</span><b>{{ b.activeSlots }} / {{ b.slots }} 路</b></div>
-          <div><span>桥接空闲内存</span><b>{{ b.freeHeapKb }} KB</b></div>
-          <div><span>桥接运行时长</span><b>{{ formatUptime(b.uptimeSec) }}</b></div>
+          <div v-if="!isDirectBridge(b)"><span>桥接空闲内存</span><b>{{ b.freeHeapKb }} KB</b></div>
+          <div v-else><span>连接模式</span><b>USB 原生直连</b></div>
+          <div><span>运行时长</span><b>{{ formatUptime(b.uptimeSec) }}</b></div>
         </div>
         <div v-if="b.slotStates && b.slotStates.length > 0" class="toolbar top-gap" style="flex-wrap: wrap; gap: 8px">
           <div
@@ -160,28 +165,30 @@ watch(
             class="toolbar"
             style="gap: 6px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 8px"
           >
-            <span class="mono" style="font-size: 12px">插槽 {{ st.slot }}</span>
+            <span class="mono" style="font-size: 12px">{{ isDirectBridge(b) ? 'USB 直连' : `插槽 ${st.slot}` }}</span>
             <span :class="['status', st.active ? 'ok' : st.powerOn ? 'warn' : 'gray']">
               {{ st.active ? '在线' : st.powerOn ? '已供电/未响应' : '已关机' }}
             </span>
-            <button
-              v-if="!st.active"
-              class="btn small primary"
-              type="button"
-              :disabled="Boolean(slotPowerBusyKey)"
-              @click="toggleBridgeSlotPower(b, st, true)"
-            >
-              {{ slotPowerBusyKey === `${b.bridgeId}:${st.slot}` ? '开机中...' : '显式开机' }}
-            </button>
-            <button
-              v-else
-              class="btn small"
-              type="button"
-              :disabled="Boolean(slotPowerBusyKey)"
-              @click="toggleBridgeSlotPower(b, st, false)"
-            >
-              {{ slotPowerBusyKey === `${b.bridgeId}:${st.slot}` ? '关机中...' : '关机' }}
-            </button>
+            <template v-if="!isDirectBridge(b)">
+              <button
+                v-if="!st.active"
+                class="btn small primary"
+                type="button"
+                :disabled="Boolean(slotPowerBusyKey)"
+                @click="toggleBridgeSlotPower(b, st, true)"
+              >
+                {{ slotPowerBusyKey === `${b.bridgeId}:${st.slot}` ? '开机中...' : '显式开机' }}
+              </button>
+              <button
+                v-else
+                class="btn small"
+                type="button"
+                :disabled="Boolean(slotPowerBusyKey)"
+                @click="toggleBridgeSlotPower(b, st, false)"
+              >
+                {{ slotPowerBusyKey === `${b.bridgeId}:${st.slot}` ? '关机中...' : '关机' }}
+              </button>
+            </template>
           </div>
         </div>
       </div>

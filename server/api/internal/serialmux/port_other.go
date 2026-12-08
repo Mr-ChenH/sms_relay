@@ -8,6 +8,10 @@ import (
 	"path/filepath"
 )
 
+func classifySystemPort(_ string) PortKind {
+	return PortKindUnknown
+}
+
 func listSystemPorts() ([]string, error) {
 	matches, _ := filepath.Glob("/dev/cu.usbmodem*")
 	return matches, nil

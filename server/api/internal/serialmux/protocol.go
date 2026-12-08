@@ -208,8 +208,9 @@ func (d *Decoder) feedByte(b byte, dst []Frame) []Frame {
 }
 
 var (
-	ErrClosed          = errors.New("serial mux bridge closed")
-	ErrModemPowerOff   = errors.New("bridge modem 5V rail (J1) is unpowered")
-	ErrSlotPoweredOff  = errors.New("bridge slot is manually powered off")
-	ErrPowerNVSPersist = errors.New("bridge executed slot power change, but NVS persistence failed")
+	ErrClosed               = errors.New("serial mux bridge closed")
+	ErrModemPowerOff        = errors.New("bridge modem 5V rail (J1) is unpowered")
+	ErrSlotPoweredOff       = errors.New("bridge slot is manually powered off")
+	ErrPowerNVSPersist      = errors.New("bridge executed slot power change, but NVS persistence failed")
+	ErrDirectNoPowerControl = errors.New("direct USB modem has no hardware EN power control pin")
 )

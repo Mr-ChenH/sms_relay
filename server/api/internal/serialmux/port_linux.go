@@ -14,25 +14,39 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// isEspressifTTY checks sysfs for USB VID 0x303a (Espressif native USB CDC).
-// If sysfs is unavailable inside an isolated container, it returns (false, false)
+// classifyLinuxTTY checks sysfs for known supported USB VIDs (Espressif bridge or
+// direct USB cellular modems such as ML307R/ML307A).
+// If sysfs is unavailable inside an isolated container, it returns (PortKindUnknown, false, false)
 // so explicit container --device passthrough nodes still work.
-func isEspressifTTY(devPath string) (matched bool, sysfsPresent bool) {
+func classifyLinuxTTY(devPath string) (kind PortKind, skipNonAT bool, sysfsPresent bool) {
 	base := filepath.Base(devPath)
 	sysDev := filepath.Join("/sys/class/tty", base, "device")
 	realDev, err := filepath.EvalSymlinks(sysDev)
 	if err != nil {
-		return false, false
+		return PortKindUnknown, false, false
+	}
+	if ifaceDesc, iErr := os.ReadFile(filepath.Join(realDev, "interface")); iErr == nil {
+		if isNonATInterfaceDesc(string(ifaceDesc)) {
+			skipNonAT = true
+		}
 	}
 	if uevent, uErr := os.ReadFile(filepath.Join(realDev, "uevent")); uErr == nil {
-		if strings.Contains(strings.ToLower(string(uevent)), "product=303a/") {
-			return true, true
+		for _, line := range strings.Split(string(uevent), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(strings.ToUpper(line), "PRODUCT=") {
+				parts := strings.SplitN(line[len("PRODUCT="):], "/", 2)
+				if len(parts) > 0 {
+					if k := classifyUSBVendorID(parts[0]); k != PortKindUnknown {
+						return k, skipNonAT, true
+					}
+				}
+			}
 		}
 	}
 	cur := realDev
 	for depth := 0; depth < 4; depth++ {
 		if rawVID, rErr := os.ReadFile(filepath.Join(cur, "idVendor")); rErr == nil {
-			return strings.EqualFold(strings.TrimSpace(string(rawVID)), "303a"), true
+			return classifyUSBVendorID(string(rawVID)), skipNonAT, true
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur || parent == "/" {
@@ -40,7 +54,12 @@ func isEspressifTTY(devPath string) (matched bool, sysfsPresent bool) {
 		}
 		cur = parent
 	}
-	return false, true
+	return PortKindUnknown, skipNonAT, true
+}
+
+func classifySystemPort(name string) PortKind {
+	kind, _, _ := classifyLinuxTTY(name)
+	return kind
 }
 
 func listSystemPorts() ([]string, error) {
@@ -54,7 +73,8 @@ func listSystemPorts() ([]string, error) {
 				continue
 			}
 			seen[m] = struct{}{}
-			if isEsp, hasSysfs := isEspressifTTY(m); hasSysfs && !isEsp {
+			kind, skipNonAT, hasSysfs := classifyLinuxTTY(m)
+			if hasSysfs && (kind == PortKindUnknown || (kind == PortKindModemUSB && skipNonAT)) {
 				continue
 			}
 			out = append(out, m)

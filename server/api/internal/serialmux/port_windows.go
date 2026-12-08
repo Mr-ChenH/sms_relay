@@ -58,10 +58,11 @@ const (
 	purgeRxClear     = 0x0008
 )
 
-// listEspressifUSBPortNames returns uppercase COM port names (e.g. "COM6") registered
-// under HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_303A* so auto-discovery only probes
-// Espressif USB CDC devices without disturbing unrelated serial hardware.
-func listEspressifUSBPortNames() (map[string]struct{}, bool) {
+// listSupportedUSBPortKinds returns uppercase COM port names (e.g. "COM6") registered
+// under HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_* for supported Espressif bridges
+// and direct USB cellular modems (e.g. ML307R/ML307A), skipping obvious non-AT
+// diagnostic/logging/NMEA interfaces.
+func listSupportedUSBPortKinds() (map[string]PortKind, bool) {
 	usbKey, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Enum\USB`, registry.ENUMERATE_SUB_KEYS)
 	if err != nil {
 		return nil, false
@@ -73,9 +74,14 @@ func listEspressifUSBPortNames() (map[string]struct{}, bool) {
 		return nil, false
 	}
 
-	out := make(map[string]struct{})
+	out := make(map[string]PortKind)
 	for _, hwID := range hwIDs {
-		if !strings.HasPrefix(strings.ToUpper(hwID), "VID_303A") {
+		upperHW := strings.ToUpper(hwID)
+		if !strings.HasPrefix(upperHW, "VID_") || len(upperHW) < 8 {
+			continue
+		}
+		kind := classifyUSBVendorID(upperHW[4:8])
+		if kind == PortKindUnknown {
 			continue
 		}
 		hwKey, openErr := registry.OpenKey(usbKey, hwID, registry.ENUMERATE_SUB_KEYS)
@@ -84,13 +90,23 @@ func listEspressifUSBPortNames() (map[string]struct{}, bool) {
 		}
 		instances, _ := hwKey.ReadSubKeyNames(0)
 		for _, inst := range instances {
+			if kind == PortKindModemUSB {
+				if instKey, iErr := registry.OpenKey(hwKey, inst, registry.QUERY_VALUE); iErr == nil {
+					friendly, _, _ := instKey.GetStringValue("FriendlyName")
+					desc, _, _ := instKey.GetStringValue("DeviceDesc")
+					_ = instKey.Close()
+					if isNonATInterfaceDesc(friendly) || isNonATInterfaceDesc(desc) {
+						continue
+					}
+				}
+			}
 			paramKey, pErr := registry.OpenKey(hwKey, inst+`\Device Parameters`, registry.QUERY_VALUE)
 			if pErr != nil {
 				continue
 			}
 			if portName, _, vErr := paramKey.GetStringValue("PortName"); vErr == nil {
 				if trimmed := strings.ToUpper(strings.TrimSpace(portName)); trimmed != "" {
-					out[trimmed] = struct{}{}
+					out[trimmed] = kind
 				}
 			}
 			_ = paramKey.Close()
@@ -98,6 +114,21 @@ func listEspressifUSBPortNames() (map[string]struct{}, bool) {
 		_ = hwKey.Close()
 	}
 	return out, true
+}
+
+func classifySystemPort(name string) PortKind {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	if upper == "" {
+		return PortKindUnknown
+	}
+	ports, ok := listSupportedUSBPortKinds()
+	if !ok {
+		return PortKindUnknown
+	}
+	if kind, exists := ports[upper]; exists {
+		return kind
+	}
+	return PortKindUnknown
 }
 
 func listSystemPorts() ([]string, error) {
@@ -115,7 +146,7 @@ func listSystemPorts() ([]string, error) {
 		return nil, err
 	}
 
-	espressifPorts, hasVIDFilter := listEspressifUSBPortNames()
+	supportedPorts, hasVIDFilter := listSupportedUSBPortKinds()
 
 	seen := make(map[string]struct{}, len(names))
 	ports := make([]string, 0, len(names))
@@ -135,7 +166,7 @@ func listSystemPorts() ([]string, error) {
 		}
 		upperPort := strings.ToUpper(val)
 		if hasVIDFilter {
-			if _, isEspressif := espressifPorts[upperPort]; !isEspressif {
+			if _, isSupported := supportedPorts[upperPort]; !isSupported {
 				continue
 			}
 		}

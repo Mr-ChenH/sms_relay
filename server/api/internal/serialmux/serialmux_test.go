@@ -444,3 +444,111 @@ func TestPowerOffNVSPersistFailureUpdatesRAMStateAndReturnsExplicitError(t *test
 		t.Fatalf("expected RAM desiredOff=true and PowerOff listener invoked even when NVS commit failed")
 	}
 }
+
+func TestConnectDirectModemHandshakeAndRawIO(t *testing.T) {
+	hostSide, modemSide := net.Pipe()
+	defer hostSide.Close()
+	defer modemSide.Close()
+
+	go func() {
+		buf := make([]byte, 256)
+		var acc bytes.Buffer
+		for {
+			n, err := modemSide.Read(buf)
+			if err != nil {
+				return
+			}
+			acc.Write(buf[:n])
+			for {
+				s := acc.String()
+				idx := bytes.IndexByte(acc.Bytes(), '\r')
+				if idx < 0 {
+					break
+				}
+				line := s[:idx]
+				acc.Next(idx + 1)
+				if acc.Len() > 0 && acc.Bytes()[0] == '\n' {
+					acc.Next(1)
+				}
+				line = string(bytes.TrimSpace([]byte(line)))
+				switch line {
+				case "AT":
+					_, _ = modemSide.Write([]byte("\r\nOK\r\n"))
+				case "ATE0":
+					_, _ = modemSide.Write([]byte("\r\nOK\r\n"))
+				case "AT+CGSN=1":
+					_, _ = modemSide.Write([]byte("\r\n+CGSN: \"860000000000123\"\r\n\r\nOK\r\n"))
+				case "AT+CSQ":
+					_, _ = modemSide.Write([]byte("\r\n+CSQ: 24,0\r\n\r\nOK\r\n"))
+				}
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	bridge, err := ConnectDirectModem(ctx, "/dev/ttyUSB2", hostSide)
+	if err != nil {
+		t.Fatalf("ConnectDirectModem failed: %v", err)
+	}
+	defer bridge.Close()
+
+	if !bridge.IsDirect() {
+		t.Fatalf("expected direct bridge")
+	}
+	info := bridge.Info()
+	if info.BridgeID != "usb-860000000000123" || info.Slots != 1 || info.Firmware != DirectBridgeFirmware {
+		t.Fatalf("unexpected direct bridge info: %+v", info)
+	}
+	if bridge.Slot(ChannelSlot1) != nil {
+		t.Fatalf("expected no Slot1 on single-slot direct modem")
+	}
+
+	if err := bridge.Slot(ChannelSlot0).PowerOff(ctx); !errors.Is(err, ErrDirectNoPowerControl) {
+		t.Fatalf("expected ErrDirectNoPowerControl from PowerOff, got %v", err)
+	}
+
+	if _, err := bridge.Slot(ChannelSlot0).Write([]byte("AT+CSQ\r\n")); err != nil {
+		t.Fatalf("raw Write failed: %v", err)
+	}
+	select {
+	case chunk := <-bridge.Slot(ChannelSlot0).RxChan():
+		if !bytes.Contains(chunk, []byte("+CSQ: 24,0")) {
+			t.Fatalf("unexpected direct RX chunk: %q", string(chunk))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for direct AT+CSQ response")
+	}
+}
+
+func TestClassifyUSBVendorAndInterfaceDesc(t *testing.T) {
+	if classifyUSBVendorID("303a") != PortKindEspressif {
+		t.Fatalf("expected 303a -> Espressif")
+	}
+	for _, vid := range []string{"2ecc", "2ECC", "2dee", "19d1", "05c6", "05C6", "257a"} {
+		if classifyUSBVendorID(vid) != PortKindModemUSB {
+			t.Fatalf("expected %s -> ModemUSB", vid)
+		}
+	}
+	for _, desc := range []string{
+		"ASR Mobile Diagnostics Port (COM4)",
+		"Qualcomm HS-USB Diagnostics 9025 (COM7)",
+		"Qualcomm HS-USB QDLoader 9008 (COM8)",
+		"Qualcomm HS-USB NMEA 9025 (COM9)",
+	} {
+		if !isNonATInterfaceDesc(desc) {
+			t.Fatalf("expected non-AT interface %q to be filtered", desc)
+		}
+	}
+	for _, desc := range []string{
+		"ASR Mobile AT Command Port (COM5)",
+		"Mobile AT Interface",
+		"Qualcomm HS-USB AT Port 9025 (COM10)",
+		"Qualcomm HS-USB Modem 9025",
+	} {
+		if isNonATInterfaceDesc(desc) {
+			t.Fatalf("expected AT/modem interface %q NOT to be filtered", desc)
+		}
+	}
+}

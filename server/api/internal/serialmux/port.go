@@ -9,6 +9,58 @@ import (
 
 const DefaultBaudRate = 115200
 
+// PortKind identifies whether a serial port belongs to an Espressif USB bridge,
+// a direct USB cellular modem (e.g. ML307R/ML307A), or an unknown/manual port.
+type PortKind int
+
+const (
+	PortKindUnknown PortKind = iota
+	PortKindEspressif
+	PortKindModemUSB
+)
+
+// ClassifyPort inspects host OS USB metadata (sysfs on Linux, Registry on Windows)
+// to determine whether portName is a known Espressif bridge or direct cellular modem.
+func ClassifyPort(name string) PortKind {
+	return classifySystemPort(strings.TrimSpace(name))
+}
+
+func classifyUSBVendorID(vid string) PortKind {
+	switch strings.ToLower(strings.TrimSpace(vid)) {
+	case "303a": // Espressif ESP32-C3/S3 native USB CDC
+		return PortKindEspressif
+	case "2ecc", // China Mobile OneMO / ASR (ML307R, ML307A, ML307, ML302, ML305)
+		"2dee", // MeiG / ML307 variant
+		"19d1", // Eigencomm EC618/EC718 (ML307C, Air780E, Cat.1)
+		"05c6", // Qualcomm MDM9x07/MDM9207 (YUGA CLM920 NC3 and standard Qualcomm LTE USB modems)
+		"257a", // Shanghai Yuga (CLM920 series custom VID)
+		"2c7c", // Quectel 4G/LTE USB modems
+		"1e0e", // SIMCom 4G/LTE USB modems
+		"1782": // Unisoc / Spreadtrum LTE USB modems
+		return PortKindModemUSB
+	default:
+		return PortKindUnknown
+	}
+}
+
+// isNonATInterfaceDesc filters out obvious diagnostic/logging/NMEA composite
+// interfaces exposed alongside AT ports on direct USB cellular modems.
+func isNonATInterfaceDesc(desc string) bool {
+	lower := strings.ToLower(strings.TrimSpace(desc))
+	if lower == "" {
+		return false
+	}
+	if strings.Contains(lower, " at") || strings.HasPrefix(lower, "at ") || strings.Contains(lower, "at port") || strings.Contains(lower, "modem") {
+		return false
+	}
+	for _, kw := range []string{"diag", "nmea", "qdloader", "dump", "ap log", "cp log", "debug", "gps", "rndis", "ecm", "adb"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // ListPorts returns candidate serial port names on the current host OS.
 func ListPorts() ([]string, error) {
 	ports, err := listSystemPorts()
