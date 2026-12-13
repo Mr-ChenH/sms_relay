@@ -296,10 +296,27 @@ func parseATIModel(resp string) string {
 	var dataLines []string
 	for _, rawLine := range strings.Split(strings.ReplaceAll(resp, "\r", "\n"), "\n") {
 		line := strings.TrimSpace(rawLine)
-		if line == "" || line == "ATI" || line == "OK" || strings.HasPrefix(line, "ERROR") {
+		if line == "" || line == "ATI" || line == "AT+CGMM" || line == "OK" || strings.HasPrefix(line, "ERROR") || strings.HasPrefix(line, "+CME ERROR") {
 			continue
 		}
+		upper := strings.ToUpper(line)
+		if strings.HasPrefix(upper, "MODEL:") {
+			if cleaned := strings.TrimSpace(line[6:]); cleaned != "" {
+				return cleaned
+			}
+		}
 		dataLines = append(dataLines, line)
+	}
+	for _, line := range dataLines {
+		upper := strings.ToUpper(line)
+		if strings.HasPrefix(upper, "MANUFACTURER:") || strings.HasPrefix(upper, "REVISION:") || strings.HasPrefix(upper, "IMEI:") || strings.HasPrefix(upper, "SVN:") {
+			continue
+		}
+		// Prefer a second non-manufacturer line when classic 3-line format (Vendor / Model / Revision) is returned.
+		if len(dataLines) >= 2 && line == dataLines[0] {
+			continue
+		}
+		return line
 	}
 	if len(dataLines) >= 2 {
 		return dataLines[1]

@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import { useToast } from '../composables/useToast'
 import type { Dashboard, Device, Page } from '../types'
-import { copyText, extractVerificationCode, formatTime, localizedDeliveryLabel, shortDeviceName, sortDevices, statusClass } from '../utils/ui'
+import { copyText, extractModemModel, extractVerificationCode, formatTime, localizedDeliveryLabel, shortDeviceName, sortDevices, statusClass } from '../utils/ui'
 
 const props = defineProps<{
   dashboard: Dashboard
@@ -202,6 +202,7 @@ async function copyCode(smsId: string, code: string) {
             <div v-for="dev in onlineDevices" :key="dev.id" class="modem-compact-row">
               <div class="modem-compact-info">
                 <span class="quiet-dot ok"></span>
+                <span v-if="extractModemModel(dev.hardwareModel)" class="slot-tag mono">{{ extractModemModel(dev.hardwareModel) }}</span>
                 <span class="slot-tag mono">{{ dev.serialPort || 'USB' }}{{ dev.slot ? `#${dev.slot}` : '' }}</span>
                 <span class="modem-compact-title">{{ shortDeviceName(dev.name, 18) }}</span>
                 <span class="modem-compact-meta mono">{{ dev.phoneNumber || '未设号码' }}</span>

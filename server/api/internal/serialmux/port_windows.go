@@ -80,8 +80,20 @@ func listSupportedUSBPortKinds() (map[string]PortKind, bool) {
 		if !strings.HasPrefix(upperHW, "VID_") || len(upperHW) < 8 {
 			continue
 		}
-		kind := classifyUSBVendorID(upperHW[4:8])
+		vid := upperHW[4:8]
+		pid := ""
+		if idx := strings.Index(upperHW, "PID_"); idx >= 0 && len(upperHW) >= idx+8 {
+			pid = upperHW[idx+4 : idx+8]
+		}
+		mi := ""
+		if idx := strings.Index(upperHW, "MI_"); idx >= 0 && len(upperHW) >= idx+5 {
+			mi = upperHW[idx+3 : idx+5]
+		}
+		kind := classifyUSBVendorID(vid)
 		if kind == PortKindUnknown {
+			continue
+		}
+		if kind == PortKindModemUSB && isNonATUSBInterface(vid, pid, mi) {
 			continue
 		}
 		hwKey, openErr := registry.OpenKey(usbKey, hwID, registry.ENUMERATE_SUB_KEYS)
@@ -129,6 +141,10 @@ func classifySystemPort(name string) PortKind {
 		return kind
 	}
 	return PortKindUnknown
+}
+
+func systemPortUSBDeviceKey(_ string) string {
+	return ""
 }
 
 func listSystemPorts() ([]string, error) {

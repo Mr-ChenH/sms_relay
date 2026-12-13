@@ -25,6 +25,13 @@ func ClassifyPort(name string) PortKind {
 	return classifySystemPort(strings.TrimSpace(name))
 }
 
+// PortUSBDeviceKey returns a canonical identifier for the physical parent USB device
+// of a serial port (e.g. sysfs USB device path on Linux), or "" if unavailable.
+// Multiple composite ttyUSB/COM interfaces belonging to the same physical modem share the same key.
+func PortUSBDeviceKey(name string) string {
+	return systemPortUSBDeviceKey(strings.TrimSpace(name))
+}
+
 func classifyUSBVendorID(vid string) PortKind {
 	switch strings.ToLower(strings.TrimSpace(vid)) {
 	case "303a": // Espressif ESP32-C3/S3 native USB CDC
@@ -40,6 +47,33 @@ func classifyUSBVendorID(vid string) PortKind {
 		return PortKindModemUSB
 	default:
 		return PortKindUnknown
+	}
+}
+
+// isNonATUSBInterface blocks known non-AT composite interfaces (Diagnostics / NMEA / QMI / RNDIS)
+// by (VID, PID, bInterfaceNumber/MI_xx) BEFORE the port is ever opened. Opening or writing
+// ESC/AT probe bytes to Qualcomm DM/Diag or QMI interfaces can trigger a modem firmware watchdog reset.
+func isNonATUSBInterface(vid, pid, ifaceNum string) bool {
+	v := strings.ToLower(strings.TrimSpace(vid))
+	p := strings.ToLower(strings.TrimSpace(pid))
+	mi := strings.ToLower(strings.TrimSpace(ifaceNum))
+	if mi == "" {
+		return false
+	}
+	if len(mi) == 1 {
+		mi = "0" + mi
+	}
+	switch {
+	case v == "05c6" && p == "9025":
+		// Qualcomm MDM9x07 (YUGA CLM920 NC3):
+		// 00=Diagnostics (DM), 01=NMEA, 02=AT Command Port, 03=Modem, 04=QMI/RMNET
+		return mi == "00" || mi == "01" || mi == "04"
+	case v == "2ecc" && p == "3012":
+		// CMIOT ML307R/ML307A/ML307B:
+		// 00/01=RNDIS/ECM, 02=AT, 03=AT, 04=Diagnostics
+		return mi == "00" || mi == "01" || mi == "04"
+	default:
+		return false
 	}
 }
 

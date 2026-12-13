@@ -102,6 +102,9 @@ func TestDirectUSBML307AttachAndIMEIDeduplication(t *testing.T) {
 	if len(devs) != 1 || devs[0].Status != "online" || devs[0].DeviceID != "usb-860000000000789-slot1" {
 		t.Fatalf("unexpected registered direct device: %+v", devs)
 	}
+	if !strings.Contains(devs[0].Name, "ML307R-DC") || !strings.Contains(devs[0].HardwareModel, "ML307R-DC") {
+		t.Fatalf("expected modem model in name and hardwareModel, got name=%q hw=%q", devs[0].Name, devs[0].HardwareModel)
+	}
 
 	// Second composite USB interface from the same physical ML307R (same IMEI) MUST be deduplicated
 	host2, modem2 := net.Pipe()
@@ -132,5 +135,79 @@ func TestDirectUSBML307AttachAndIMEIDeduplication(t *testing.T) {
 	}
 	if len(mgr.Bridges()) != 0 {
 		t.Fatalf("expected direct bridge cleanup after USB disconnect, got %d", len(mgr.Bridges()))
+	}
+}
+
+func TestDirectUSBCLM920ModelPrefixParsing(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "smshub-clm920.db")
+	st, err := store.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mgr := modem.NewManager(st, modem.Config{SerialPorts: "none"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	host, mod := net.Pipe()
+	defer host.Close()
+	defer mod.Close()
+
+	go func() {
+		buf := make([]byte, 512)
+		var acc bytes.Buffer
+		for {
+			n, err := mod.Read(buf)
+			if err != nil {
+				return
+			}
+			acc.Write(buf[:n])
+			for {
+				idx := bytes.IndexByte(acc.Bytes(), '\r')
+				if idx < 0 {
+					break
+				}
+				raw := acc.Next(idx + 1)
+				if acc.Len() > 0 && acc.Bytes()[0] == '\n' {
+					acc.Next(1)
+				}
+				cmd := strings.TrimSpace(strings.TrimPrefix(string(raw), "\x1b"))
+				switch {
+				case cmd == "" || cmd == "AT" || cmd == "ATE0" || strings.HasPrefix(cmd, "AT+CMEE=") ||
+					strings.HasPrefix(cmd, "AT+CLIP=") || strings.HasPrefix(cmd, "AT+CMGF=") ||
+					strings.HasPrefix(cmd, "AT+CNMI=") || strings.HasPrefix(cmd, "AT+CSCS="):
+					_, _ = mod.Write([]byte("\r\nOK\r\n"))
+				case cmd == "ATI":
+					_, _ = mod.Write([]byte("\r\nManufacturer: YUGA\r\nModel: CLM920_NC3\r\nRevision: 1.0\r\n\r\nOK\r\n"))
+				case cmd == "AT+CGSN=1" || cmd == "AT+CGSN":
+					_, _ = mod.Write([]byte("\r\n860000000011338\r\n\r\nOK\r\n"))
+				case cmd == "AT+CCID":
+					_, _ = mod.Write([]byte("\r\n+CCID: 89440000000000000001\r\n\r\nOK\r\n"))
+				case cmd == "AT+CPIN?":
+					_, _ = mod.Write([]byte("\r\n+CPIN: READY\r\n\r\nOK\r\n"))
+				case cmd == "AT+CSQ":
+					_, _ = mod.Write([]byte("\r\n+CSQ: 16,0\r\n\r\nOK\r\n"))
+				case cmd == "AT+CMGL=4":
+					_, _ = mod.Write([]byte("\r\nOK\r\n"))
+				default:
+					_, _ = mod.Write([]byte("\r\nERROR\r\n"))
+				}
+			}
+		}
+	}()
+
+	if err := mgr.AttachDirectReadWriteCloser(ctx, "/dev/ttyUSB5", host); err != nil {
+		t.Fatalf("AttachDirectReadWriteCloser CLM920 failed: %v", err)
+	}
+	devs := st.Devices()
+	if len(devs) != 1 {
+		t.Fatalf("expected 1 device, got %d", len(devs))
+	}
+	if !strings.HasPrefix(devs[0].HardwareModel, "CLM920_NC3 ·") {
+		t.Fatalf("expected clean CLM920_NC3 hardwareModel prefix, got %q", devs[0].HardwareModel)
+	}
+	if devs[0].Name != "CLM920_NC3-011338" {
+		t.Fatalf("expected default name CLM920_NC3-011338, got %q", devs[0].Name)
 	}
 }

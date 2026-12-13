@@ -102,6 +102,14 @@ export function formatDeviceOption(device: Device): string {
   return `${dot} ${label} (${identity}${stateSuffix})`
 }
 
+export function extractModemModel(hardwareModel?: string): string {
+  const raw = (hardwareModel || '').trim()
+  if (!raw) return ''
+  const head = raw.split('·')[0].trim()
+  if (!head || /^cellular modem$/i.test(head)) return ''
+  return head
+}
+
 export function displayDeviceName(name: string): string {
   if (!name || name === '-') return '未命名终端'
   const trimmed = name.trim()

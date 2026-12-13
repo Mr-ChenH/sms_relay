@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import TerminalSetupGuide from '../components/TerminalSetupGuide.vue'
 import type { Device } from '../types'
-import { displayDeviceName, formatTime, sortDevices, statusClass } from '../utils/ui'
+import { displayDeviceName, extractModemModel, formatTime, sortDevices, statusClass } from '../utils/ui'
 
 const props = defineProps<{
   devices: Device[]
@@ -129,6 +129,9 @@ function signalTone(rssi?: number): string {
           </div>
 
           <div class="toolbar">
+            <span v-if="extractModemModel(device.hardwareModel)" class="slot-tag mono" title="模组硬件型号">
+              {{ extractModemModel(device.hardwareModel) }}
+            </span>
             <span v-if="device.serialPort" class="slot-tag mono">
               {{ device.serialPort }}{{ device.slot ? ` #${device.slot}` : '' }}
             </span>
@@ -227,7 +230,12 @@ function signalTone(rssi?: number): string {
               </div>
               <small class="mono">{{ device.deviceId }} · 最后活跃 {{ formatTime(device.lastSeenAt) }}</small>
             </div>
-            <span class="status gray">离线</span>
+            <div class="toolbar">
+              <span v-if="extractModemModel(device.hardwareModel)" class="slot-tag mono">
+                {{ extractModemModel(device.hardwareModel) }}
+              </span>
+              <span class="status gray">离线</span>
+            </div>
           </div>
           <div class="slot-card-foot">
             <div class="slot-card-actions">

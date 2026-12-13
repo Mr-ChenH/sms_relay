@@ -22,9 +22,10 @@ type Config struct {
 }
 
 type managedBridge struct {
-	portName string
-	bridge   *serialmux.Bridge
-	slots    []*SlotSession
+	portName     string
+	usbDeviceKey string
+	bridge       *serialmux.Bridge
+	slots        []*SlotSession
 }
 
 // Manager discovers USB ESP32-C3 Dual-UART Bridges and direct USB AT modems (e.g. ML307R/ML307A),
@@ -35,12 +36,14 @@ type Manager struct {
 	openPortFn     func(name string, baud int) (io.ReadWriteCloser, error)
 	listPortFn     func() ([]string, error)
 	classifyPortFn func(name string) serialmux.PortKind
+	usbDeviceKeyFn func(name string) string
 
 	mu                sync.RWMutex
 	runCtx            context.Context
 	bridges           map[string]*managedBridge // keyed by OS portName
 	sessions          map[string]*SlotSession   // keyed by terminal DeviceID (e.g. "c3-xxx-slot1" or "usb-xxx-slot1")
 	probing           map[string]struct{}
+	probingUSBKeys    map[string]struct{}
 	probeBackoff      map[string]time.Time
 	rescanCh          chan struct{}
 	onCellularCall    func(CellularCallEvent)
@@ -58,9 +61,11 @@ func NewManager(store StoreBackend, cfg Config) *Manager {
 		openPortFn:     serialmux.OpenPort,
 		listPortFn:     serialmux.ListPorts,
 		classifyPortFn: serialmux.ClassifyPort,
+		usbDeviceKeyFn: serialmux.PortUSBDeviceKey,
 		bridges:        make(map[string]*managedBridge),
 		sessions:       make(map[string]*SlotSession),
 		probing:        make(map[string]struct{}),
+		probingUSBKeys: make(map[string]struct{}),
 		probeBackoff:   make(map[string]time.Time),
 		rescanCh:       make(chan struct{}, 1),
 	}
@@ -522,9 +527,24 @@ func (m *Manager) candidatePorts() []string {
 }
 
 func (m *Manager) setProbeBackoff(portName string, d time.Duration) {
+	until := time.Now().Add(d)
 	m.mu.Lock()
-	m.probeBackoff[portName] = time.Now().Add(d)
+	if existing, ok := m.probeBackoff[portName]; !ok || until.After(existing) {
+		m.probeBackoff[portName] = until
+	}
 	m.mu.Unlock()
+}
+
+func (m *Manager) hasActiveUSBDeviceLocked(usbKey string) bool {
+	if usbKey == "" {
+		return false
+	}
+	for _, mb := range m.bridges {
+		if mb.usbDeviceKey == usbKey {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) scanOnce(ctx context.Context) {
@@ -543,21 +563,33 @@ func (m *Manager) scanOnce(ctx context.Context) {
 	m.mu.Unlock()
 
 	for _, portName := range candidates {
+		usbKey := ""
+		if m.usbDeviceKeyFn != nil {
+			usbKey = m.usbDeviceKeyFn(portName)
+		}
+
 		m.mu.Lock()
 		_, connected := m.bridges[portName]
 		_, inFlight := m.probing[portName]
 		backoffUntil, hasBackoff := m.probeBackoff[portName]
-		if connected || inFlight || (hasBackoff && now.Before(backoffUntil)) {
+		usbBusy := usbKey != "" && (m.hasActiveUSBDeviceLocked(usbKey) || func() bool { _, ok := m.probingUSBKeys[usbKey]; return ok }())
+		if connected || inFlight || usbBusy || (hasBackoff && now.Before(backoffUntil)) {
 			m.mu.Unlock()
 			continue
 		}
 		m.probing[portName] = struct{}{}
+		if usbKey != "" {
+			m.probingUSBKeys[usbKey] = struct{}{}
+		}
 		m.mu.Unlock()
 
-		go func(p string) {
+		go func(p, key string) {
 			defer func() {
 				m.mu.Lock()
 				delete(m.probing, p)
+				if key != "" {
+					delete(m.probingUSBKeys, key)
+				}
 				m.mu.Unlock()
 			}()
 			kind := serialmux.PortKindUnknown
@@ -565,7 +597,7 @@ func (m *Manager) scanOnce(ctx context.Context) {
 				kind = m.classifyPortFn(p)
 			}
 			m.probeAndAttachPort(ctx, p, kind)
-		}(portName)
+		}(portName, usbKey)
 	}
 }
 
@@ -593,7 +625,10 @@ func (m *Manager) probeAndAttachPort(ctx context.Context, portName string, kind 
 		}
 	case serialmux.PortKindModemUSB:
 		if err := openAndAttach(true); err != nil {
-			m.setProbeBackoff(portName, 30*time.Second)
+			// Composite USB modems expose non-AT Diag/NMEA/Modem ports alongside the active AT port.
+			// Back off for 5m (cleared immediately on USB replug, bridge disconnect, or manual Rescan)
+			// so we do not repeatedly poke sibling interfaces on the same USB device.
+			m.setProbeBackoff(portName, 5*time.Minute)
 		}
 	default:
 		if err := openAndAttach(false); err == nil {
@@ -603,7 +638,7 @@ func (m *Manager) probeAndAttachPort(ctx context.Context, portName string, kind 
 			return
 		}
 		if err := openAndAttach(true); err != nil {
-			m.setProbeBackoff(portName, 30*time.Second)
+			m.setProbeBackoff(portName, 2*time.Minute)
 		}
 	}
 }
@@ -662,16 +697,22 @@ func (m *Manager) attachConnectedBridge(ctx context.Context, portName string, br
 		}
 	}
 
+	usbKey := ""
+	if m.usbDeviceKeyFn != nil {
+		usbKey = m.usbDeviceKeyFn(portName)
+	}
+
 	mb := &managedBridge{
-		portName: portName,
-		bridge:   bridge,
-		slots:    slots,
+		portName:     portName,
+		usbDeviceKey: usbKey,
+		bridge:       bridge,
+		slots:        slots,
 	}
 
 	m.mu.Lock()
 	for existingPort, existingMB := range m.bridges {
 		if existingPort != portName && strings.EqualFold(existingMB.bridge.Info().BridgeID, info.BridgeID) {
-			m.probeBackoff[portName] = time.Now().Add(60 * time.Second)
+			m.probeBackoff[portName] = time.Now().Add(10 * time.Minute)
 			m.mu.Unlock()
 			_ = bridge.Close()
 			log.Printf("skipping duplicate %s on port=%s (bridgeId=%s already active on %s)", modeLabel, portName, info.BridgeID, existingPort)
@@ -718,6 +759,8 @@ func (m *Manager) attachConnectedBridge(ctx context.Context, portName string, br
 		if m.bridges[portName] == mb {
 			delete(m.bridges, portName)
 		}
+		// Clear sibling-port backoffs on disconnect so failover or re-enumeration attaches immediately.
+		clear(m.probeBackoff)
 		m.mu.Unlock()
 		log.Printf("%s disconnected port=%s bridgeId=%s", modeLabel, portName, info.BridgeID)
 	}()

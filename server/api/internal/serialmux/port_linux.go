@@ -14,39 +14,51 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// classifyLinuxTTY checks sysfs for known supported USB VIDs (Espressif bridge or
-// direct USB cellular modems such as ML307R/ML307A).
-// If sysfs is unavailable inside an isolated container, it returns (PortKindUnknown, false, false)
+type linuxTTYMeta struct {
+	kind         PortKind
+	skipNonAT    bool
+	sysfsPresent bool
+	usbDeviceKey string
+}
+
+// inspectLinuxTTY checks sysfs for known supported USB VIDs/PIDs, interface numbers,
+// and parent physical USB device paths.
+// If sysfs is unavailable inside an isolated container, sysfsPresent is false
 // so explicit container --device passthrough nodes still work.
-func classifyLinuxTTY(devPath string) (kind PortKind, skipNonAT bool, sysfsPresent bool) {
+func inspectLinuxTTY(devPath string) linuxTTYMeta {
 	base := filepath.Base(devPath)
 	sysDev := filepath.Join("/sys/class/tty", base, "device")
 	realDev, err := filepath.EvalSymlinks(sysDev)
 	if err != nil {
-		return PortKindUnknown, false, false
+		return linuxTTYMeta{}
 	}
-	if ifaceDesc, iErr := os.ReadFile(filepath.Join(realDev, "interface")); iErr == nil {
-		if isNonATInterfaceDesc(string(ifaceDesc)) {
-			skipNonAT = true
+
+	meta := linuxTTYMeta{sysfsPresent: true}
+	var vid, pid, ifaceNum string
+
+	cur := realDev
+	for depth := 0; depth < 5; depth++ {
+		if ifaceNum == "" {
+			if rawIf, iErr := os.ReadFile(filepath.Join(cur, "bInterfaceNumber")); iErr == nil {
+				ifaceNum = strings.TrimSpace(string(rawIf))
+			}
 		}
-	}
-	if uevent, uErr := os.ReadFile(filepath.Join(realDev, "uevent")); uErr == nil {
-		for _, line := range strings.Split(string(uevent), "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(strings.ToUpper(line), "PRODUCT=") {
-				parts := strings.SplitN(line[len("PRODUCT="):], "/", 2)
-				if len(parts) > 0 {
-					if k := classifyUSBVendorID(parts[0]); k != PortKindUnknown {
-						return k, skipNonAT, true
-					}
+		if !meta.skipNonAT {
+			if ifaceDesc, dErr := os.ReadFile(filepath.Join(cur, "interface")); dErr == nil {
+				if isNonATInterfaceDesc(string(ifaceDesc)) {
+					meta.skipNonAT = true
 				}
 			}
 		}
-	}
-	cur := realDev
-	for depth := 0; depth < 4; depth++ {
-		if rawVID, rErr := os.ReadFile(filepath.Join(cur, "idVendor")); rErr == nil {
-			return classifyUSBVendorID(string(rawVID)), skipNonAT, true
+		if vid == "" {
+			if rawVID, vErr := os.ReadFile(filepath.Join(cur, "idVendor")); vErr == nil {
+				vid = strings.TrimSpace(string(rawVID))
+				if rawPID, pErr := os.ReadFile(filepath.Join(cur, "idProduct")); pErr == nil {
+					pid = strings.TrimSpace(string(rawPID))
+				}
+				meta.usbDeviceKey = cur
+				break
+			}
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur || parent == "/" {
@@ -54,12 +66,35 @@ func classifyLinuxTTY(devPath string) (kind PortKind, skipNonAT bool, sysfsPrese
 		}
 		cur = parent
 	}
-	return PortKindUnknown, skipNonAT, true
+
+	if vid == "" {
+		if uevent, uErr := os.ReadFile(filepath.Join(realDev, "uevent")); uErr == nil {
+			for _, line := range strings.Split(string(uevent), "\n") {
+				line = strings.TrimSpace(line)
+				if strings.HasPrefix(strings.ToUpper(line), "PRODUCT=") {
+					parts := strings.Split(line[len("PRODUCT="):], "/")
+					if len(parts) >= 2 {
+						vid = parts[0]
+						pid = parts[1]
+					}
+				}
+			}
+		}
+	}
+
+	meta.kind = classifyUSBVendorID(vid)
+	if meta.kind == PortKindModemUSB && isNonATUSBInterface(vid, pid, ifaceNum) {
+		meta.skipNonAT = true
+	}
+	return meta
 }
 
 func classifySystemPort(name string) PortKind {
-	kind, _, _ := classifyLinuxTTY(name)
-	return kind
+	return inspectLinuxTTY(name).kind
+}
+
+func systemPortUSBDeviceKey(name string) string {
+	return inspectLinuxTTY(name).usbDeviceKey
 }
 
 func listSystemPorts() ([]string, error) {
@@ -73,8 +108,8 @@ func listSystemPorts() ([]string, error) {
 				continue
 			}
 			seen[m] = struct{}{}
-			kind, skipNonAT, hasSysfs := classifyLinuxTTY(m)
-			if hasSysfs && (kind == PortKindUnknown || (kind == PortKindModemUSB && skipNonAT)) {
+			meta := inspectLinuxTTY(m)
+			if meta.sysfsPresent && (meta.kind == PortKindUnknown || (meta.kind == PortKindModemUSB && meta.skipNonAT)) {
 				continue
 			}
 			out = append(out, m)

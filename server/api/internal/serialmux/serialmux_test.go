@@ -551,4 +551,19 @@ func TestClassifyUSBVendorAndInterfaceDesc(t *testing.T) {
 			t.Fatalf("expected AT/modem interface %q NOT to be filtered", desc)
 		}
 	}
+	// Qualcomm 05c6:9025 (CLM920): 00=Diag, 01=NMEA, 04=QMI must be blocked; 02=AT, 03=Modem allowed
+	for _, mi := range []string{"00", "01", "04"} {
+		if !isNonATUSBInterface("05c6", "9025", mi) {
+			t.Fatalf("expected 05c6:9025 interface %s to be blocked", mi)
+		}
+	}
+	for _, mi := range []string{"02", "03"} {
+		if isNonATUSBInterface("05c6", "9025", mi) {
+			t.Fatalf("expected 05c6:9025 interface %s to be allowed", mi)
+		}
+	}
+	// CMIOT 2ecc:3012 (ML307): 00/01=RNDIS, 04=Diag must be blocked; 02/03=AT allowed
+	if !isNonATUSBInterface("2ecc", "3012", "04") || isNonATUSBInterface("2ecc", "3012", "02") {
+		t.Fatalf("unexpected 2ecc:3012 interface filter behavior")
+	}
 }

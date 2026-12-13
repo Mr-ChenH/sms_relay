@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	deviceOnlineTimeout              = 45 * time.Second
+	deviceOnlineTimeout              = 90 * time.Second
 	commandClaimTimeout              = 2 * time.Minute
 	maxKeepaliveNotificationAttempts = 5
 	maxKeepaliveNotificationAge      = 24 * time.Hour

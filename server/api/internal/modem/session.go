@@ -562,7 +562,16 @@ func (s *SlotSession) startWithMode(ctx context.Context, allowPowerPulse bool) b
 	readyMsg := fmt.Sprintf("USB 桥接模组就绪: port=%s slot=%d model=%s", s.bridge.PortName(), s.slotIndex, hwModel)
 	if s.bridge.IsDirect() {
 		hwModel = fmt.Sprintf("%s · %s USB直连", s.modemModel, s.bridge.PortName())
-		displayName = fmt.Sprintf("%s-直连", info.BridgeID)
+		shortID := strings.TrimPrefix(info.BridgeID, "usb-")
+		if len(shortID) > 6 {
+			shortID = shortID[len(shortID)-6:]
+		}
+		modelLabel := strings.TrimSpace(s.modemModel)
+		if modelLabel != "" && !strings.EqualFold(modelLabel, "Cellular Modem") {
+			displayName = fmt.Sprintf("%s-%s", modelLabel, strings.ToUpper(shortID))
+		} else {
+			displayName = fmt.Sprintf("%s-直连", info.BridgeID)
+		}
 		readyMsg = fmt.Sprintf("USB 直连模组就绪: port=%s model=%s", s.bridge.PortName(), hwModel)
 	}
 	s.stateMu.RUnlock()
@@ -799,6 +808,8 @@ func (s *SlotSession) workerLoop(ctx context.Context, doneCh <-chan struct{}) {
 
 		case <-pollTicker.C:
 			if s.IsAPDUExclusive() {
+				// Keep LastSeenAt fresh while VoWiFi/eSIM holds exclusive APDU access so store never falsely marks device offline.
+				s.pushHeartbeat()
 				continue
 			}
 			s.opMu.Lock()
@@ -808,8 +819,8 @@ func (s *SlotSession) workerLoop(ctx context.Context, doneCh <-chan struct{}) {
 				s.stateMu.RLock()
 				streak := s.atFailStreak
 				s.stateMu.RUnlock()
-				if streak >= 2 {
-					s.logWarn("模组硬重启后仍无 AT 响应，标记离线并等待重新上电恢复")
+				if streak >= 3 {
+					s.logWarn("模组连续多次无 AT 响应，标记离线并等待恢复")
 					return
 				}
 				continue
@@ -868,10 +879,10 @@ func (s *SlotSession) probeAndInitWithReasonLocked(ctx context.Context, forceRes
 
 	atOK := false
 	var resetErr error
-	if !forceReset {
-		// Wait up to ~7s passively first so a newly powered ML307R finishes booting naturally
-		// without being interrupted by an unnecessary EN/PWRKEY pulse.
-		atOK = pollAT(8, 700*time.Millisecond)
+	if !forceReset || s.bridge.IsDirect() {
+		// Wait passively first so a newly powered or momentarily busy modem responds naturally
+		// without an unnecessary EN/PWRKEY pulse (and direct USB modems have no EN pin).
+		atOK = pollAT(8, 900*time.Millisecond)
 	}
 	if !atOK && !s.bridge.IsDirect() {
 		// Hardware EN/PWRKEY cycle matching proven ML307 timing (1200ms LOW + 5500ms boot settle)
@@ -892,9 +903,14 @@ func (s *SlotSession) probeAndInitWithReasonLocked(ctx context.Context, forceRes
 	_, _ = s.wire.ExecAT(ctx, "ATE0", 1500*time.Millisecond)
 	_, _ = s.wire.ExecAT(ctx, "AT+CMEE=2", 1500*time.Millisecond)
 
-	modelName := "ML307"
+	modelName := "Cellular Modem"
 	if atiResp, err := s.wire.ExecAT(ctx, "ATI", 2*time.Second); err == nil {
 		modelName = parseATIModel(atiResp)
+	}
+	if modelName == "" || strings.EqualFold(modelName, "Cellular Modem") {
+		if cgmmResp, err := s.wire.ExecAT(ctx, "AT+CGMM", 2*time.Second); err == nil {
+			modelName = parseATIModel(cgmmResp)
+		}
 	}
 	imei := ""
 	if cgsnResp, err := s.wire.ExecAT(ctx, "AT+CGSN=1", 1500*time.Millisecond); err == nil {
@@ -929,9 +945,14 @@ func (s *SlotSession) quickProbeAndInitLocked(ctx context.Context) bool {
 	}
 	_, _ = s.wire.ExecAT(ctx, "ATE0", 1200*time.Millisecond)
 	_, _ = s.wire.ExecAT(ctx, "AT+CMEE=2", 1200*time.Millisecond)
-	modelName := "ML307"
+	modelName := "Cellular Modem"
 	if atiResp, err := s.wire.ExecAT(ctx, "ATI", 2*time.Second); err == nil {
 		modelName = parseATIModel(atiResp)
+	}
+	if modelName == "" || strings.EqualFold(modelName, "Cellular Modem") {
+		if cgmmResp, err := s.wire.ExecAT(ctx, "AT+CGMM", 2*time.Second); err == nil {
+			modelName = parseATIModel(cgmmResp)
+		}
 	}
 	imei := ""
 	if cgsnResp, err := s.wire.ExecAT(ctx, "AT+CGSN=1", 1500*time.Millisecond); err == nil {
@@ -963,13 +984,29 @@ func (s *SlotSession) configureSMSModeLocked(ctx context.Context) {
 }
 
 func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
-	if ping, err := s.wire.ExecAT(ctx, "AT", 900*time.Millisecond); err != nil || !strings.Contains(ping, "OK") {
+	atAlive := false
+	for attempt := 0; attempt < 2; attempt++ {
+		if ping, err := s.wire.ExecAT(ctx, "AT", 2*time.Second); err == nil && strings.Contains(ping, "OK") {
+			atAlive = true
+			break
+		}
+		select {
+		case <-time.After(250 * time.Millisecond):
+		case <-ctx.Done():
+			return false
+		}
+	}
+	if !atAlive {
 		s.stateMu.Lock()
 		s.atFailStreak++
 		streak := s.atFailStreak
 		s.stateMu.Unlock()
-		if streak >= 2 {
-			s.logWarn("模组连续无 AT 响应，触发硬件自愈重启")
+		if streak >= 3 {
+			if s.bridge.IsDirect() {
+				s.logWarn("USB 直连模组连续 3 次无 AT 响应，尝试重新握手恢复")
+			} else {
+				s.logWarn("模组连续无 AT 响应，触发硬件自愈重启")
+			}
 			if !s.probeAndInitLocked(ctx, true) {
 				return false
 			}
