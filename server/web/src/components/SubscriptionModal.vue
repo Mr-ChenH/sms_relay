@@ -40,6 +40,17 @@ const emit = defineEmits<{
 
 const sortedDevices = computed(() => sortDevices(props.devices))
 const dialogDevice = computed(() => props.devices.find((d) => d.id === props.deviceId) ?? null)
+const dialogSupportsDataPing = computed(() => {
+  const dev = dialogDevice.value
+  if (!dev) return false
+  if (dev.capabilities) {
+    if (dev.capabilities.dataPingState === 'unsupported') return false
+    if (dev.capabilities.dataPingState === 'supported') return true
+    return Boolean(dev.capabilities.dataPing)
+  }
+  const upper = (dev.hardwareModel || '').toUpperCase()
+  return !upper || upper.includes('ML307') || upper.includes('ML302') || upper.includes('ML305') || upper.includes('CMIOT')
+})
 const dialogProfiles = computed(() => props.profiles.filter((p) => p.deviceId === props.deviceId))
 const availableProfiles = computed(() =>
   dialogProfiles.value.filter((p) => !props.subscriptions.some((sub) => sub.profileId === p.id))
@@ -95,11 +106,25 @@ const profileSelectOptions = computed<UiSelectOption[]>(() =>
         sub: profile.iccid
       }))
 )
-const subscriptionTypeOptions: UiSelectOption[] = [
-  { value: 'data_keepalive', label: '流量 Ping 保活（极省推荐）' },
+const subscriptionTypeOptions = computed<UiSelectOption[]>(() => [
+  {
+    value: 'data_keepalive',
+    label: dialogSupportsDataPing.value ? '流量 Ping 保活（极省推荐）' : '流量 Ping 保活（当前模组未适配）',
+    disabled: !dialogSupportsDataPing.value
+  },
   { value: 'sms_keepalive', label: '自动短信保活' },
   { value: 'recharge', label: '充值提醒' }
-]
+])
+
+watch(
+  dialogSupportsDataPing,
+  (supported) => {
+    if (!supported && !props.editingId && form.value.type === 'data_keepalive') {
+      form.value.type = 'sms_keepalive'
+    }
+  },
+  { immediate: true }
+)
 const keepaliveDataOptions: UiSelectOption[] = [
   { value: '60KB', label: '稳妥扣费档 (~60 KB)', sub: 'giffgaff 约扣 1p/£0.01' },
   { value: '15KB', label: '轻量探测档 (~15 KB)', sub: '按 1KB 起算运营商' },
@@ -174,6 +199,10 @@ const keepaliveDataOptions: UiSelectOption[] = [
             <label>起算时间</label>
             <input v-model="form.startAt" class="field" type="datetime-local" required />
           </div>
+        </div>
+
+        <div v-if="form.type === 'data_keepalive' && !dialogSupportsDataPing" class="alert warn">
+          当前终端模组（{{ dialogDevice?.hardwareModel || '未知型号' }}）未适配蜂窝流量 Ping 指令，切卡后无法执行保活，请切换为「自动短信保活」或「充值提醒」。
         </div>
 
         <div v-if="form.type === 'recharge'" class="form-section">

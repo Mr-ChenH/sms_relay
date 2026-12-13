@@ -17,9 +17,10 @@ type BridgeSlotStatus struct {
 
 type BridgeStatus struct {
 	Port        string             `json:"port"`
-	BridgeID    string             `json:"bridgeId"`
-	Firmware    string             `json:"firmware"`
-	Slots       int                `json:"slots"`
+	BridgeID            string             `json:"bridgeId"`
+	Firmware            string             `json:"firmware"`
+	IdentityProvisional bool               `json:"identityProvisional,omitempty"`
+	Slots               int                `json:"slots"`
 	ActiveSlots int                `json:"activeSlots"`
 	DeviceIDs   []string           `json:"deviceIds"`
 	SlotStates  []BridgeSlotStatus `json:"slotStates,omitempty"`
@@ -27,17 +28,50 @@ type BridgeStatus struct {
 	UptimeSec   int64              `json:"uptimeSec"`
 }
 
+type CapabilityState string
+
+const (
+	CapabilitySupported   CapabilityState = "supported"
+	CapabilityUnsupported CapabilityState = "unsupported"
+	CapabilityUnknown     CapabilityState = "unknown"
+)
+
+type ModemCapabilities struct {
+	Transport          string          `json:"transport,omitempty"`          // "esp32_bridge" | "direct_usb"
+	Driver             string          `json:"driver,omitempty"`             // "ml307" | "clm920" | "quectel" | "simcom" | "generic"
+	HardwarePower      bool            `json:"hardwarePower"`                // ESP32 EN pin PowerOn/PowerOff
+	HardwareReset      bool            `json:"hardwareReset"`                // ESP32 EN pin hard reset
+	SoftReset          bool            `json:"softReset"`                    // AT soft reset (AT+MREBOOT / AT+CFUN=1,1)
+	SMSReceive         bool            `json:"smsReceive"`                   // verified PDU + CPMS/CNMI ready
+	SMSSend            bool            `json:"smsSend"`                      // verified PDU mode ready
+	SMSStorage         string          `json:"smsStorage,omitempty"`         // active CPMS storage e.g. "ME" | "SM" | "MT"
+	SMSReadyNote       string          `json:"smsReadyNote,omitempty"`       // warning if SMS init partially failed
+	CellularVoice      bool            `json:"cellularVoice"`                // true only when confirmed supported
+	CellularVoiceState CapabilityState `json:"cellularVoiceState,omitempty"` // "supported" | "unsupported" | "unknown"
+	USSD               bool            `json:"ussd"`                         // true only when confirmed supported
+	USSDState          CapabilityState `json:"ussdState,omitempty"`          // "supported" | "unsupported" | "unknown"
+	DataPing           bool            `json:"dataPing"`                     // AT cellular data Ping/keepalive confirmed supported
+	DataPingState      CapabilityState `json:"dataPingState,omitempty"`      // "supported" | "unsupported" | "unknown"
+	SIMAPDU            bool            `json:"simApdu"`                      // runtime-probed AT+CCHO/CCHC/CGLA support
+	SIMAPDUState       CapabilityState `json:"simApduState,omitempty"`       // "supported" | "unsupported" | "unknown"
+	ESIM               bool            `json:"esim"`                         // runtime-probed eUICC ISD-R presence
+	ESIMState          CapabilityState `json:"esimState,omitempty"`          // "supported" | "unsupported" | "unknown"
+	VoWiFi             bool            `json:"vowifi"`                       // hardware SIM APDU prerequisite met (carrier eligibility checked separately)
+	VoWiFiState        CapabilityState `json:"vowifiState,omitempty"`        // "supported" | "unsupported" | "unknown"
+}
+
 type Device struct {
-	ID                         string    `json:"id"`
-	DeviceID                   string    `json:"deviceId"`
-	Name                       string    `json:"name"`
-	Status                     string    `json:"status"`
-	AdminDisabled              bool      `json:"adminDisabled,omitempty"`
-	FirmwareVersion            string    `json:"firmwareVersion"`
-	HardwareModel              string    `json:"hardwareModel"`
-	SerialPort                 string    `json:"serialPort,omitempty"`
-	BridgeID                   string    `json:"bridgeId,omitempty"`
-	Slot                       int       `json:"slot,omitempty"`
+	ID                         string             `json:"id"`
+	DeviceID                   string             `json:"deviceId"`
+	Name                       string             `json:"name"`
+	Status                     string             `json:"status"`
+	AdminDisabled              bool               `json:"adminDisabled,omitempty"`
+	FirmwareVersion            string             `json:"firmwareVersion"`
+	HardwareModel              string             `json:"hardwareModel"`
+	SerialPort                 string             `json:"serialPort,omitempty"`
+	BridgeID                   string             `json:"bridgeId,omitempty"`
+	Slot                       int                `json:"slot,omitempty"`
+	Capabilities               *ModemCapabilities `json:"capabilities,omitempty"`
 	IMEI                       string    `json:"imei,omitempty"`
 	IMSI                       string    `json:"imsi,omitempty"`
 	SMSC                       string    `json:"smsc,omitempty"`
@@ -409,6 +443,7 @@ type TerminalRegisterRequest struct {
 	SerialPort      string
 	BridgeID        string
 	Slot            int
+	Capabilities    *ModemCapabilities
 }
 
 type TerminalHeartbeatRequest struct {
@@ -418,6 +453,7 @@ type TerminalHeartbeatRequest struct {
 	SerialPort                 string
 	BridgeID                   string
 	Slot                       int
+	Capabilities               *ModemCapabilities
 	IMEI                       string
 	IMSI                       string
 	SMSC                       string

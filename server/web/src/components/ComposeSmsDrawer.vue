@@ -25,6 +25,12 @@ const emit = defineEmits<{
 const sortedDevices = computed(() => sortDevices(props.devices))
 const deviceOptions = computed(() => toDeviceSelectOptions(props.devices))
 const selectedDevice = computed(() => props.devices.find((device) => device.id === sendForm.value.deviceId))
+const cellularSmsNotReady = computed(() =>
+  Boolean(selectedDevice.value?.status === 'online' && selectedDevice.value?.capabilities && !selectedDevice.value.capabilities.smsSend)
+)
+const vowifiSmsAvailable = computed(() =>
+  Boolean(selectedDevice.value?.vowifiStatus && ['registered', 'connected', 'active'].includes(selectedDevice.value.vowifiStatus.toLowerCase()))
+)
 const smsEstimate = computed(() => estimateSmsSegments(sendForm.value.body))
 const normalizedPhone = computed(() => sendForm.value.phone.trim())
 const canSubmit = computed(() =>
@@ -38,6 +44,7 @@ const resultStatusLabel = computed(() => {
     claimed: '正在通过串口发送',
     running: '正在发送',
     succeeded: '发送成功',
+    submitted_unconfirmed: '已提交未确认（请勿立即重发）',
     failed: '发送失败',
     timed_out: '发送超时'
   }
@@ -114,6 +121,15 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown))
               <span>本机 {{ selectedDevice.phoneNumber || '未设号码' }}</span>
               <span>SMSC {{ selectedDevice.smsc || '自动按 IMSI 兜底' }}</span>
             </div>
+            <div v-if="cellularSmsNotReady" class="compose-slot-meta" style="color: var(--warn-text, #b45309); margin-top: 6px;">
+              <span>
+                {{
+                  vowifiSmsAvailable
+                    ? '蜂窝短信 PDU 模式未就绪，但当前 VoWiFi/IMS 已连接，发送将优先走 IMS 通道。'
+                    : `蜂窝短信未就绪（${selectedDevice.capabilities?.smsReadyNote || 'AT+CMGF=0 初始化失败'}），蜂窝提交会被安全拦截。`
+                }}
+              </span>
+            </div>
           </div>
 
           <div class="send-field-group">
@@ -180,7 +196,15 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown))
                 <div class="send-history-top">
                   <b class="mono">{{ cmd.payload?.phone || '-' }}</b>
                   <span :class="['status', statusClass(cmd.status)]">
-                    {{ cmd.status === 'succeeded' ? '发送成功' : cmd.status === 'failed' ? '发送失败' : '排队/发送中' }}
+                    {{
+                      cmd.status === 'succeeded'
+                        ? '发送成功'
+                        : cmd.status === 'submitted_unconfirmed'
+                          ? '已提交未确认'
+                          : cmd.status === 'failed'
+                            ? '发送失败'
+                            : '排队/发送中'
+                    }}
                   </span>
                 </div>
                 <p class="truncate">{{ cmd.payload?.body || '-' }}</p>

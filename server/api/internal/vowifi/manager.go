@@ -6,13 +6,18 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	ims "github.com/damonto/ims-go"
+	imssip "github.com/damonto/ims-go/ims/sip"
+	imssms "github.com/damonto/ims-go/ims/sms"
 	imsvoice "github.com/damonto/ims-go/ims/voice"
 	swutunnel "github.com/damonto/ims-go/swu/tunnel"
 	"github.com/damonto/ims-go/wfcsetup"
@@ -767,6 +772,103 @@ func (m *Manager) handleIncomingIMSSMS(dev model.Device, msg ims.SMS) {
 	}
 }
 
+type imsSMSSendError struct {
+	allowFallback bool
+	unconfirmed   bool
+	err           error
+}
+
+func (e *imsSMSSendError) Error() string {
+	return e.err.Error()
+}
+
+func (e *imsSMSSendError) Unwrap() error {
+	return e.err
+}
+
+func (e *imsSMSSendError) AllowSMSChannelFallback() bool {
+	return e.allowFallback
+}
+
+func (e *imsSMSSendError) IsSMSOutcomeUnconfirmed() bool {
+	return e.unconfirmed
+}
+
+func isAmbiguousIMSTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, token := range []string{
+		"timeout",
+		"timed out",
+		"deadline",
+		"eof",
+		"connection reset",
+		"broken pipe",
+		"use of closed network connection",
+		"forcibly closed",
+	} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+var exactPreSubmitIMSErrors = map[string]struct{}{
+	"not registered":                                      {},
+	"no active registration":                              {},
+	"endpoint is closed":                                  {},
+	"sending sms: endpoint is closed":                     {},
+	"mobile originated transfer in progress":              {},
+	"sending sms: mobile originated transfer in progress": {},
+	"no free rp reference":                                {},
+	"sending sms: no free rp reference":                   {},
+	"service center address is empty":                     {},
+	"sending sms: service center address is empty":        {},
+	"no service center configured":                        {},
+	"sending sms: no service center configured":           {},
+}
+
+// isSafePreSubmitIMSError implements a strict fail-closed allowlist of errors that prove
+// an IMS SMS was never transmitted or was explicitly rejected by SIP/RP on a zero-segment
+// submission. It uses typed error checks and normalized exact-string matching only.
+func isSafePreSubmitIMSError(err error) bool {
+	if err == nil || isAmbiguousIMSTransportError(err) {
+		return false
+	}
+	var partialErr *imssms.PartialSubmissionError
+	if errors.As(err, &partialErr) {
+		return false
+	}
+	var sipErr *imssip.ResponseError
+	if errors.As(err, &sipErr) {
+		// SIP 408 Request Timeout and 504 Server Time-out are ambiguous.
+		return sipErr.StatusCode >= 400 && sipErr.StatusCode != 408 && sipErr.StatusCode != 504
+	}
+	var rpErr *imssms.RPError
+	if errors.As(err, &rpErr) {
+		return true
+	}
+	normalized := strings.ToLower(strings.TrimSpace(err.Error()))
+	_, ok := exactPreSubmitIMSErrors[normalized]
+	return ok
+}
+
 func (m *Manager) sendSMSViaIMS(ctx context.Context, terminalDeviceID, phone, body string, preferIMS bool) (string, bool, error) {
 	dev, ok := m.store.FindDevice(terminalDeviceID)
 	if !ok {
@@ -785,34 +887,99 @@ func (m *Manager) sendSMSViaIMS(ctx context.Context, terminalDeviceID, phone, bo
 	defer cancel()
 
 	sub, err := client.SMS().Send(sendCtx, phone, body)
-	if err != nil {
-		return "", true, err
+	if sub.Updates != nil || sub.ID != "" || len(sub.Segments) > 0 {
+		defer sub.Close()
 	}
-	defer sub.Close()
+	return evaluateIMSSMSSubmission(sendCtx, sub, err, 10*time.Second)
+}
 
-	// Wait briefly for SMS-SUBMIT-REPORT acceptance from IMS SMSC
-	waitTimer := time.NewTimer(10 * time.Second)
+func evaluateIMSSMSSubmission(sendCtx context.Context, sub ims.SMSSubmission, sendErr error, waitTimeout time.Duration) (string, bool, error) {
+	if sendErr != nil {
+		var partialErr *imssms.PartialSubmissionError
+		alreadySubmittedAny := errors.As(sendErr, &partialErr) || len(sub.Segments) > 0 || sub.ID != ""
+		if alreadySubmittedAny {
+			return "", true, &imsSMSSendError{
+				allowFallback: false,
+				unconfirmed:   true,
+				err:           fmt.Errorf("IMS 长短信已有分片提交，已禁止自动切换蜂窝通道以避免重复计费: %w", sendErr),
+			}
+		}
+		if isSafePreSubmitIMSError(sendErr) {
+			return "", true, &imsSMSSendError{allowFallback: true, err: sendErr}
+		}
+		// Fail closed on any transport/EOF/reset/unknown error whose delivery outcome cannot be proven.
+		return "", true, &imsSMSSendError{
+			allowFallback: false,
+			unconfirmed:   true,
+			err:           fmt.Errorf("IMS 发信结果未知（传输中断或未确认提交阶段），已禁止自动切换蜂窝通道以避免重复计费: %w", sendErr),
+		}
+	}
+
+	// Wait for SMS-SUBMIT-REPORT confirmation from IMS SMSC, deduplicating per SegmentIndex
+	// so multiple state transitions for the same segment (Accepted -> Delivered -> Completed) never double-count.
+	// Unconfirmed submissions (SMSSubmitUnknown, receipt timeout, or channel close before all segments
+	// are accepted) MUST return a non-fallback error instead of reporting success.
+	waitTimer := time.NewTimer(waitTimeout)
 	defer waitTimer.Stop()
-	accepted := 0
+	totalSegments := max(1, sub.SegmentCount)
+	acceptedSegments := make(map[int]struct{}, totalSegments)
 	for {
 		select {
 		case upd, ok := <-sub.Updates:
 			if !ok {
-				return fmt.Sprintf("短信已通过 Wi-Fi Calling (IMS) 提交 (%d 段)", max(1, sub.SegmentCount)), true, nil
+				if len(acceptedSegments) >= totalSegments {
+					return fmt.Sprintf("短信已通过 Wi-Fi Calling (IMS) 发送成功 (%d/%d 段)", len(acceptedSegments), totalSegments), true, nil
+				}
+				return "", true, &imsSMSSendError{
+					allowFallback: false,
+					unconfirmed:   true,
+					err:           fmt.Errorf("IMS 短信已提交但未收到全部短信中心确认 (%d/%d 段)，结果未知（已禁止自动重发以避免重复计费）", len(acceptedSegments), totalSegments),
+				}
 			}
 			switch upd.State {
-			case ims.SMSRejectedBySMSC, ims.SMSDeliveryFailed:
-				return "", true, fmt.Errorf("IMS 短信中心拒绝提交 (RP-Cause=%d)", upd.RPCause)
+			case ims.SMSSubmittedToIMS, ims.SMSDeliveryRetrying:
+				// Submitted to IMS or retrying delivery; keep waiting for SMSC acceptance/terminal state.
+				continue
+			case ims.SMSRejectedBySMSC:
+				// Only safe to fall back to cellular for single-segment SMS with zero accepted segments.
+				// Multipart submissions already handed all segments to SIP and may have partial acceptance.
+				canFallback := len(acceptedSegments) == 0 && totalSegments <= 1
+				return "", true, &imsSMSSendError{
+					allowFallback: canFallback,
+					unconfirmed:   !canFallback,
+					err:           fmt.Errorf("IMS 短信中心拒绝提交 (RP-Cause=%d)", upd.RPCause),
+				}
+			case ims.SMSDeliveryFailed:
+				// Delivery failed after submission; forbid blind cellular re-send to prevent duplicate billing.
+				return "", true, &imsSMSSendError{
+					allowFallback: false,
+					err:           fmt.Errorf("IMS 短信投递失败 (RP-Cause=%d)，已禁止自动切换蜂窝通道以避免重复计费", upd.RPCause),
+				}
+			case ims.SMSSubmitUnknown, ims.SMSSubmissionStateUnknown, ims.SMSDeliveryUnknown:
+				return "", true, &imsSMSSendError{
+					allowFallback: false,
+					unconfirmed:   true,
+					err:           fmt.Errorf("IMS 短信提交结果未知 (%s)，已禁止自动切换蜂窝通道以避免重复计费", upd.State.String()),
+				}
 			case ims.SMSAcceptedBySMSC, ims.SMSDelivered, ims.SMSDeliveryCompleted:
-				accepted++
-				if accepted >= max(1, sub.SegmentCount) {
-					return fmt.Sprintf("短信已通过 Wi-Fi Calling (IMS) 发送成功 (%d/%d 段)", accepted, max(1, sub.SegmentCount)), true, nil
+				acceptedSegments[upd.SegmentIndex] = struct{}{}
+				if len(acceptedSegments) >= totalSegments {
+					return fmt.Sprintf("短信已通过 Wi-Fi Calling (IMS) 发送成功 (%d/%d 段)", len(acceptedSegments), totalSegments), true, nil
 				}
 			}
 		case <-waitTimer.C:
-			return fmt.Sprintf("短信已通过 Wi-Fi Calling (IMS) 提交至运营商 (%d 段)", max(1, sub.SegmentCount)), true, nil
+			return "", true, &imsSMSSendError{
+				allowFallback: false,
+				unconfirmed:   true,
+				err:           fmt.Errorf("IMS 短信已提交但等待短信中心确认超时 (%d/%d 段)，结果未知（已禁止自动重发以避免重复计费）", len(acceptedSegments), totalSegments),
+			}
 		case <-sendCtx.Done():
-			return "", true, sendCtx.Err()
+			// Ambiguous timeout after SIP SUBMIT was already sent: forbid automatic cellular re-send.
+			return "", true, &imsSMSSendError{
+				allowFallback: false,
+				unconfirmed:   true,
+				err:           fmt.Errorf("IMS 发信确认超时，结果未知（已禁止自动切换蜂窝通道以避免重复计费）: %w", sendCtx.Err()),
+			}
 		}
 	}
 }

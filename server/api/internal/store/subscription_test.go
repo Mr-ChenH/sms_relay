@@ -171,6 +171,157 @@ func TestDataKeepaliveRunSwitchesPingsAndRestores(t *testing.T) {
 	}
 }
 
+// TestDataKeepaliveBlockedBeforeESIMSwitchWhenDataPingUnsupported reproduces Round-2 P2 #4:
+// Modems with DataPing=false (e.g. CLM920) MUST reject data_keepalive at subscription create/update
+// AND fail immediately before queueing any esim_enable_profile switch command.
+func TestDataKeepaliveBlockedBeforeESIMSwitchWhenDataPingUnsupported(t *testing.T) {
+	s := &Store{
+		devices: []model.Device{{
+			ID:            "dev-clm",
+			Name:          "CLM920_NC3-011338",
+			HardwareModel: "CLM920_NC3 · /dev/ttyUSB5 USB直连",
+			ICCID:         "89440000000000000001",
+			Capabilities: &model.ModemCapabilities{
+				Driver:        "clm920",
+				DataPing:      false,
+				DataPingState: model.CapabilityUnsupported,
+			},
+		}},
+		esimProfiles:   []model.EsimProfile{{ID: "profile-target", DeviceID: "dev-clm", ICCID: "89440000000000000002", Available: true}},
+		appriseTargets: []model.AppriseTarget{{ID: "target-1", Enabled: true}},
+	}
+
+	// 1. Creating data_keepalive subscription must be rejected with ErrValidation
+	if _, err := s.CreateEsimSubscription(model.CreateEsimSubscriptionRequest{
+		ProfileID: "profile-target", Enabled: true, Type: "data_keepalive", IntervalDays: 165,
+		StartAt: time.Now(), KeepaliveNumber: "1.1.1.1", KeepaliveMessage: "60KB", TargetIDs: []string{"target-1"},
+	}); err == nil {
+		t.Fatalf("expected CreateEsimSubscription(data_keepalive) to fail on unsupported modem")
+	}
+
+	// 2. Updating an existing sms_keepalive subscription to data_keepalive must also be rejected
+	sub, err := s.CreateEsimSubscription(model.CreateEsimSubscriptionRequest{
+		ProfileID: "profile-target", Enabled: true, Type: "sms_keepalive", IntervalDays: 90,
+		StartAt: time.Now(), KeepaliveNumber: "+447700900123", KeepaliveMessage: "keepalive", TargetIDs: []string{"target-1"},
+	})
+	if err != nil {
+		t.Fatalf("CreateEsimSubscription(sms_keepalive) unexpected error: %v", err)
+	}
+	if _, err := s.UpdateEsimSubscription(sub.ID, model.UpdateEsimSubscriptionRequest{
+		Enabled: true, Type: "data_keepalive", IntervalDays: 165,
+		StartAt: time.Now(), KeepaliveNumber: "1.1.1.1", KeepaliveMessage: "60KB", TargetIDs: []string{"target-1"},
+	}); err == nil {
+		t.Fatalf("expected UpdateEsimSubscription(data_keepalive) to fail on unsupported modem")
+	}
+
+	// 3. StartKeepaliveRun for a pre-existing data_keepalive subscription must fail BEFORE switching eSIM
+	legacySub := model.EsimSubscription{
+		ID: "sub-legacy-data", ProfileID: "profile-target", DeviceID: "dev-clm",
+		ICCID: "89440000000000000002", Type: "data_keepalive",
+		KeepaliveNumber: "1.1.1.1", KeepaliveMessage: "60KB", TargetIDs: []string{"target-1"},
+	}
+	run, err := s.StartKeepaliveRun(legacySub)
+	if err != nil {
+		t.Fatalf("StartKeepaliveRun unexpected error: %v", err)
+	}
+	if run.Stage != "failed" || run.Error == "" {
+		t.Fatalf("expected StartKeepaliveRun to fail immediately on DataPing=false, got stage=%q err=%q", run.Stage, run.Error)
+	}
+	completed := s.AdvanceKeepaliveRuns()
+	if len(completed) != 1 || completed[0].Stage != "failed" {
+		t.Fatalf("expected failed run notification, got %+v", completed)
+	}
+	if len(s.commands) != 0 {
+		t.Fatalf("expected ZERO commands (no esim_enable_profile) queued on DataPing=false, got %+v", s.commands)
+	}
+
+	// 4. Even if a pending data_keepalive run existed in DB before capability change, AdvanceKeepaliveRuns must fail pre-switch
+	s.keepaliveRuns = append(s.keepaliveRuns, model.EsimKeepaliveRun{
+		ID: "keepalive-preexisting", SubscriptionID: "sub-legacy-2", KeepaliveType: "data_keepalive",
+		DeviceID: "dev-clm", TargetProfileID: "profile-target", TargetICCID: "89440000000000000002",
+		OriginalICCID: "89440000000000000001", Stage: "pending", CreatedAt: time.Now(), UpdatedAt: time.Now(),
+	})
+	s.AdvanceKeepaliveRuns()
+	lastRun := s.keepaliveRuns[len(s.keepaliveRuns)-1]
+	if lastRun.Stage != "failed" || len(s.commands) != 0 {
+		t.Fatalf("expected pending data_keepalive run to fail pre-switch with 0 commands, got stage=%q cmds=%d", lastRun.Stage, len(s.commands))
+	}
+}
+
+// TestPauseLegacyDataKeepaliveOnUnsupportedModemAndStaleTargets reproduces Round-3 P2 #1:
+// After swapping to a modem that does not support DataPing (or deleting old notification targets),
+// the user MUST still be able to pause or delete the existing data_keepalive subscription,
+// while re-enabling it on the unsupported modem remains blocked.
+func TestPauseLegacyDataKeepaliveOnUnsupportedModemAndStaleTargets(t *testing.T) {
+	s := &Store{
+		devices: []model.Device{{
+			ID:            "dev-clm",
+			Name:          "CLM920_NC3-011338",
+			Status:        "offline",
+			HardwareModel: "CLM920_NC3 · /dev/ttyUSB5 USB直连",
+			ICCID:         "89440000000000000001",
+			Capabilities: &model.ModemCapabilities{
+				Driver:        "clm920",
+				DataPing:      false,
+				DataPingState: model.CapabilityUnsupported,
+			},
+		}},
+		esimProfiles:   []model.EsimProfile{{ID: "profile-target", DeviceID: "dev-clm", ICCID: "89440000000000000002", Available: true}},
+		appriseTargets: []model.AppriseTarget{{ID: "target-unrelated", Enabled: true}},
+		esimSubscriptions: []model.EsimSubscription{{
+			ID:               "sub-legacy-1",
+			ProfileID:        "profile-target",
+			ProfileName:      "giffgaff",
+			ICCID:            "89440000000000000002",
+			DeviceID:         "dev-clm",
+			Enabled:          true,
+			Type:             "data_keepalive",
+			IntervalDays:     165,
+			StartAt:          time.Now(),
+			KeepaliveNumber:  "1.1.1.1",
+			KeepaliveMessage: "60KB",
+			TargetIDs:        []string{"deleted-target-id"},
+			Status:           "scheduled",
+		}},
+	}
+
+	// Pausing must succeed without expanding targetIds to unrelated channels
+	paused, err := s.UpdateEsimSubscription("sub-legacy-1", model.UpdateEsimSubscriptionRequest{
+		Enabled:          false,
+		Type:             "data_keepalive",
+		IntervalDays:     165,
+		StartAt:          time.Now(),
+		KeepaliveNumber:  "1.1.1.1",
+		KeepaliveMessage: "60KB",
+		TargetIDs:        []string{},
+	})
+	if err != nil {
+		t.Fatalf("pausing legacy data_keepalive subscription MUST succeed, got error: %v", err)
+	}
+	if paused.Enabled || paused.Status != "disabled" || len(paused.TargetIDs) != 0 {
+		t.Fatalf("expected paused subscription with empty targetIds, got enabled=%v status=%q targets=%v", paused.Enabled, paused.Status, paused.TargetIDs)
+	}
+
+	// Re-enabling data_keepalive on the unsupported modem must still be rejected
+	s.appriseTargets = []model.AppriseTarget{{ID: "target-valid", Enabled: true}}
+	if _, err := s.UpdateEsimSubscription("sub-legacy-1", model.UpdateEsimSubscriptionRequest{
+		Enabled:          true,
+		Type:             "data_keepalive",
+		IntervalDays:     165,
+		StartAt:          time.Now(),
+		KeepaliveNumber:  "1.1.1.1",
+		KeepaliveMessage: "60KB",
+		TargetIDs:        []string{"target-valid"},
+	}); err == nil {
+		t.Fatalf("re-enabling data_keepalive on unsupported modem MUST be rejected")
+	}
+
+	// Deleting legacy subscription must also succeed
+	if err := s.DeleteEsimSubscription("sub-legacy-1"); err != nil {
+		t.Fatalf("DeleteEsimSubscription failed: %v", err)
+	}
+}
+
 func newKeepaliveTestStore(iccid string) *Store {
 	return &Store{devices: []model.Device{{ID: "dev-1", Name: "terminal", ICCID: iccid}}}
 }

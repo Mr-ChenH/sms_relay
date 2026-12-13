@@ -15,6 +15,81 @@ import (
 
 const ISDRAID = "A0000005591010FFFFFFFF8900000100"
 
+var (
+	// ErrAPDUUnsupported indicates the modem firmware explicitly rejected AT+CCHO/CCHC/CGLA test commands
+	// (distinct from transient AT timeouts, USB disconnects, or SIM-busy states).
+	ErrAPDUUnsupported = errors.New("modem does not support SIM APDU AT commands")
+	// ErrEUICCNotPresent indicates the modem supports SIM APDU, SIM is ready, and ISD-R selection was explicitly rejected.
+	ErrEUICCNotPresent = errors.New("active SIM card does not expose eUICC ISD-R")
+)
+
+// parseCMEErrorDetail extracts the numeric code or textual detail from a "+CME ERROR:" line.
+func parseCMEErrorDetail(line string) (code int, hasCode bool, text string, ok bool) {
+	upper := strings.ToUpper(strings.TrimSpace(line))
+	const prefix = "+CME ERROR:"
+	idx := strings.Index(upper, prefix)
+	if idx < 0 {
+		return 0, false, "", false
+	}
+	rest := strings.TrimSpace(upper[idx+len(prefix):])
+	if rest == "" {
+		return 0, false, "", true
+	}
+	if n, err := strconv.Atoi(rest); err == nil {
+		return n, true, rest, true
+	}
+	return 0, false, rest, true
+}
+
+// isExplicitATUnsupportedResponse uses a strict allowlist to identify responses that
+// definitively prove an AT command is unsupported by firmware:
+//   - "+CME ERROR: 4" (3GPP TS 27.007: operation not supported)
+//   - "+CME ERROR: operation not supported" / "not supported"
+//   - A bare V.250 "ERROR" line with no "+CME ERROR:" / "+CMS ERROR:" context
+//
+// Generic or transient CME errors such as "+CME ERROR: 3" (operation not allowed),
+// "+CME ERROR: 10..15" (SIM state), "+CME ERROR: 30" (no network service), or
+// "+CME ERROR: unknown" return false so callers treat capability as unknown rather than unsupported.
+func isExplicitATUnsupportedResponse(resp string) bool {
+	if strings.TrimSpace(resp) == "" {
+		return false
+	}
+	hasCMEOrCMS := false
+	hasBareError := false
+	for _, rawLine := range strings.Split(strings.ReplaceAll(resp, "\r", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		upper := strings.ToUpper(line)
+		if code, hasCode, text, isCME := parseCMEErrorDetail(upper); isCME {
+			hasCMEOrCMS = true
+			if hasCode {
+				// Only 3GPP TS 27.007 CME error 4 means "operation not supported".
+				if code == 4 {
+					return true
+				}
+				continue
+			}
+			if text == "OPERATION NOT SUPPORTED" || text == "NOT SUPPORTED" || text == "COMMAND NOT SUPPORTED" {
+				return true
+			}
+			continue
+		}
+		if strings.Contains(upper, "+CMS ERROR:") {
+			hasCMEOrCMS = true
+			continue
+		}
+		if upper == "ERROR" {
+			hasBareError = true
+		}
+	}
+	if hasCMEOrCMS {
+		return false
+	}
+	return hasBareError
+}
+
 // ModemAT abstracts serialized AT command execution on a single modem slot.
 type ModemAT interface {
 	ExecAT(ctx context.Context, cmd string, timeout time.Duration) (string, error)
@@ -63,7 +138,10 @@ func (c *Client) Probe(ctx context.Context) error {
 			return fmt.Errorf("%s failed: %w", cmd, err)
 		}
 		if !strings.Contains(resp, "OK") {
-			return fmt.Errorf("modem rejected %s: %s", cmd, CompactAT(resp))
+			if isExplicitATUnsupportedResponse(resp) {
+				return fmt.Errorf("%w (%s: %s)", ErrAPDUUnsupported, cmd, CompactAT(resp))
+			}
+			return fmt.Errorf("modem temporarily rejected %s: %s", cmd, CompactAT(resp))
 		}
 	}
 	return nil
@@ -397,9 +475,11 @@ func CLAForChannel(ch int, baseCLA byte) byte {
 
 func (c *Client) openChannel(ctx context.Context, aid string) (int, error) {
 	var lastResp string
+	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		resp, err := c.at.ExecAT(ctx, fmt.Sprintf(`AT+CCHO="%s"`, aid), 10*time.Second)
 		lastResp = resp
+		lastErr = err
 		if err == nil {
 			if ch, ok := ParseChannelResponse(resp); ok {
 				return ch, nil
@@ -413,6 +493,12 @@ func (c *Client) openChannel(ctx context.Context, aid string) (int, error) {
 				_, _ = c.at.ExecAT(ctx, fmt.Sprintf("AT+CCHC=%d", id), 2*time.Second)
 			}
 		}
+	}
+	if lastErr != nil {
+		return 0, fmt.Errorf("打开 eUICC 通道超时或通信异常: %w", lastErr)
+	}
+	if aid == ISDRAID && isExplicitATUnsupportedResponse(lastResp) {
+		return 0, fmt.Errorf("%w: %s", ErrEUICCNotPresent, CompactAT(lastResp))
 	}
 	return 0, fmt.Errorf("打开 eUICC 通道失败: %s", CompactAT(lastResp))
 }

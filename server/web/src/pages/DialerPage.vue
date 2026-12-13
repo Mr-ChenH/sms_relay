@@ -97,7 +97,22 @@ const safeActionUrl = computed(() => {
     return ''
   }
 })
-const isML307R = computed(() => (currentDevice.value?.hardwareModel || '').toUpperCase().includes('ML307R'))
+const cellularVoiceState = computed<'supported' | 'unsupported' | 'unknown'>(() => {
+  const dev = currentDevice.value
+  if (!dev) return 'unknown'
+  if (dev.capabilities?.cellularVoiceState) {
+    return dev.capabilities.cellularVoiceState
+  }
+  if (dev.capabilities) {
+    return dev.capabilities.cellularVoice ? 'supported' : 'unsupported'
+  }
+  const upper = (dev.hardwareModel || '').toUpperCase()
+  if (upper.includes('ML307R') && !upper.includes('ML307R-DL')) return 'unsupported'
+  if (upper.includes('ML307R-DL') || upper.includes('ML307A') || upper.includes('ML307B')) return 'supported'
+  return 'unknown'
+})
+const isDataOnlyCellularModem = computed(() => cellularVoiceState.value === 'unsupported')
+const isCellularVoiceUnknown = computed(() => cellularVoiceState.value === 'unknown')
 
 function openWebsheetAction() {
   const url = safeActionUrl.value
@@ -486,8 +501,11 @@ function submitUssd() {
                   蜂窝直拨 (ATD)
                 </button>
               </div>
-              <small v-if="isML307R && !currentState?.active" class="dialer-ml307-hint">
-                当前插槽为 <b>ML307R</b> 数传模组（无蜂窝基站语音硬件），连接右侧 <b>Wi-Fi Calling</b> 后即可正常语音通话。
+              <small v-if="isDataOnlyCellularModem && !currentState?.active" class="dialer-ml307-hint">
+                当前插槽为数传模组（无蜂窝基站语音硬件），连接右侧 <b>Wi-Fi Calling</b> 后即可正常语音通话。
+              </small>
+              <small v-else-if="isCellularVoiceUnknown && !currentState?.active" class="dialer-ml307-hint">
+                当前模组型号的蜂窝语音能力尚未实测确认（不同子版本/固件可能仅支持数据），如蜂窝直拨失败可尝试使用右侧 <b>Wi-Fi Calling</b>。
               </small>
             </div>
 

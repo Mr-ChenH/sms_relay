@@ -1394,10 +1394,21 @@ function editEsimSubscription(sub: EsimSubscription) {
     rechargeAmount: sub.rechargeAmount || '20 CNY',
     keepaliveNumber: sub.keepaliveNumber || '',
     keepaliveMessage: sub.keepaliveMessage || 'CXLL',
-    targetIds: prunedTargetIds.length ? prunedTargetIds : channels.value.filter((target) => target.enabled).map((target) => target.id),
+    targetIds: prunedTargetIds,
     note: sub.note || ''
   }
   showEsimSubscriptionDialog.value = true
+}
+
+function deviceSupportsDataPing(device?: Device | null): boolean {
+  if (!device) return false
+  if (device.capabilities) {
+    if (device.capabilities.dataPingState === 'unsupported') return false
+    if (device.capabilities.dataPingState === 'supported') return true
+    return Boolean(device.capabilities.dataPing)
+  }
+  const upper = (device.hardwareModel || '').toUpperCase()
+  return !upper || upper.includes('ML307') || upper.includes('ML302') || upper.includes('ML305') || upper.includes('CMIOT')
 }
 
 function openSubscriptionForProfile(profile: EsimProfile) {
@@ -1409,16 +1420,18 @@ function openSubscriptionForProfile(profile: EsimProfile) {
   editingEsimSubscriptionId.value = ''
   subscriptionError.value = ''
   subscriptionDialogDeviceId.value = profile.deviceId
+  const targetDevice = devices.value.find((d) => d.id === profile.deviceId) ?? null
   const isGiffgaff = `${profile.provider || ''} ${profile.profileName || ''}`.toLowerCase().includes('giffgaff')
+  const useDataKeepalive = isGiffgaff && deviceSupportsDataPing(targetDevice)
   esimSubscriptionForm.value = {
     profileId: profile.id,
     enabled: true,
-    type: isGiffgaff ? 'data_keepalive' : 'sms_keepalive',
+    type: useDataKeepalive ? 'data_keepalive' : 'sms_keepalive',
     intervalDays: isGiffgaff ? 165 : 90,
     startAt: toLocalDateTimeInput(),
     rechargeAmount: '20 CNY',
-    keepaliveNumber: isGiffgaff ? '1.1.1.1' : '',
-    keepaliveMessage: isGiffgaff ? '60KB' : 'Keepalive ping',
+    keepaliveNumber: useDataKeepalive ? '1.1.1.1' : '',
+    keepaliveMessage: useDataKeepalive ? '60KB' : 'Keepalive ping',
     targetIds: channels.value.filter((target) => target.enabled).map((target) => target.id),
     note: ''
   }
@@ -1468,25 +1481,25 @@ async function saveEsimSubscription() {
 
 async function toggleSubscriptionEnabled(sub: EsimSubscription) {
   togglingEsimSubscriptionId.value = sub.id
+  const nextEnabled = !sub.enabled
   const validTargets = validExistingTargetIds(sub.targetIds)
-  const fallbackTargets = validTargets.length ? validTargets : channels.value.filter((target) => target.enabled).map((target) => target.id)
-  if (!fallbackTargets.length) {
+  if (nextEnabled && !validTargets.length) {
     togglingEsimSubscriptionId.value = ''
-    toastError('该保活计划原通知目标已删除，请先编辑并选择新的通知目标')
+    toastError('该保活计划原通知目标已失效，请先编辑并重新选择通知目标后再启用')
     editEsimSubscription(sub)
     return
   }
   try {
     const updated = await api.put<EsimSubscription>(`/api/admin/esim/subscriptions/${sub.id}`, {
       profileId: sub.profileId,
-      enabled: !sub.enabled,
+      enabled: nextEnabled,
       type: sub.type,
       intervalDays: sub.intervalDays,
       startAt: sub.startAt || sub.nextRunAt,
       rechargeAmount: sub.rechargeAmount,
       keepaliveNumber: sub.keepaliveNumber,
       keepaliveMessage: sub.keepaliveMessage,
-      targetIds: fallbackTargets,
+      targetIds: validTargets,
       note: sub.note
     })
     esimSubscriptions.value = esimSubscriptions.value.map((item) => (item.id === updated.id ? updated : item))

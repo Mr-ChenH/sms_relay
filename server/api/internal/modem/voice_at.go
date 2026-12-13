@@ -47,8 +47,8 @@ func (s *SlotSession) DialCellular(ctx context.Context, number string) error {
 	}
 	if done, ok := hasCompleteATFinalResponse(resp); !done || !ok {
 		summary := extractATErrorSummary(resp)
-		if strings.Contains(strings.ToUpper(s.ModemModel()), "ML307R") {
-			return fmt.Errorf("当前 ML307R 数传模组不支持蜂窝基站语音 (%s)，请切换使用「Wi-Fi Calling」通道拨打", summary)
+		if !s.CurrentDriver().SupportsCellularVoice(s.ModemModel()) {
+			return fmt.Errorf("当前 %s 数传模组不支持蜂窝基站语音 (%s)，请切换使用「Wi-Fi Calling」通道拨打", s.ModemModel(), summary)
 		}
 		return fmt.Errorf("蜂窝拨号被模组拒绝: %s", summary)
 	}

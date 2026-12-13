@@ -26,10 +26,55 @@ func ClassifyPort(name string) PortKind {
 }
 
 // PortUSBDeviceKey returns a canonical identifier for the physical parent USB device
-// of a serial port (e.g. sysfs USB device path on Linux), or "" if unavailable.
+// of a serial port (e.g. sysfs USB device path on Linux, ContainerID/parent on Windows), or "" if unavailable.
 // Multiple composite ttyUSB/COM interfaces belonging to the same physical modem share the same key.
 func PortUSBDeviceKey(name string) string {
 	return systemPortUSBDeviceKey(strings.TrimSpace(name))
+}
+
+// PortUSBSerial returns the physical USB device serial number if it is reliable and unique,
+// or "" if missing or a known generic placeholder (such as "0123456789ABCDEF").
+func PortUSBSerial(name string) string {
+	sn := strings.TrimSpace(systemPortUSBSerial(strings.TrimSpace(name)))
+	if !isReliableUSBSerial(sn) {
+		return ""
+	}
+	return sn
+}
+
+func isReliableUSBSerial(sn string) bool {
+	s := strings.TrimSpace(sn)
+	if len(s) < 8 {
+		return false
+	}
+	lower := strings.ToLower(s)
+	// Reject well-known factory placeholder serials shipped identically across all units of a modem model.
+	for _, bad := range []string{
+		"0123456789abcdef",
+		"1234567890abcdef",
+		"0123456789",
+		"1234567890",
+		"12345678",
+		"200806006809080000", // CMIOT ML307B/ML307R generic factory USB serial
+		"arom0123456789",
+		"default",
+		"unknown",
+		"none",
+	} {
+		if lower == bad || strings.Contains(lower, "0123456789") {
+			return false
+		}
+	}
+	// Reject strings consisting of a single repeated character (e.g. "00000000", "ffffffff").
+	allSame := true
+	first := lower[0]
+	for i := 1; i < len(lower); i++ {
+		if lower[i] != first {
+			allSame = false
+			break
+		}
+	}
+	return !allSame
 }
 
 func classifyUSBVendorID(vid string) PortKind {

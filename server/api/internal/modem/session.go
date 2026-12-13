@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"sort"
 	"strconv"
@@ -95,27 +96,35 @@ type SlotSession struct {
 	lifecycleMu           sync.Mutex
 	done                  chan struct{}
 
-	stateMu           sync.RWMutex
-	modemModel        string
-	imei              string
-	imeiProbed        bool
-	simAbsent         bool
-	iccid             string
-	imsi              string
-	eid               string
-	esimInfo          esim.EUICCInfo
-	operator          string
-	activeProfileHint string
-	csca              string
-	detectedPhone     string
-	lastCLIP          string
-	csq               int
-	rssi              int
-	atFailStreak      int
-	esimSupported     bool
-	onCellularCall    func(CellularCallEvent)
-	imsSMSSender      func(ctx context.Context, deviceID, phone, body string, preferIMS bool) (string, bool, error)
-	onProfileSwitched func(deviceID, iccid string)
+	stateMu            sync.RWMutex
+	modemModel         string
+	driver             ModemDriver
+	imei               string
+	imeiProbed         bool
+	simAbsent          bool
+	iccid              string
+	imsi               string
+	eid                string
+	esimInfo           esim.EUICCInfo
+	operator           string
+	activeProfileHint  string
+	csca               string
+	detectedPhone      string
+	lastCLIP           string
+	csq                int
+	rssi               int
+	atFailStreak       int
+	esimSupported      bool
+	simAPDUState       model.CapabilityState
+	esimState          model.CapabilityState
+	smsSendReady       bool
+	smsRecvReady       bool
+	smsStorage         string
+	smsReadyNote       string
+	onIdentityPromote  func(ss *SlotSession, oldDeviceID, imei string) (string, bool)
+	onCellularCall     func(CellularCallEvent)
+	imsSMSSender       func(ctx context.Context, deviceID, phone, body string, preferIMS bool) (string, bool, error)
+	onProfileSwitched  func(deviceID, iccid string)
 }
 
 type wireEngine struct {
@@ -386,6 +395,8 @@ func NewSlotSession(bridge *serialmux.Bridge, slot *serialmux.SlotPort, slotInde
 		slotIndex:             slotIndex,
 		deviceID:              deviceID,
 		store:                 store,
+		driver:                genericDriver{},
+		modemModel:            "Cellular Modem",
 		concatFirstSeen:       make(map[concatKey]time.Time),
 		ambiguousConcatLogged: make(map[string]struct{}),
 		smsWakeCh:             make(chan struct{}, 1),
@@ -466,7 +477,47 @@ func (s *SlotSession) PowerOnAndStart(runCtx, cmdCtx context.Context) error {
 	return pwrErr
 }
 
-func (s *SlotSession) DeviceID() string { return s.deviceID }
+func (s *SlotSession) DeviceID() string {
+	s.stateMu.RLock()
+	id := s.deviceID
+	s.stateMu.RUnlock()
+	return id
+}
+
+func (s *SlotSession) IsIdentityProvisional() bool {
+	return s.bridge.IsDirect() && s.bridge.Info().IdentityProvisional
+}
+
+func (s *SlotSession) SetIdentityPromoteResolver(fn func(ss *SlotSession, oldDeviceID, imei string) (string, bool)) {
+	s.stateMu.Lock()
+	s.onIdentityPromote = fn
+	s.stateMu.Unlock()
+}
+
+func (s *SlotSession) CurrentDriver() ModemDriver {
+	s.stateMu.RLock()
+	drv := s.driver
+	mdl := s.modemModel
+	s.stateMu.RUnlock()
+	if drv != nil {
+		return drv
+	}
+	return SelectDriver(mdl)
+}
+
+func (s *SlotSession) Capabilities() model.ModemCapabilities {
+	s.stateMu.RLock()
+	drv := s.driver
+	mdl := s.modemModel
+	smsSend := s.smsSendReady
+	smsRecv := s.smsRecvReady
+	smsSt := s.smsStorage
+	smsNote := s.smsReadyNote
+	simAPDUSt := s.simAPDUState
+	esimSt := s.esimState
+	s.stateMu.RUnlock()
+	return BuildModemCapabilities(drv, mdl, s.bridge.IsDirect(), smsSend, smsRecv, smsSt, smsNote, simAPDUSt, esimSt)
+}
 
 func (s *SlotSession) IsActive() bool { return s.active.Load() }
 
@@ -555,8 +606,66 @@ func (s *SlotSession) startWithMode(ctx context.Context, allowPowerPulse bool) b
 	doneCh := make(chan struct{})
 	s.done = doneCh
 	s.lifecycleMu.Unlock()
-	info := s.bridge.Info()
+
+	if s.IsIdentityProvisional() {
+		s.tryPromoteProvisionalIdentity()
+		select {
+		case <-s.bridge.Done():
+			s.Stop()
+			return false
+		default:
+		}
+	}
+
+	if s.IsIdentityProvisional() {
+		log.Printf("modem slot %s connected with provisional identity on %s (IMEI unavailable); deferring persistent device registration until identity is verified", s.DeviceID(), s.bridge.PortName())
+		go s.workerLoop(ctx, doneCh)
+		return true
+	}
+
+	s.registerAndHydrateSession(ctx)
+	go s.workerLoop(ctx, doneCh)
+	return true
+}
+
+func (s *SlotSession) tryPromoteProvisionalIdentity() bool {
+	if !s.IsIdentityProvisional() {
+		return false
+	}
 	s.stateMu.RLock()
+	imei := s.imei
+	oldID := s.deviceID
+	resolver := s.onIdentityPromote
+	s.stateMu.RUnlock()
+	if imei == "" {
+		return false
+	}
+	var newDeviceID string
+	if resolver != nil {
+		var ok bool
+		newDeviceID, ok = resolver(s, oldID, imei)
+		if !ok || newDeviceID == "" {
+			return false
+		}
+	} else {
+		newBridgeID, promoted := s.bridge.PromoteDirectIdentity(imei)
+		if !promoted || newBridgeID == "" {
+			return false
+		}
+		newDeviceID = fmt.Sprintf("%s-slot%d", newBridgeID, s.slotIndex)
+	}
+	s.stateMu.Lock()
+	s.deviceID = newDeviceID
+	s.stateMu.Unlock()
+	log.Printf("promoted provisional direct modem %s -> %s (port=%s)", oldID, newDeviceID, s.bridge.PortName())
+	return true
+}
+
+func (s *SlotSession) registerAndHydrateSession(ctx context.Context) {
+	info := s.bridge.Info()
+	caps := s.Capabilities()
+	s.stateMu.RLock()
+	deviceID := s.deviceID
 	hwModel := fmt.Sprintf("%s · %s Slot %d", s.modemModel, s.bridge.PortName(), s.slotIndex)
 	displayName := fmt.Sprintf("%s-插槽%d", info.BridgeID, s.slotIndex)
 	readyMsg := fmt.Sprintf("USB 桥接模组就绪: port=%s slot=%d model=%s", s.bridge.PortName(), s.slotIndex, hwModel)
@@ -577,13 +686,14 @@ func (s *SlotSession) startWithMode(ctx context.Context, allowPowerPulse bool) b
 	s.stateMu.RUnlock()
 
 	_, _ = s.store.RegisterTerminal(model.TerminalRegisterRequest{
-		DeviceID:        s.deviceID,
+		DeviceID:        deviceID,
 		Name:            displayName,
 		FirmwareVersion: info.Firmware,
 		HardwareModel:   hwModel,
 		SerialPort:      s.bridge.PortName(),
 		BridgeID:        info.BridgeID,
 		Slot:            s.slotIndex,
+		Capabilities:    &caps,
 	})
 	s.logInfo(readyMsg)
 
@@ -593,9 +703,6 @@ func (s *SlotSession) startWithMode(ctx context.Context, allowPowerPulse bool) b
 	s.scanStoredSMSLocked(ctx)
 	s.opMu.Unlock()
 	s.pushHeartbeat()
-
-	go s.workerLoop(ctx, doneCh)
-	return true
 }
 
 func (s *SlotSession) sessionDone() <-chan struct{} {
@@ -615,8 +722,8 @@ func (s *SlotSession) Stop() {
 	if doneCh != nil {
 		close(doneCh)
 	}
-	if wasActive {
-		_ = s.store.MarkTerminalOffline(s.deviceID)
+	if wasActive && !s.IsIdentityProvisional() {
+		_ = s.store.MarkTerminalOffline(s.DeviceID())
 	}
 }
 
@@ -799,7 +906,7 @@ func (s *SlotSession) workerLoop(ctx context.Context, doneCh <-chan struct{}) {
 			s.opMu.Unlock()
 
 		case <-smsTicker.C:
-			if s.IsAPDUExclusive() {
+			if s.IsIdentityProvisional() || s.IsAPDUExclusive() {
 				continue
 			}
 			s.opMu.Lock()
@@ -807,6 +914,26 @@ func (s *SlotSession) workerLoop(ctx context.Context, doneCh <-chan struct{}) {
 			s.opMu.Unlock()
 
 		case <-pollTicker.C:
+			if s.IsIdentityProvisional() {
+				s.opMu.Lock()
+				imei := s.queryIMEILocked(ctx)
+				if imei != "" {
+					s.stateMu.Lock()
+					s.imei = imei
+					s.stateMu.Unlock()
+				}
+				s.opMu.Unlock()
+				if s.tryPromoteProvisionalIdentity() {
+					s.registerAndHydrateSession(ctx)
+				} else {
+					select {
+					case <-s.bridge.Done():
+						return
+					default:
+					}
+				}
+				continue
+			}
 			if s.IsAPDUExclusive() {
 				// Keep LastSeenAt fresh while VoWiFi/eSIM holds exclusive APDU access so store never falsely marks device offline.
 				s.pushHeartbeat()
@@ -912,18 +1039,11 @@ func (s *SlotSession) probeAndInitWithReasonLocked(ctx context.Context, forceRes
 			modelName = parseATIModel(cgmmResp)
 		}
 	}
-	imei := ""
-	if cgsnResp, err := s.wire.ExecAT(ctx, "AT+CGSN=1", 1500*time.Millisecond); err == nil {
-		imei = parseIMEI(cgsnResp)
-	}
-	if imei == "" {
-		if gsnResp, err := s.wire.ExecAT(ctx, "AT+CGSN", 1500*time.Millisecond); err == nil {
-			imei = parseIMEI(gsnResp)
-		}
-	}
+	imei := s.queryIMEILocked(ctx)
 	_, _ = s.wire.ExecAT(ctx, "AT+CLIP=1", 1200*time.Millisecond)
 	s.stateMu.Lock()
 	s.modemModel = modelName
+	s.driver = SelectDriver(modelName)
 	if imei != "" {
 		s.imei = imei
 	}
@@ -954,18 +1074,11 @@ func (s *SlotSession) quickProbeAndInitLocked(ctx context.Context) bool {
 			modelName = parseATIModel(cgmmResp)
 		}
 	}
-	imei := ""
-	if cgsnResp, err := s.wire.ExecAT(ctx, "AT+CGSN=1", 1500*time.Millisecond); err == nil {
-		imei = parseIMEI(cgsnResp)
-	}
-	if imei == "" {
-		if gsnResp, err := s.wire.ExecAT(ctx, "AT+CGSN", 1500*time.Millisecond); err == nil {
-			imei = parseIMEI(gsnResp)
-		}
-	}
+	imei := s.queryIMEILocked(ctx)
 	_, _ = s.wire.ExecAT(ctx, "AT+CLIP=1", 1200*time.Millisecond)
 	s.stateMu.Lock()
 	s.modemModel = modelName
+	s.driver = SelectDriver(modelName)
 	if imei != "" {
 		s.imei = imei
 	}
@@ -976,11 +1089,136 @@ func (s *SlotSession) quickProbeAndInitLocked(ctx context.Context) bool {
 	return true
 }
 
-func (s *SlotSession) configureSMSModeLocked(ctx context.Context) {
+func (s *SlotSession) execATOKLocked(ctx context.Context, cmd string, timeout time.Duration) (string, bool, error) {
+	resp, err := s.wire.ExecAT(ctx, cmd, timeout)
+	if err != nil {
+		return resp, false, err
+	}
+	done, ok := hasCompleteATFinalResponse(resp)
+	return resp, done && ok, nil
+}
+
+func (s *SlotSession) queryIMEILocked(ctx context.Context) string {
+	for _, cmd := range []string{"AT+CGSN=1", "AT+CGSN", "AT+GSN"} {
+		if r, err := s.wire.ExecAT(ctx, cmd, 1500*time.Millisecond); err == nil {
+			if imei := parseIMEI(r); imei != "" {
+				return imei
+			}
+		}
+	}
+	return ""
+}
+
+// queryICCIDLocked queries SIM ICCID using the active modem driver's ordered AT dialect list
+// (e.g. ML307: MCCID->ICCID->CCID; CLM920: CCID->ICCID->MCCID; Quectel: QCCID->CCID->ICCID).
+func (s *SlotSession) queryICCIDLocked(ctx context.Context) (iccid string, rawResp string, cmdUsed string) {
+	cmds := s.CurrentDriver().ICCIDCommands()
+	if len(cmds) == 0 {
+		cmds = []string{"AT+CCID", "AT+ICCID", "AT+QCCID", "AT+MCCID"}
+	}
+	var lastResp, lastCmd string
+	for _, cmd := range cmds {
+		resp, err := s.wire.ExecAT(ctx, cmd, 2500*time.Millisecond)
+		if err != nil {
+			continue
+		}
+		lastResp = resp
+		lastCmd = cmd
+		if parsed := parseICCID(resp); parsed != "" {
+			return parsed, resp, cmd
+		}
+	}
+	return "", lastResp, lastCmd
+}
+
+func parseSupportedCPMSStorages(resp string) []string {
+	upper := strings.ToUpper(resp)
+	preferred := []string{"ME", "SM", "MT"}
+	var found []string
+	for _, st := range preferred {
+		if strings.Contains(upper, `"`+st+`"`) {
+			found = append(found, st)
+		}
+	}
+	if len(found) == 0 {
+		return preferred
+	}
+	return found
+}
+
+func parseActiveCPMSStorage(resp string) string {
+	for _, rawLine := range strings.Split(strings.ReplaceAll(resp, "\r", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(strings.ToUpper(line), "+CPMS:") {
+			continue
+		}
+		rest := strings.TrimSpace(line[6:])
+		parts := strings.Split(rest, ",")
+		if len(parts) > 0 {
+			st := strings.Trim(strings.TrimSpace(parts[0]), `"`)
+			if st != "" {
+				return strings.ToUpper(st)
+			}
+		}
+	}
+	return ""
+}
+
+func (s *SlotSession) configureSMSModeLocked(ctx context.Context) (bool, bool) {
 	_, _ = s.wire.ExecAT(ctx, "AT+CMEE=2", 1500*time.Millisecond)
-	_, _ = s.wire.ExecAT(ctx, "AT+CMGF=0", 1500*time.Millisecond)
-	_, _ = s.wire.ExecAT(ctx, `AT+CPMS="ME","ME","ME"`, 2*time.Second)
-	_, _ = s.wire.ExecAT(ctx, "AT+CNMI=2,1,0,0,0", 1500*time.Millisecond)
+
+	var notes []string
+	_, cmgfOK, _ := s.execATOKLocked(ctx, "AT+CMGF=0", 1500*time.Millisecond)
+	if !cmgfOK {
+		notes = append(notes, "PDU 模式 (AT+CMGF=0) 配置失败")
+	}
+
+	candidates := []string{"ME", "SM", "MT"}
+	if probeResp, ok, _ := s.execATOKLocked(ctx, "AT+CPMS=?", 1500*time.Millisecond); ok {
+		candidates = parseSupportedCPMSStorages(probeResp)
+	}
+
+	activeStorage := ""
+	for _, st := range candidates {
+		cmd := fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, st, st, st)
+		if _, ok, _ := s.execATOKLocked(ctx, cmd, 2*time.Second); ok {
+			activeStorage = st
+			break
+		}
+	}
+	if readback, ok, _ := s.execATOKLocked(ctx, "AT+CPMS?", 1500*time.Millisecond); ok {
+		if parsed := parseActiveCPMSStorage(readback); parsed != "" {
+			activeStorage = parsed
+		}
+	}
+	if activeStorage == "" {
+		notes = append(notes, "短信存储位置 (AT+CPMS) 配置失败")
+	}
+
+	_, cnmiOK, _ := s.execATOKLocked(ctx, "AT+CNMI=2,1,0,0,0", 1500*time.Millisecond)
+	if !cnmiOK {
+		_, cnmiOK, _ = s.execATOKLocked(ctx, "AT+CNMI=2,1", 1500*time.Millisecond)
+	}
+	if !cnmiOK {
+		notes = append(notes, "新短信主动上报 (AT+CNMI) 未接受，已退回定时轮询收信")
+	}
+
+	readyNote := strings.Join(notes, "；")
+	smsSendReady := cmgfOK
+	smsRecvReady := cmgfOK && activeStorage != ""
+
+	s.stateMu.Lock()
+	prevNote := s.smsReadyNote
+	s.smsSendReady = smsSendReady
+	s.smsRecvReady = smsRecvReady
+	s.smsStorage = activeStorage
+	s.smsReadyNote = readyNote
+	s.stateMu.Unlock()
+
+	if readyNote != "" && readyNote != prevNote && !s.IsIdentityProvisional() {
+		s.logWarn("短信收发初始化存在异常: " + readyNote)
+	}
+	return smsSendReady, smsRecvReady
 }
 
 func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
@@ -1025,16 +1263,14 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 
 	imei := ""
 	if needIMEI {
-		if r, err := s.wire.ExecAT(ctx, "AT+CGSN=1", 1500*time.Millisecond); err == nil {
-			imei = parseIMEI(r)
-		}
+		imei = s.queryIMEILocked(ctx)
 	}
 
 	cpinResp, cpinErr := s.wire.ExecAT(ctx, "AT+CPIN?", 2*time.Second)
 	cpinReady := cpinErr == nil && strings.Contains(strings.ToUpper(cpinResp), "READY")
 	simRemoved := cpinErr == nil && isSIMAbsentResponse(cpinResp) && !esimActive
 	// On an eUICC, switching to an invalid/expired/uninitialized profile can leave AT+CPIN? non-READY
-	// while the modem still serves stale AT+MCCID / AT+CNUM values from the previous profile.
+	// while the modem still serves stale ICCID / AT+CNUM values from the previous profile.
 	esimSimUnavailable := esimActive && !cpinReady
 
 	iccid := ""
@@ -1043,19 +1279,7 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 	cnum := ""
 	csca := ""
 	if !simRemoved && !esimSimUnavailable {
-		if r, err := s.wire.ExecAT(ctx, "AT+MCCID", 2500*time.Millisecond); err == nil {
-			iccid = parseICCID(r)
-		}
-		if iccid == "" {
-			if r, err := s.wire.ExecAT(ctx, "AT+ICCID", 2500*time.Millisecond); err == nil {
-				iccid = parseICCID(r)
-			}
-		}
-		if iccid == "" {
-			if r, err := s.wire.ExecAT(ctx, "AT+CCID", 2500*time.Millisecond); err == nil {
-				iccid = parseICCID(r)
-			}
-		}
+		iccid, _, _ = s.queryICCIDLocked(ctx)
 		// When eUICC already reported an authoritative active ICCID, only trust AT+CNUM/IMSI/COPS/CSCA
 		// if AT+MCCID confirms the modem SIM stack is actually reading that same profile.
 		normICCID := strings.TrimRight(strings.TrimSpace(iccid), "Ff")
@@ -1119,13 +1343,46 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 func (s *SlotSession) syncEsimProfilesLocked(ctx context.Context) error {
 	if err := s.esimClient.Probe(ctx); err != nil {
 		s.stateMu.Lock()
-		s.esimSupported = false
+		if errors.Is(err, esim.ErrAPDUUnsupported) {
+			// Only mark unsupported when firmware explicitly rejects APDU AT commands and was not previously verified.
+			if s.simAPDUState != model.CapabilitySupported {
+				s.simAPDUState = model.CapabilityUnsupported
+			}
+			if s.esimState != model.CapabilitySupported {
+				s.esimSupported = false
+				s.esimState = model.CapabilityUnsupported
+			}
+		} else {
+			// Transient timeout, USB disconnect, or SIM-busy must never downgrade capabilities to unsupported;
+			// preserve previously verified support or report unknown.
+			if s.simAPDUState == "" {
+				s.simAPDUState = model.CapabilityUnknown
+			}
+			if s.esimState == "" {
+				s.esimState = model.CapabilityUnknown
+			}
+		}
 		s.stateMu.Unlock()
 		return err
 	}
 
+	s.stateMu.Lock()
+	s.simAPDUState = model.CapabilitySupported
+	simAbsent := s.simAbsent
+	s.stateMu.Unlock()
+
 	profiles, err := s.esimClient.ListProfiles(ctx)
 	if err != nil {
+		s.stateMu.Lock()
+		if s.esimState != model.CapabilitySupported {
+			s.esimSupported = false
+			if !simAbsent && errors.Is(err, esim.ErrEUICCNotPresent) {
+				s.esimState = model.CapabilityUnsupported
+			} else {
+				s.esimState = model.CapabilityUnknown
+			}
+		}
+		s.stateMu.Unlock()
 		s.logWarn("esim profile sync failed: " + err.Error())
 		return err
 	}
@@ -1154,6 +1411,7 @@ func (s *SlotSession) syncEsimProfilesLocked(ctx context.Context) error {
 
 	s.stateMu.Lock()
 	s.esimSupported = true
+	s.esimState = model.CapabilitySupported
 	if eid != "" {
 		s.eid = eid
 	}
@@ -1193,9 +1451,14 @@ func (s *SlotSession) syncEsimProfilesLocked(ctx context.Context) error {
 }
 
 func (s *SlotSession) pushHeartbeat() {
+	if s.IsIdentityProvisional() {
+		return
+	}
 	info := s.bridge.Info()
+	caps := s.Capabilities()
 	s.stateMu.RLock()
-	profileSMSC := s.store.ActiveProfileSMSC(s.deviceID, s.iccid)
+	deviceID := s.deviceID
+	profileSMSC := s.store.ActiveProfileSMSC(deviceID, s.iccid)
 	carrierHint := strings.TrimSpace(s.activeProfileHint + " " + s.operator)
 	resolvedSMSC, _ := smsc.ResolveWithProvider(profileSMSC, s.csca, carrierHint, s.imsi)
 	if s.simAbsent {
@@ -1210,12 +1473,13 @@ func (s *SlotSession) pushHeartbeat() {
 		hwModel = fmt.Sprintf("%s · %s USB直连", s.modemModel, s.bridge.PortName())
 	}
 	req := model.TerminalHeartbeatRequest{
-		DeviceID:                   s.deviceID,
+		DeviceID:                   deviceID,
 		FirmwareVersion:            info.Firmware,
 		HardwareModel:              hwModel,
 		SerialPort:                 s.bridge.PortName(),
 		BridgeID:                   info.BridgeID,
 		Slot:                       s.slotIndex,
+		Capabilities:               &caps,
 		IMEI:                       s.imei,
 		IMSI:                       s.imsi,
 		SMSC:                       resolvedSMSC,
@@ -1245,7 +1509,16 @@ func (s *SlotSession) pushHeartbeat() {
 }
 
 func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
-	_, _ = s.wire.ExecAT(ctx, "AT+CMGF=0", 1500*time.Millisecond)
+	if _, ok, _ := s.execATOKLocked(ctx, "AT+CMGF=0", 1500*time.Millisecond); !ok {
+		s.stateMu.Lock()
+		s.smsSendReady = false
+		s.smsRecvReady = false
+		if s.smsReadyNote == "" {
+			s.smsReadyNote = "PDU 模式 (AT+CMGF=0) 配置失败"
+		}
+		s.stateMu.Unlock()
+		return
+	}
 	resp, err := s.wire.ExecAT(ctx, "AT+CMGL=4", 15*time.Second)
 	if err != nil {
 		return
@@ -1498,9 +1771,18 @@ func (s *SlotSession) waitRegisteredLocked(ctx context.Context, maxWait time.Dur
 }
 
 func (s *SlotSession) sendSMSLocked(ctx context.Context, phone, body, explicitSMSC string) (string, error) {
-	s.configureSMSModeLocked(ctx)
+	sendReady, _ := s.configureSMSModeLocked(ctx)
+	if !sendReady {
+		return "", &smsSendError{
+			outcome: smsOutcomeNotSubmitted,
+			err:     errors.New("模组蜂窝短信 PDU 模式 (AT+CMGF=0) 初始化失败，已阻止蜂窝 PDU 提交"),
+		}
+	}
 	if !s.waitRegisteredLocked(ctx, 12*time.Second) {
-		return "", errors.New("模组当前未注册蜂窝网络 (AT+CEREG?/AT+CREG? 未就绪)")
+		return "", &smsSendError{
+			outcome: smsOutcomeNotSubmitted,
+			err:     errors.New("模组当前未注册蜂窝网络 (AT+CEREG?/AT+CREG? 未就绪)"),
+		}
 	}
 
 	// Refresh live CSCA & IMSI right before encoding to ensure accurate 4-tier SMSC resolution
@@ -1514,11 +1796,14 @@ func (s *SlotSession) sendSMSLocked(ctx context.Context, phone, body, explicitSM
 
 	profileSMSC := strings.TrimSpace(explicitSMSC)
 	if profileSMSC == "" {
-		profileSMSC = s.store.ActiveProfileSMSC(s.deviceID, iccid)
+		profileSMSC = s.store.ActiveProfileSMSC(s.DeviceID(), iccid)
 	}
 	resolvedSMSC, smscSource := smsc.ResolveWithProvider(profileSMSC, liveCSCA, carrierHint, imsi)
 	if resolvedSMSC == "" {
-		return "", fmt.Errorf("当前 SIM/eSIM 短信中心号码 (+CSCA) 为空且无法从 IMSI (%s) 自动匹配，请在「eSIM Profile 管理」中填写 SMSC 号码", firstNonEmptyText(imsi, "未知"))
+		return "", &smsSendError{
+			outcome: smsOutcomeNotSubmitted,
+			err:     fmt.Errorf("当前 SIM/eSIM 短信中心号码 (+CSCA) 为空且无法从 IMSI (%s) 自动匹配，请在「eSIM Profile 管理」中填写 SMSC 号码", firstNonEmptyText(imsi, "未知")),
+		}
 	}
 
 	// Switch temporarily to numeric CMEE=1 so ML307R reports exact 3GPP TS 24.011/27.005 +CMS ERROR codes
@@ -1542,7 +1827,12 @@ func (s *SlotSession) sendSMSLocked(ctx context.Context, phone, body, explicitSM
 		ref := uint8(s.concatSeq.Add(1))
 		segments, encErr := pdu.EncodeSubmit(phone, body, targetSMSC, ref)
 		if encErr != nil {
-			return sendAttemptResult{err: fmt.Errorf("PDU 编码失败: %w", encErr)}
+			return sendAttemptResult{
+				err: &smsSendError{
+					outcome: smsOutcomeNotSubmitted,
+					err:     fmt.Errorf("PDU 编码失败: %w", encErr),
+				},
+			}
 		}
 		confirmed := 0
 		for _, seg := range segments {
@@ -1555,8 +1845,23 @@ func (s *SlotSession) sendSMSLocked(ctx context.Context, phone, body, explicitSM
 						confirmedParts:  confirmed,
 						totalParts:      seg.Total,
 						canFallbackSMSC: false,
-						err: fmt.Errorf("长短信已确认发送 %d/%d 段，第 %d/%d 段失败 (SMSC=%s [%s]): %s；已停止切换备用 SMSC 以免重复计费",
-							confirmed, seg.Total, seg.Part, seg.Total, targetSMSC, source, explained),
+						err: &smsSendError{
+							outcome: smsOutcomePartialSubmitted,
+							err: fmt.Errorf("长短信已确认发送 %d/%d 段，第 %d/%d 段失败 (SMSC=%s [%s]): %s；已停止切换通道/备用 SMSC 以免重复计费",
+								confirmed, seg.Total, seg.Part, seg.Total, targetSMSC, source, explained),
+						},
+					}
+				}
+				if errors.Is(sendErr, serialmux.ErrClosed) || errors.Is(sendErr, io.EOF) {
+					return sendAttemptResult{
+						confirmedParts:  0,
+						totalParts:      seg.Total,
+						canFallbackSMSC: false,
+						err: &smsSendError{
+							outcome: smsOutcomeTransportDisconnected,
+							err: fmt.Errorf("发送第 %d/%d 段期间串口已断开 (SMSC=%s [%s]): %s；结果未知，已停止自动切换通道以免重复计费",
+								seg.Part, seg.Total, targetSMSC, source, explained),
+						},
 					}
 				}
 				if !explicitlyRejected {
@@ -1564,16 +1869,22 @@ func (s *SlotSession) sendSMSLocked(ctx context.Context, phone, body, explicitSM
 						confirmedParts:  0,
 						totalParts:      seg.Total,
 						canFallbackSMSC: false,
-						err: fmt.Errorf("发送第 %d/%d 段结果未知 (SMSC=%s [%s]): %s；已停止自动切换备用 SMSC 以免重复计费",
-							seg.Part, seg.Total, targetSMSC, source, explained),
+						err: &smsSendError{
+							outcome: smsOutcomeAmbiguousTimeout,
+							err: fmt.Errorf("发送第 %d/%d 段结果未知 (SMSC=%s [%s]): %s；已停止自动切换通道/备用 SMSC 以免重复计费",
+								seg.Part, seg.Total, targetSMSC, source, explained),
+						},
 					}
 				}
 				return sendAttemptResult{
 					confirmedParts:  0,
 					totalParts:      seg.Total,
 					canFallbackSMSC: true,
-					err: fmt.Errorf("发送第 %d/%d 段被短信中心拒绝 (SMSC=%s [%s]): %s",
-						seg.Part, seg.Total, targetSMSC, source, explained),
+					err: &smsSendError{
+						outcome: smsOutcomeExplicitlyRejected,
+						err: fmt.Errorf("发送第 %d/%d 段被短信中心拒绝 (SMSC=%s [%s]): %s",
+							seg.Part, seg.Total, targetSMSC, source, explained),
+					},
 				}
 			}
 			confirmed++
@@ -1621,13 +1932,23 @@ func (s *SlotSession) runCommand(ctx context.Context, cmd model.DeviceCommand) {
 	})
 
 	s.opMu.Lock()
-	ok, result := s.executeCommandLocked(ctx, cmd)
+	var status, result string
+	if cmd.Type == "send_sms" {
+		status, result = s.executeSendSMSCommandLocked(ctx, cmd)
+	} else {
+		var ok bool
+		ok, result = s.executeCommandLocked(ctx, cmd)
+		if ok {
+			status = "succeeded"
+		} else {
+			status = "failed"
+		}
+	}
 	s.opMu.Unlock()
 
-	status := "failed"
-	if ok {
-		status = "succeeded"
-	} else {
+	if status == "submitted_unconfirmed" {
+		s.logWarn(fmt.Sprintf("命令 %s (%s) 已提交未确认: %s", cmd.ID, cmd.Type, result))
+	} else if status != "succeeded" {
 		s.logWarn(fmt.Sprintf("命令 %s (%s) 失败: %s", cmd.ID, cmd.Type, result))
 	}
 
@@ -1639,6 +1960,69 @@ func (s *SlotSession) runCommand(ctx context.Context, cmd model.DeviceCommand) {
 	if s.IsActive() {
 		s.pushHeartbeat()
 	}
+}
+
+func (s *SlotSession) executeSendSMSCommandLocked(ctx context.Context, cmd model.DeviceCommand) (string, string) {
+	strArg := func(key string) string {
+		if cmd.Payload == nil {
+			return ""
+		}
+		v, _ := cmd.Payload[key]
+		if sVal, ok := v.(string); ok {
+			return strings.TrimSpace(sVal)
+		}
+		return ""
+	}
+	phone := strArg("phone")
+	body := ""
+	if cmd.Payload != nil {
+		if rawBody, ok := cmd.Payload["body"].(string); ok {
+			body = rawBody
+		}
+	}
+	if phone == "" || strings.TrimSpace(body) == "" {
+		return "failed", "missing phone or body"
+	}
+	s.stateMu.RLock()
+	imsSender := s.imsSMSSender
+	s.stateMu.RUnlock()
+	if imsSender != nil {
+		if imsMsg, used, imsErr := imsSender(ctx, s.DeviceID(), phone, body, true); used {
+			if imsErr == nil {
+				s.logInfo(imsMsg)
+				return "succeeded", imsMsg
+			}
+			if !allowSMSChannelFallback(imsErr) {
+				s.logWarn("Wi-Fi Calling 优先发信结果未知，禁止自动回退蜂窝通道: " + imsErr.Error())
+				if isUnconfirmedSMSError(imsErr) {
+					return "submitted_unconfirmed", imsErr.Error() + "；IMS 短信已尝试提交，但未收到运营商确认，请勿立即重复发送"
+				}
+				return "failed", imsErr.Error()
+			}
+			s.logWarn("Wi-Fi Calling 优先发信被明确拒绝或未提交，回退蜂窝通道: " + imsErr.Error())
+		}
+	}
+	msg, err := s.sendSMSLocked(ctx, phone, body, strArg("smsc"))
+	if err != nil {
+		if imsSender != nil && allowSMSChannelFallback(err) {
+			if imsMsg, used, imsErr := imsSender(ctx, s.DeviceID(), phone, body, false); used {
+				if imsErr == nil {
+					s.logInfo(imsMsg)
+					return "succeeded", imsMsg
+				}
+				combined := fmt.Sprintf("蜂窝发送失败：%v；IMS 回退结果：%v", err, imsErr)
+				if isUnconfirmedSMSError(imsErr) {
+					return "submitted_unconfirmed", combined + "（IMS 短信已尝试提交，但未收到运营商确认，请勿立即重复发送）"
+				}
+				return "failed", combined
+			}
+		}
+		if isUnconfirmedSMSError(err) {
+			return "submitted_unconfirmed", err.Error() + "（短信已尝试提交，但未收到运营商确认，请勿立即重复发送）"
+		}
+		return "failed", err.Error()
+	}
+	return "succeeded", msg
 }
 
 func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.DeviceCommand) (bool, string) {
@@ -1655,39 +2039,8 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 
 	switch cmd.Type {
 	case "send_sms":
-		phone := strArg("phone")
-		body := ""
-		if cmd.Payload != nil {
-			if rawBody, ok := cmd.Payload["body"].(string); ok {
-				body = rawBody
-			}
-		}
-		if phone == "" || strings.TrimSpace(body) == "" {
-			return false, "missing phone or body"
-		}
-		s.stateMu.RLock()
-		imsSender := s.imsSMSSender
-		s.stateMu.RUnlock()
-		if imsSender != nil {
-			if imsMsg, used, imsErr := imsSender(ctx, s.deviceID, phone, body, true); used {
-				if imsErr == nil {
-					s.logInfo(imsMsg)
-					return true, imsMsg
-				}
-				s.logWarn("Wi-Fi Calling 优先发信失败，回退蜂窝通道: " + imsErr.Error())
-			}
-		}
-		msg, err := s.sendSMSLocked(ctx, phone, body, strArg("smsc"))
-		if err != nil {
-			if imsSender != nil {
-				if imsMsg, used, imsErr := imsSender(ctx, s.deviceID, phone, body, false); used && imsErr == nil {
-					s.logInfo(imsMsg)
-					return true, imsMsg
-				}
-			}
-			return false, err.Error()
-		}
-		return true, msg
+		status, res := s.executeSendSMSCommandLocked(ctx, cmd)
+		return status == "succeeded", res
 
 	case "at_command":
 		atCmd := strArg("command")
@@ -1695,8 +2048,8 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 			atCmd = "AT"
 		}
 		upperCmd := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(atCmd), " ", ""))
-		if strings.HasPrefix(upperCmd, "AT+CLAC") && strings.Contains(strings.ToUpper(s.ModemModel()), "ML307") {
-			return false, "已拦截高危指令 AT+CLAC：ML307R (ASR1602) 固件执行 AT+CLAC 会触发底层死机锁死，请直接发送具体 AT 指令"
+		if reason := s.CurrentDriver().BlockedATCommandReason(upperCmd, s.ModemModel()); reason != "" {
+			return false, reason
 		}
 		resp, err := s.wire.ExecAT(ctx, atCmd, 8*time.Second)
 		if err != nil {
@@ -1719,19 +2072,28 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 		return ok, strings.TrimSpace(resp)
 
 	case "query_sim":
-		rPin, _ := s.wire.ExecAT(ctx, "AT+CPIN?", 3*time.Second)
+		rPin, pinOK, _ := s.execATOKLocked(ctx, "AT+CPIN?", 3*time.Second)
 		rImsi, _ := s.wire.ExecAT(ctx, "AT+CIMI", 3*time.Second)
-		rIccid, _ := s.wire.ExecAT(ctx, "AT+MCCID", 3*time.Second)
+		iccidVal, rIccid, iccidCmd := s.queryICCIDLocked(ctx)
 		rCsca, _ := s.wire.ExecAT(ctx, "AT+CSCA?", 3*time.Second)
 		s.refreshIdentityLocked(ctx)
+		iccidLine := strings.TrimSpace(rIccid)
+		if iccidCmd != "" && iccidLine != "" {
+			iccidLine = fmt.Sprintf("[%s]\n%s", iccidCmd, iccidLine)
+		}
 		combined := strings.TrimSpace(strings.Join([]string{
 			strings.TrimSpace(rPin),
 			strings.TrimSpace(rImsi),
-			strings.TrimSpace(rIccid),
+			iccidLine,
 			strings.TrimSpace(rCsca),
 		}, "\n"))
-		_, ok := hasCompleteATFinalResponse(rPin)
-		return ok, combined
+		if !pinOK {
+			return false, combined
+		}
+		if strings.Contains(strings.ToUpper(rPin), "READY") && iccidVal == "" {
+			return false, combined + "\n(SIM 已就绪，但未能读取到 ICCID)"
+		}
+		return true, combined
 
 	case "query_network":
 		r1, _ := s.wire.ExecAT(ctx, "AT+CEREG?", 3*time.Second)
@@ -1804,12 +2166,26 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 
 	case "modem_hardreset":
 		if s.bridge.IsDirect() {
-			if _, err := s.wire.ExecAT(ctx, "AT+MREBOOT", 3*time.Second); err != nil {
-				if _, fallbackErr := s.wire.ExecAT(ctx, "AT+CFUN=1,1", 3*time.Second); fallbackErr != nil {
-					return false, "USB 直连模组软重启失败: " + fallbackErr.Error()
-				}
+			cmds := s.CurrentDriver().SoftResetCommands()
+			if len(cmds) == 0 {
+				cmds = []string{"AT+CFUN=1,1"}
 			}
-			return true, "已向 USB 直连模组发送软重启指令（USB 将短暂断开并在数秒后自动重连）"
+			var failures []string
+			for _, cmd := range cmds {
+				resp, err := s.wire.ExecAT(ctx, cmd, 3*time.Second)
+				if err != nil {
+					if errors.Is(err, serialmux.ErrClosed) || errors.Is(err, io.EOF) {
+						return true, fmt.Sprintf("已下发软重启指令 (%s)，模组已断开 USB 等待重新枚举恢复", cmd)
+					}
+					failures = append(failures, fmt.Sprintf("%s: %v", cmd, err))
+					continue
+				}
+				if done, ok := hasCompleteATFinalResponse(resp); done && ok {
+					return true, fmt.Sprintf("模组已接受软重启指令 (%s)，等待 USB 短暂断开并重新枚举恢复", cmd)
+				}
+				failures = append(failures, fmt.Sprintf("%s: %s", cmd, extractATErrorSummary(resp)))
+			}
+			return false, "USB 直连模组软重启失败: " + strings.Join(failures, "; ")
 		}
 		ok, err := s.probeAndInitWithReasonLocked(ctx, true)
 		if !ok {
@@ -1970,6 +2346,10 @@ func firstNonEmptyText(values ...string) string {
 }
 
 func (s *SlotSession) runDataKeepaliveLocked(ctx context.Context, primaryHost, mode string) (string, error) {
+	drv := s.CurrentDriver()
+	if !drv.SupportsDataPing() {
+		return "", fmt.Errorf("当前模组 (%s / driver=%s) 暂未适配蜂窝 AT Ping 流量保活指令，请改用短信保活或 ML307 模组", s.ModemModel(), drv.Name())
+	}
 	if !s.waitRegisteredLocked(ctx, 15*time.Second) {
 		return "", errors.New("模组当前未注册蜂窝数据网络 (AT+CEREG? 未就绪)")
 	}

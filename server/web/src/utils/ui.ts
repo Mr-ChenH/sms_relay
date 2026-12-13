@@ -238,7 +238,7 @@ export function sanitizeCsvCell(value: unknown): string {
 
 export function statusClass(status: string) {
   if (['online', 'success', 'enabled', 'succeeded', 'completed', 'registered', 'active'].includes(status)) return 'ok'
-  if (['retrying', 'running', 'pending', 'claimed', 'connecting', 'authenticating', 'reconnecting', 'ringing', 'dialing', 'early_media', 'action_required'].includes(status)) return 'warn'
+  if (['retrying', 'running', 'pending', 'claimed', 'submitted_unconfirmed', 'connecting', 'authenticating', 'reconnecting', 'ringing', 'dialing', 'early_media', 'action_required'].includes(status)) return 'warn'
   if (['offline', 'failed', 'timed_out', 'error', 'missed'].includes(status)) return 'danger'
   return 'gray'
 }

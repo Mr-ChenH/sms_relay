@@ -48,16 +48,18 @@ type Frame struct {
 	Payload []byte
 }
 
-// BridgeInfo is returned in TypeHelloAck payload JSON.
+// BridgeInfo is returned in TypeHelloAck payload JSON (or synthesized for direct USB modems).
 type BridgeInfo struct {
-	BridgeID    string `json:"bridgeId"`
-	Proto       int    `json:"proto"`
-	Firmware    string `json:"fw"`
-	Slots       int    `json:"slots"`
-	RailOK      *bool  `json:"railOk,omitempty"`
-	SlotDesired []bool `json:"slotDesired,omitempty"`
-	UptimeMs    uint64 `json:"uptimeMs"`
-	FreeHeap    uint64 `json:"freeHeap"`
+	BridgeID            string `json:"bridgeId"`
+	Proto               int    `json:"proto"`
+	Firmware            string `json:"fw"`
+	Slots               int    `json:"slots"`
+	IdentitySource      string `json:"identitySource,omitempty"`      // "bridge" | "imei" | "usb_serial" | "provisional"
+	IdentityProvisional bool   `json:"identityProvisional,omitempty"` // true when direct modem has neither IMEI nor reliable USB serial yet
+	RailOK              *bool  `json:"railOk,omitempty"`
+	SlotDesired         []bool `json:"slotDesired,omitempty"`
+	UptimeMs            uint64 `json:"uptimeMs"`
+	FreeHeap            uint64 `json:"freeHeap"`
 }
 
 // CRC16 computes CRC-16/CCITT-FALSE (poly=0x1021, init=0xFFFF).

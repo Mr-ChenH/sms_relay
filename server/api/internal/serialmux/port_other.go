@@ -16,6 +16,10 @@ func systemPortUSBDeviceKey(_ string) string {
 	return ""
 }
 
+func systemPortUSBSerial(_ string) string {
+	return ""
+}
+
 func listSystemPorts() ([]string, error) {
 	matches, _ := filepath.Glob("/dev/cu.usbmodem*")
 	return matches, nil

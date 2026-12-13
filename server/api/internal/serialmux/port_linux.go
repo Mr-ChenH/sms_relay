@@ -19,6 +19,7 @@ type linuxTTYMeta struct {
 	skipNonAT    bool
 	sysfsPresent bool
 	usbDeviceKey string
+	usbSerial    string
 }
 
 // inspectLinuxTTY checks sysfs for known supported USB VIDs/PIDs, interface numbers,
@@ -55,6 +56,9 @@ func inspectLinuxTTY(devPath string) linuxTTYMeta {
 				vid = strings.TrimSpace(string(rawVID))
 				if rawPID, pErr := os.ReadFile(filepath.Join(cur, "idProduct")); pErr == nil {
 					pid = strings.TrimSpace(string(rawPID))
+				}
+				if rawSN, sErr := os.ReadFile(filepath.Join(cur, "serial")); sErr == nil {
+					meta.usbSerial = strings.TrimSpace(string(rawSN))
 				}
 				meta.usbDeviceKey = cur
 				break
@@ -95,6 +99,10 @@ func classifySystemPort(name string) PortKind {
 
 func systemPortUSBDeviceKey(name string) string {
 	return inspectLinuxTTY(name).usbDeviceKey
+}
+
+func systemPortUSBSerial(name string) string {
+	return inspectLinuxTTY(name).usbSerial
 }
 
 func listSystemPorts() ([]string, error) {

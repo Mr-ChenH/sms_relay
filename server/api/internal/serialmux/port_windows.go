@@ -58,11 +58,17 @@ const (
 	purgeRxClear     = 0x0008
 )
 
-// listSupportedUSBPortKinds returns uppercase COM port names (e.g. "COM6") registered
+type winUSBPortMeta struct {
+	kind         PortKind
+	usbDeviceKey string
+	usbSerial    string
+}
+
+// listSupportedUSBPortMeta returns uppercase COM port metadata (e.g. "COM6") registered
 // under HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_* for supported Espressif bridges
-// and direct USB cellular modems (e.g. ML307R/ML307A), skipping obvious non-AT
-// diagnostic/logging/NMEA interfaces.
-func listSupportedUSBPortKinds() (map[string]PortKind, bool) {
+// and direct USB cellular modems (e.g. ML307R/ML307A/CLM920), skipping obvious non-AT
+// diagnostic/logging/NMEA interfaces and grouping composite interfaces by physical ContainerID.
+func listSupportedUSBPortMeta() (map[string]winUSBPortMeta, bool) {
 	usbKey, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Enum\USB`, registry.ENUMERATE_SUB_KEYS)
 	if err != nil {
 		return nil, false
@@ -74,7 +80,35 @@ func listSupportedUSBPortKinds() (map[string]PortKind, bool) {
 		return nil, false
 	}
 
-	out := make(map[string]PortKind)
+	// Build a lookup from composite ParentIdPrefix -> parent USB SerialNumber for non-MI parent keys.
+	parentSerialByPrefix := make(map[string]string)
+	for _, hwID := range hwIDs {
+		upperHW := strings.ToUpper(hwID)
+		if !strings.HasPrefix(upperHW, "VID_") || strings.Contains(upperHW, "&MI_") || len(upperHW) < 8 {
+			continue
+		}
+		if classifyUSBVendorID(upperHW[4:8]) == PortKindUnknown {
+			continue
+		}
+		hwKey, openErr := registry.OpenKey(usbKey, hwID, registry.ENUMERATE_SUB_KEYS)
+		if openErr != nil {
+			continue
+		}
+		instances, _ := hwKey.ReadSubKeyNames(0)
+		for _, inst := range instances {
+			if instKey, iErr := registry.OpenKey(hwKey, inst, registry.QUERY_VALUE); iErr == nil {
+				if prefix, _, pErr := instKey.GetStringValue("ParentIdPrefix"); pErr == nil && strings.TrimSpace(prefix) != "" {
+					if !strings.Contains(inst, "&") {
+						parentSerialByPrefix[strings.ToUpper(strings.TrimSpace(prefix))] = strings.TrimSpace(inst)
+					}
+				}
+				_ = instKey.Close()
+			}
+		}
+		_ = hwKey.Close()
+	}
+
+	out := make(map[string]winUSBPortMeta)
 	for _, hwID := range hwIDs {
 		upperHW := strings.ToUpper(hwID)
 		if !strings.HasPrefix(upperHW, "VID_") || len(upperHW) < 8 {
@@ -102,14 +136,15 @@ func listSupportedUSBPortKinds() (map[string]PortKind, bool) {
 		}
 		instances, _ := hwKey.ReadSubKeyNames(0)
 		for _, inst := range instances {
-			if kind == PortKindModemUSB {
-				if instKey, iErr := registry.OpenKey(hwKey, inst, registry.QUERY_VALUE); iErr == nil {
-					friendly, _, _ := instKey.GetStringValue("FriendlyName")
-					desc, _, _ := instKey.GetStringValue("DeviceDesc")
-					_ = instKey.Close()
-					if isNonATInterfaceDesc(friendly) || isNonATInterfaceDesc(desc) {
-						continue
-					}
+			containerID := ""
+			if instKey, iErr := registry.OpenKey(hwKey, inst, registry.QUERY_VALUE); iErr == nil {
+				friendly, _, _ := instKey.GetStringValue("FriendlyName")
+				desc, _, _ := instKey.GetStringValue("DeviceDesc")
+				cid, _, _ := instKey.GetStringValue("ContainerID")
+				containerID = strings.TrimSpace(cid)
+				_ = instKey.Close()
+				if kind == PortKindModemUSB && (isNonATInterfaceDesc(friendly) || isNonATInterfaceDesc(desc)) {
+					continue
 				}
 			}
 			paramKey, pErr := registry.OpenKey(hwKey, inst+`\Device Parameters`, registry.QUERY_VALUE)
@@ -118,7 +153,13 @@ func listSupportedUSBPortKinds() (map[string]PortKind, bool) {
 			}
 			if portName, _, vErr := paramKey.GetStringValue("PortName"); vErr == nil {
 				if trimmed := strings.ToUpper(strings.TrimSpace(portName)); trimmed != "" {
-					out[trimmed] = kind
+					usbKeyStr := buildWindowsUSBDeviceKey(vid, pid, inst, containerID)
+					usbSerial := extractWindowsUSBSerial(inst, parentSerialByPrefix)
+					out[trimmed] = winUSBPortMeta{
+						kind:         kind,
+						usbDeviceKey: usbKeyStr,
+						usbSerial:    usbSerial,
+					}
 				}
 			}
 			_ = paramKey.Close()
@@ -128,22 +169,84 @@ func listSupportedUSBPortKinds() (map[string]PortKind, bool) {
 	return out, true
 }
 
+func buildWindowsUSBDeviceKey(vid, pid, inst, containerID string) string {
+	cid := strings.ToLower(strings.TrimSpace(containerID))
+	if cid != "" && cid != "{00000000-0000-0000-ffff-ffffffffffff}" {
+		return "win-container:" + cid
+	}
+	// Composite USB child instances have the form "<parentPrefix>&<ifIdx>" (e.g. "6&5bcaa4a&0&0002").
+	// Stripping the trailing interface segment groups all MI_xx interfaces of the same physical device.
+	upperInst := strings.ToUpper(strings.TrimSpace(inst))
+	if parts := strings.Split(upperInst, "&"); len(parts) >= 4 {
+		return "win-parent:" + strings.ToLower(vid+"_"+pid+":"+strings.Join(parts[:len(parts)-1], "&"))
+	}
+	if upperInst != "" {
+		return "win-inst:" + strings.ToLower(vid+"_"+pid+":"+upperInst)
+	}
+	return ""
+}
+
+func extractWindowsUSBSerial(inst string, parentSerialByPrefix map[string]string) string {
+	trimmed := strings.TrimSpace(inst)
+	if trimmed == "" {
+		return ""
+	}
+	// Non-composite USB device with real hardware serial has no '&' in its instance ID.
+	if !strings.Contains(trimmed, "&") {
+		return trimmed
+	}
+	parts := strings.Split(strings.ToUpper(trimmed), "&")
+	if len(parts) >= 3 {
+		prefix := strings.Join(parts[:len(parts)-1], "&")
+		if sn, ok := parentSerialByPrefix[prefix]; ok {
+			return sn
+		}
+	}
+	return ""
+}
+
 func classifySystemPort(name string) PortKind {
 	upper := strings.ToUpper(strings.TrimSpace(name))
 	if upper == "" {
 		return PortKindUnknown
 	}
-	ports, ok := listSupportedUSBPortKinds()
+	ports, ok := listSupportedUSBPortMeta()
 	if !ok {
 		return PortKindUnknown
 	}
-	if kind, exists := ports[upper]; exists {
-		return kind
+	if meta, exists := ports[upper]; exists {
+		return meta.kind
 	}
 	return PortKindUnknown
 }
 
-func systemPortUSBDeviceKey(_ string) string {
+func systemPortUSBDeviceKey(name string) string {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	if upper == "" {
+		return ""
+	}
+	ports, ok := listSupportedUSBPortMeta()
+	if !ok {
+		return ""
+	}
+	if meta, exists := ports[upper]; exists {
+		return meta.usbDeviceKey
+	}
+	return ""
+}
+
+func systemPortUSBSerial(name string) string {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	if upper == "" {
+		return ""
+	}
+	ports, ok := listSupportedUSBPortMeta()
+	if !ok {
+		return ""
+	}
+	if meta, exists := ports[upper]; exists {
+		return meta.usbSerial
+	}
 	return ""
 }
 
@@ -162,7 +265,7 @@ func listSystemPorts() ([]string, error) {
 		return nil, err
 	}
 
-	supportedPorts, hasVIDFilter := listSupportedUSBPortKinds()
+	supportedPorts, hasVIDFilter := listSupportedUSBPortMeta()
 
 	seen := make(map[string]struct{}, len(names))
 	ports := make([]string, 0, len(names))

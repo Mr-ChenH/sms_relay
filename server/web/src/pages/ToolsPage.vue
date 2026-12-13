@@ -57,6 +57,33 @@ const canDispatch = computed(() => Boolean(selectedDevice.value && (!offline.val
 const currentSlotLabel = computed(() => formatDeviceSlotLabel(selectedDevice.value, undefined, deviceId.value))
 const currentShortSlot = computed(() => shortSlotTitle(selectedDevice.value, undefined, deviceId.value))
 
+const isDirectUSB = computed(() => {
+  const dev = selectedDevice.value
+  if (!dev) return false
+  if (dev.capabilities?.transport) return dev.capabilities.transport === 'direct_usb'
+  return dev.firmwareVersion === 'direct-usb-at' || (dev.hardwareModel || '').includes('USB直连')
+})
+const supportsHardwarePower = computed(() =>
+  selectedDevice.value?.capabilities ? selectedDevice.value.capabilities.hardwarePower : !isDirectUSB.value
+)
+const supportsHardwareReset = computed(() =>
+  selectedDevice.value?.capabilities ? selectedDevice.value.capabilities.hardwareReset : !isDirectUSB.value
+)
+const supportsSoftReset = computed(() =>
+  selectedDevice.value?.capabilities ? selectedDevice.value.capabilities.softReset : true
+)
+const supportsDataPing = computed(() =>
+  selectedDevice.value?.capabilities
+    ? selectedDevice.value.capabilities.dataPing
+    : (selectedDevice.value?.hardwareModel || '').toUpperCase().includes('ML307')
+)
+const iccidPresetCmd = computed(() => {
+  const driver = selectedDevice.value?.capabilities?.driver || ''
+  if (driver === 'quectel') return 'AT+QCCID'
+  if (driver === 'clm920' || driver === 'simcom' || driver === 'generic') return 'AT+CCID'
+  return 'AT+MCCID'
+})
+
 const deviceCommands = computed(() =>
   props.commands
     .filter((command) => command.deviceId === deviceId.value)
@@ -352,10 +379,27 @@ async function copyCommand(command: DeviceCommand) {
 
             <div class="tools-ping">
               <div>
-                <label>模组网络 Ping</label>
-                <input v-model="pingHost" class="field mono" placeholder="8.8.8.8" :disabled="!canDispatch" @keydown.enter="runPing" />
+                <label>
+                  模组网络 Ping
+                  <small v-if="!supportsDataPing" class="muted">（当前模组型号暂未适配蜂窝 AT Ping）</small>
+                </label>
+                <input
+                  v-model="pingHost"
+                  class="field mono"
+                  placeholder="8.8.8.8"
+                  :disabled="!canDispatch || !supportsDataPing"
+                  @keydown.enter="runPing"
+                />
               </div>
-              <button class="btn primary small" type="button" :disabled="!canDispatch || !pingHost.trim()" @click="runPing">Ping</button>
+              <button
+                class="btn primary small"
+                type="button"
+                :disabled="!canDispatch || !supportsDataPing || !pingHost.trim()"
+                :title="supportsDataPing ? '通过模组蜂窝网络执行 Ping 探测' : '当前模组型号暂未适配蜂窝 AT Ping 流量保活'"
+                @click="runPing"
+              >
+                Ping
+              </button>
             </div>
 
             <div class="tools-at-body">
@@ -368,7 +412,7 @@ async function copyCommand(command: DeviceCommand) {
                 <button class="pill-btn" type="button" @click="atCommand = 'AT+CSQ'">AT+CSQ</button>
                 <button class="pill-btn" type="button" @click="atCommand = 'AT+CSCA?'">AT+CSCA?</button>
                 <button class="pill-btn" type="button" @click="atCommand = 'AT+CNUM'">AT+CNUM</button>
-                <button class="pill-btn" type="button" @click="atCommand = 'AT+MCCID'">AT+MCCID</button>
+                <button class="pill-btn" type="button" @click="atCommand = iccidPresetCmd">{{ iccidPresetCmd }}</button>
                 <button class="pill-btn" type="button" @click="atCommand = 'AT+CIMI'">AT+CIMI</button>
                 <button class="pill-btn" type="button" @click="atCommand = 'AT+COPS?'">AT+COPS?</button>
                 <button class="pill-btn" type="button" @click="atCommand = 'AT+CEREG?'">AT+CEREG?</button>
@@ -403,7 +447,7 @@ async function copyCommand(command: DeviceCommand) {
                 切换
               </button>
             </div>
-            <div class="tools-danger-item">
+            <div v-if="supportsHardwareReset" class="tools-danger-item">
               <div>
                 <b>模组硬重启</b>
                 <small>拉低 EN 引脚断电重启</small>
@@ -417,7 +461,21 @@ async function copyCommand(command: DeviceCommand) {
                 硬重启模组
               </button>
             </div>
-            <div class="tools-danger-item">
+            <div v-else-if="supportsSoftReset" class="tools-danger-item">
+              <div>
+                <b>模组 AT 软重启</b>
+                <small>USB 直连无 EN 引脚，通过 AT 指令软重启（USB 将短暂断开重连）</small>
+              </div>
+              <button
+                class="btn small ghost-danger"
+                type="button"
+                :disabled="!canDispatch"
+                @click="confirmDanger('modem_hardreset', '软重启', '确认向该 USB 直连模组发送 AT 软重启指令吗？模组将短暂断开并自动重新枚举。')"
+              >
+                软重启模组
+              </button>
+            </div>
+            <div v-if="supportsHardwarePower" class="tools-danger-item">
               <div>
                 <b>槽位独立电源</b>
                 <small>{{ selectedDevice?.adminDisabled ? '当前处于手动断电态' : '手动关断后不会自动拉起' }}</small>
@@ -440,6 +498,13 @@ async function copyCommand(command: DeviceCommand) {
               >
                 上电开机
               </button>
+            </div>
+            <div v-else class="tools-danger-item">
+              <div>
+                <b>电源控制</b>
+                <small>USB 原生直连由宿主机供电，无硬件 EN 断电控制脚</small>
+              </div>
+              <span class="status gray">USB 常电</span>
             </div>
           </div>
         </details>

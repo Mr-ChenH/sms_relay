@@ -16,12 +16,39 @@ export interface BridgeStatus {
   port: string
   bridgeId: string
   firmware: string
+  identityProvisional?: boolean
   slots: number
   activeSlots: number
   deviceIds?: string[]
   slotStates?: BridgeSlotStatus[]
   freeHeapKb: number
   uptimeSec: number
+}
+
+export type CapabilityState = 'supported' | 'unsupported' | 'unknown'
+
+export interface ModemCapabilities {
+  transport?: 'esp32_bridge' | 'direct_usb' | string
+  driver?: string
+  hardwarePower: boolean
+  hardwareReset: boolean
+  softReset: boolean
+  smsReceive: boolean
+  smsSend: boolean
+  smsStorage?: string
+  smsReadyNote?: string
+  cellularVoice: boolean
+  cellularVoiceState?: CapabilityState
+  ussd: boolean
+  ussdState?: CapabilityState
+  dataPing: boolean
+  dataPingState?: CapabilityState
+  simApdu: boolean
+  simApduState?: CapabilityState
+  esim: boolean
+  esimState?: CapabilityState
+  vowifi: boolean
+  vowifiState?: CapabilityState
 }
 
 export interface ApiResponse<T> {
@@ -37,9 +64,11 @@ export interface Device {
   status: string
   adminDisabled?: boolean
   hardwareModel: string
+  firmwareVersion?: string
   serialPort?: string
   bridgeId?: string
   slot?: number
+  capabilities?: ModemCapabilities
   imei?: string
   imsi?: string
   smsc?: string

@@ -566,4 +566,13 @@ func TestClassifyUSBVendorAndInterfaceDesc(t *testing.T) {
 	if !isNonATUSBInterface("2ecc", "3012", "04") || isNonATUSBInterface("2ecc", "3012", "02") {
 		t.Fatalf("unexpected 2ecc:3012 interface filter behavior")
 	}
+	// Placeholder factory USB serials must be rejected; unique hardware serials accepted
+	for _, bad := range []string{"", "1234", "0123456789ABCDEF", "200806006809080000", "00000000", "arom0123456789"} {
+		if isReliableUSBSerial(bad) {
+			t.Fatalf("expected placeholder USB serial %q to be rejected", bad)
+		}
+	}
+	if !isReliableUSBSerial("B81F3F02F690") {
+		t.Fatalf("expected unique USB serial to be accepted")
+	}
 }

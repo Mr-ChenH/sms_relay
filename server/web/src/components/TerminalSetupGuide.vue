@@ -166,7 +166,10 @@ watch(
             style="gap: 6px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 8px"
           >
             <span class="mono" style="font-size: 12px">{{ isDirectBridge(b) ? 'USB 直连' : `插槽 ${st.slot}` }}</span>
-            <span :class="['status', st.active ? 'ok' : st.powerOn ? 'warn' : 'gray']">
+            <span v-if="b.identityProvisional" class="status warn" title="尚未读到唯一 IMEI 或物理序列号，已暂停复用历史设备记录">
+              待确认 IMEI
+            </span>
+            <span v-else :class="['status', st.active ? 'ok' : st.powerOn ? 'warn' : 'gray']">
               {{ st.active ? '在线' : st.powerOn ? '已供电/未响应' : '已关机' }}
             </span>
             <template v-if="!isDirectBridge(b)">

@@ -3,6 +3,7 @@ package modem
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"sort"
@@ -207,15 +208,16 @@ func (m *Manager) Bridges() []model.BridgeStatus {
 			return slotStates[i].Slot < slotStates[j].Slot
 		})
 		out = append(out, model.BridgeStatus{
-			Port:        mb.portName,
-			BridgeID:    info.BridgeID,
-			Firmware:    info.Firmware,
-			Slots:       info.Slots,
-			ActiveSlots: activeSlots,
-			DeviceIDs:   slotIDs,
-			SlotStates:  slotStates,
-			FreeHeapKB:  int(info.FreeHeap / 1024),
-			UptimeSec:   int64(info.UptimeMs / 1000),
+			Port:                mb.portName,
+			BridgeID:            info.BridgeID,
+			Firmware:            info.Firmware,
+			IdentityProvisional: info.IdentityProvisional,
+			Slots:               info.Slots,
+			ActiveSlots:         activeSlots,
+			DeviceIDs:           slotIDs,
+			SlotStates:          slotStates,
+			FreeHeapKB:          int(info.FreeHeap / 1024),
+			UptimeSec:           int64(info.UptimeMs / 1000),
 		})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -341,7 +343,7 @@ func (m *Manager) DispatchCommand(command model.DeviceCommand, device model.Devi
 	}
 	m.mu.RUnlock()
 
-	if session != nil && session.IsActive() {
+	if session != nil && session.IsActive() && !session.IsIdentityProvisional() {
 		session.EnqueueCommand(command)
 		return
 	}
@@ -695,6 +697,9 @@ func (m *Manager) attachConnectedBridge(ctx context.Context, portName string, br
 		if profFn != nil {
 			ss.SetProfileSwitchedHandler(profFn)
 		}
+		ss.SetIdentityPromoteResolver(func(promoted *SlotSession, oldID, imei string) (string, bool) {
+			return m.promoteProvisionalSession(promoted, oldID, imei)
+		})
 	}
 
 	usbKey := ""
@@ -731,9 +736,12 @@ func (m *Manager) attachConnectedBridge(ctx context.Context, portName string, br
 		wg.Add(1)
 		go func(ss *SlotSession) {
 			defer wg.Done()
-			if ss.Start(ctx) {
+			if ss.Start(ctx) && !ss.IsIdentityProvisional() {
 				m.mu.Lock()
-				m.sessions[ss.DeviceID()] = ss
+				devID := ss.DeviceID()
+				if existing, ok := m.sessions[devID]; !ok || existing == nil || !existing.IsActive() || existing == ss {
+					m.sessions[devID] = ss
+				}
 				m.mu.Unlock()
 			}
 		}(slot)
@@ -759,13 +767,61 @@ func (m *Manager) attachConnectedBridge(ctx context.Context, portName string, br
 		if m.bridges[portName] == mb {
 			delete(m.bridges, portName)
 		}
-		// Clear sibling-port backoffs on disconnect so failover or re-enumeration attaches immediately.
+		// Clear sibling-port backoffs on disconnect so failover or re-enumeration attaches immediately,
+		// while preserving any active duplicate-rejection backoff placed on this port itself.
+		selfBackoff, hasSelfBackoff := m.probeBackoff[portName]
 		clear(m.probeBackoff)
+		if hasSelfBackoff && time.Now().Before(selfBackoff) {
+			m.probeBackoff[portName] = selfBackoff
+		}
 		m.mu.Unlock()
 		log.Printf("%s disconnected port=%s bridgeId=%s", modeLabel, portName, info.BridgeID)
 	}()
 
 	return nil
+}
+
+// promoteProvisionalSession atomically checks identity uniqueness under Manager.mu before
+// promoting a provisional direct USB modem to its verified IMEI identity. If another active
+// bridge or session already owns that IMEI, the original stays untouched and the duplicate
+// provisional bridge is closed cleanly.
+func (m *Manager) promoteProvisionalSession(ss *SlotSession, oldDeviceID, imei string) (string, bool) {
+	cleanIMEI := strings.TrimSpace(imei)
+	if ss == nil || cleanIMEI == "" {
+		return "", false
+	}
+	candidateBridgeID := "usb-" + cleanIMEI
+	candidateDeviceID := fmt.Sprintf("%s-slot%d", candidateBridgeID, ss.slotIndex)
+	portName := ss.bridge.PortName()
+
+	m.mu.Lock()
+	for existingPort, existingMB := range m.bridges {
+		if existingPort != portName && strings.EqualFold(existingMB.bridge.Info().BridgeID, candidateBridgeID) {
+			m.probeBackoff[portName] = time.Now().Add(10 * time.Minute)
+			m.mu.Unlock()
+			log.Printf("rejecting duplicate provisional promotion on port=%s (bridgeId=%s already active on %s); closing duplicate port", portName, candidateBridgeID, existingPort)
+			_ = ss.bridge.Close()
+			return "", false
+		}
+	}
+	if existing, ok := m.sessions[candidateDeviceID]; ok && existing != nil && existing != ss && existing.IsActive() {
+		m.probeBackoff[portName] = time.Now().Add(10 * time.Minute)
+		m.mu.Unlock()
+		log.Printf("rejecting duplicate provisional promotion on port=%s (deviceId=%s already owned by active session); closing duplicate port", portName, candidateDeviceID)
+		_ = ss.bridge.Close()
+		return "", false
+	}
+	newBridgeID, promoted := ss.bridge.PromoteDirectIdentity(cleanIMEI)
+	if !promoted || newBridgeID == "" {
+		m.mu.Unlock()
+		return "", false
+	}
+	if oldDeviceID != "" && m.sessions[oldDeviceID] == ss {
+		delete(m.sessions, oldDeviceID)
+	}
+	m.sessions[candidateDeviceID] = ss
+	m.mu.Unlock()
+	return candidateDeviceID, true
 }
 
 func (m *Manager) closeAll() {

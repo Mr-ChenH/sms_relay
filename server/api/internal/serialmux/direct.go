@@ -2,6 +2,8 @@ package serialmux
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"regexp"
@@ -14,9 +16,12 @@ const DirectBridgeFirmware = "direct-usb-at"
 var reDirectIMEI = regexp.MustCompile(`\b\d{15}\b`)
 
 // ConnectDirectModem probes a raw USB/TTL serial stream for a direct AT cellular
-// modem (e.g. ML307R/ML307A plugged directly into host USB without an ESP32-C3 bridge).
-// If the port responds cleanly to AT, it returns a single-slot Bridge adapter whose
-// BridgeID is derived from the modem's IMEI (falling back to sanitized portName).
+// modem (e.g. ML307R/ML307A/CLM920 plugged directly into host USB without an ESP32-C3 bridge).
+// Device identity priority:
+//  1. Verified 15-digit IMEI ("usb-<imei>")
+//  2. Reliable physical USB serial number ("usb-sn-<serial>")
+//  3. Unique ephemeral provisional identity ("usb-tmp-<rand>") with IdentityProvisional=true
+//     so two distinct physical modems on the same OS port NEVER inherit each other's device record.
 // On failure, rwc is closed and an error is returned.
 func ConnectDirectModem(ctx context.Context, portName string, rwc io.ReadWriteCloser) (*Bridge, error) {
 	now := time.Now()
@@ -65,36 +70,89 @@ func ConnectDirectModem(ctx context.Context, portName string, rwc io.ReadWriteCl
 
 	_, _ = directProbeAT(ctx, slot0, "ATE0", 500*time.Millisecond)
 
-	imei := ""
-	if resp, err := directProbeAT(ctx, slot0, "AT+CGSN=1", 900*time.Millisecond); err == nil {
-		imei = extractDirectIMEI(resp)
-	}
+	imei := probeDirectIMEI(ctx, slot0)
 	if imei == "" {
-		if resp, err := directProbeAT(ctx, slot0, "AT+CGSN", 900*time.Millisecond); err == nil {
-			imei = extractDirectIMEI(resp)
+		// Brief settle retry for freshly booted modems whose NV IMEI becomes readable shortly after AT ready
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-ctx.Done():
+			_ = b.Close()
+			return nil, ctx.Err()
 		}
+		imei = probeDirectIMEI(ctx, slot0)
 	}
 
-	bridgeID := "usb-" + sanitizeDirectPortID(portName)
-	if imei != "" {
+	bridgeID := ""
+	identitySource := "provisional"
+	provisional := false
+	switch {
+	case imei != "":
 		bridgeID = "usb-" + imei
+		identitySource = "imei"
+	case PortUSBSerial(portName) != "":
+		bridgeID = "usb-sn-" + sanitizeDirectPortID(PortUSBSerial(portName))
+		identitySource = "usb_serial"
+	default:
+		bridgeID = "usb-tmp-" + randomDirectToken()
+		identitySource = "provisional"
+		provisional = true
 	}
 
 	railOK := true
 	b.infoMu.Lock()
 	b.info = BridgeInfo{
-		BridgeID:    bridgeID,
-		Proto:       int(ProtoVer),
-		Firmware:    DirectBridgeFirmware,
-		Slots:       1,
-		RailOK:      &railOK,
-		SlotDesired: []bool{true},
-		UptimeMs:    uint64(time.Since(now).Milliseconds()),
+		BridgeID:            bridgeID,
+		Proto:               int(ProtoVer),
+		Firmware:            DirectBridgeFirmware,
+		Slots:               1,
+		IdentitySource:      identitySource,
+		IdentityProvisional: provisional,
+		RailOK:              &railOK,
+		SlotDesired:         []bool{true},
+		UptimeMs:            uint64(time.Since(now).Milliseconds()),
 	}
 	b.infoMu.Unlock()
 
 	slot0.drainRx()
 	return b, nil
+}
+
+// PromoteDirectIdentity upgrades a provisional direct bridge's identity once a verified
+// 15-digit IMEI is read after boot.
+func (b *Bridge) PromoteDirectIdentity(imei string) (string, bool) {
+	clean := extractDirectIMEI(imei)
+	if !b.direct || clean == "" {
+		return "", false
+	}
+	newID := "usb-" + clean
+	b.infoMu.Lock()
+	defer b.infoMu.Unlock()
+	if !b.info.IdentityProvisional && b.info.BridgeID == newID {
+		return newID, false
+	}
+	b.info.BridgeID = newID
+	b.info.IdentitySource = "imei"
+	b.info.IdentityProvisional = false
+	return newID, true
+}
+
+func probeDirectIMEI(ctx context.Context, slot *SlotPort) string {
+	for _, cmd := range []string{"AT+CGSN=1", "AT+CGSN", "AT+GSN"} {
+		if resp, err := directProbeAT(ctx, slot, cmd, 800*time.Millisecond); err == nil {
+			if imei := extractDirectIMEI(resp); imei != "" {
+				return imei
+			}
+		}
+	}
+	return ""
+}
+
+func randomDirectToken() string {
+	var raw [6]byte
+	if _, err := rand.Read(raw[:]); err == nil {
+		return hex.EncodeToString(raw[:])
+	}
+	return fmt.Sprintf("%x", time.Now().UnixNano()&0xffffffffffff)
 }
 
 func (b *Bridge) directReadLoop(slot *SlotPort) {

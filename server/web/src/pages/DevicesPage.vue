@@ -170,6 +170,14 @@ function signalTone(rssi?: number): string {
               <span v-if="device.vowifiStatus && device.vowifiStatus !== 'idle'" :class="['status', statusClass(device.vowifiStatus)]" style="margin-left: 6px">
                 VoWiFi: {{ device.vowifiStatus === 'registered' ? '已注册' : device.vowifiStatus }}
               </span>
+              <span
+                v-if="device.capabilities?.smsReadyNote"
+                class="status warn"
+                style="margin-left: 6px"
+                :title="device.capabilities.smsReadyNote"
+              >
+                短信初始化告警
+              </span>
             </dd>
           </div>
         </dl>

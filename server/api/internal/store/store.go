@@ -343,7 +343,7 @@ func (s *Store) Dashboard() model.Dashboard {
 		}
 	}
 	for _, cmd := range s.commands {
-		if cmd.Status == "failed" && len(alerts) < 6 {
+		if (cmd.Status == "failed" || cmd.Status == "submitted_unconfirmed") && len(alerts) < 6 {
 			devName := cmd.DeviceID
 			if dev, ok := s.findDeviceLocked(cmd.DeviceID); ok {
 				devName = dev.Name
@@ -1506,6 +1506,9 @@ func (s *Store) CreateEsimSubscription(req model.CreateEsimSubscriptionRequest) 
 	device, _ := s.findDeviceLocked(profile.DeviceID)
 	now := time.Now()
 	subType := normalizeSubscriptionType(req.Type)
+	if req.Enabled && subType == "data_keepalive" && !deviceSupportsDataPing(device) {
+		return model.EsimSubscription{}, wrapStoreErr(ErrValidation, "当前终端模组不支持蜂窝流量 Ping 保活（未适配 AT Ping 指令），请改用「自动短信保活」或「充值提醒」")
+	}
 	intervalDays := clampPositive(req.IntervalDays, 30)
 	startAt := req.StartAt
 	if startAt.IsZero() {
@@ -1549,14 +1552,30 @@ func (s *Store) UpdateEsimSubscription(id string, req model.UpdateEsimSubscripti
 
 	for i := range s.esimSubscriptions {
 		if s.esimSubscriptions[i].ID == id {
-			targetIDs, err := s.validateSubscriptionTargetsLocked(req.TargetIDs)
-			if err != nil {
-				return model.EsimSubscription{}, wrapStoreErr(ErrValidation, err.Error())
+			sub := &s.esimSubscriptions[i]
+			var targetIDs []string
+			if req.Enabled {
+				var err error
+				targetIDs, err = s.validateSubscriptionTargetsLocked(req.TargetIDs)
+				if err != nil {
+					return model.EsimSubscription{}, wrapStoreErr(ErrValidation, err.Error())
+				}
+			} else {
+				// Pausing/disabling a legacy subscription must never be blocked by deleted targets or changed hardware.
+				targetIDs = s.filterExistingTargetIDsLocked(req.TargetIDs)
+				if len(targetIDs) == 0 {
+					targetIDs = s.filterExistingTargetIDsLocked(sub.TargetIDs)
+				}
 			}
 			now := time.Now()
-			sub := &s.esimSubscriptions[i]
+			nextType := normalizeSubscriptionType(req.Type)
+			if req.Enabled && nextType == "data_keepalive" {
+				if device, found := s.findDeviceLocked(sub.DeviceID); found && !deviceSupportsDataPing(device) {
+					return model.EsimSubscription{}, wrapStoreErr(ErrValidation, "当前终端模组不支持蜂窝流量 Ping 保活（未适配 AT Ping 指令），请改用「自动短信保活」或「充值提醒」")
+				}
+			}
 			sub.Enabled = req.Enabled
-			sub.Type = normalizeSubscriptionType(req.Type)
+			sub.Type = nextType
 			sub.IntervalDays = clampPositive(req.IntervalDays, 30)
 			sub.StartAt = req.StartAt
 			if sub.StartAt.IsZero() {
@@ -1625,6 +1644,24 @@ func (s *Store) SubscriptionAppriseTargets(targetIDs []string) []model.AppriseTa
 	return targets
 }
 
+func (s *Store) filterExistingTargetIDsLocked(values []string) []string {
+	cleaned := cleanStrings(values)
+	if len(cleaned) == 0 {
+		return nil
+	}
+	existing := make(map[string]struct{}, len(s.appriseTargets))
+	for _, target := range s.appriseTargets {
+		existing[target.ID] = struct{}{}
+	}
+	out := make([]string, 0, len(cleaned))
+	for _, id := range cleaned {
+		if _, ok := existing[id]; ok {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 func (s *Store) validateSubscriptionTargetsLocked(values []string) ([]string, error) {
 	targetIDs := cleanStrings(values)
 	if len(targetIDs) == 0 {
@@ -1643,6 +1680,26 @@ func (s *Store) validateSubscriptionTargetsLocked(values []string) ([]string, er
 		}
 	}
 	return targetIDs, nil
+}
+
+func deviceSupportsDataPing(device model.Device) bool {
+	if device.Capabilities != nil {
+		if device.Capabilities.DataPingState == model.CapabilityUnsupported {
+			return false
+		}
+		if device.Capabilities.DataPingState == model.CapabilitySupported {
+			return true
+		}
+		return device.Capabilities.DataPing
+	}
+	upper := strings.ToUpper(strings.TrimSpace(device.HardwareModel))
+	if upper == "" {
+		return true
+	}
+	if strings.Contains(upper, "ML307") || strings.Contains(upper, "ML302") || strings.Contains(upper, "ML305") || strings.Contains(upper, "CMIOT") {
+		return true
+	}
+	return false
 }
 
 func (s *Store) StartKeepaliveRun(sub model.EsimSubscription) (model.EsimKeepaliveRun, error) {
@@ -1675,6 +1732,9 @@ func (s *Store) StartKeepaliveRun(sub model.EsimSubscription) (model.EsimKeepali
 	if run.OriginalICCID == "" {
 		run.Stage = "failed"
 		run.Error = "无法识别当前活跃 Profile，已拒绝自动切换"
+	} else if keepaliveType == "data_keepalive" && !deviceSupportsDataPing(device) {
+		run.Stage = "failed"
+		run.Error = "当前终端模组不支持蜂窝流量 Ping 保活，已在切卡前终止任务以避免不必要断网"
 	}
 	s.keepaliveRuns = append(s.keepaliveRuns, run)
 	s.dbUpsertKeepaliveRunLocked(run)
@@ -1751,7 +1811,10 @@ func (s *Store) AdvanceKeepaliveRuns() []model.EsimKeepaliveRun {
 		prevErr := run.Error
 		switch run.Stage {
 		case "pending":
-			if normalizeICCID(run.OriginalICCID) == normalizeICCID(run.TargetICCID) {
+			if run.KeepaliveType == "data_keepalive" && !deviceSupportsDataPing(device) {
+				run.Stage = "failed"
+				run.Error = "当前终端模组不支持蜂窝流量 Ping 保活，已在切卡前终止任务以避免不必要断网"
+			} else if normalizeICCID(run.OriginalICCID) == normalizeICCID(run.TargetICCID) {
 				run.Stage = "ready_to_send"
 			} else {
 				cmd := s.createKeepaliveCommandLocked(device, "esim_enable_profile", map[string]interface{}{"iccid": run.TargetICCID, "keepaliveRunId": run.ID})
@@ -1773,6 +1836,15 @@ func (s *Store) AdvanceKeepaliveRuns() []model.EsimKeepaliveRun {
 		case "ready_to_send":
 			var cmd model.DeviceCommand
 			if run.KeepaliveType == "data_keepalive" {
+				if !deviceSupportsDataPing(device) {
+					run.Error = "当前终端模组不支持蜂窝流量 Ping 保活，已中止发包"
+					if device.ICCID != "" && normalizeICCID(device.ICCID) != normalizeICCID(run.OriginalICCID) {
+						run.CommandID, run.Stage = "", "ready_to_restore"
+					} else {
+						run.Stage = "failed"
+					}
+					break
+				}
 				payload := map[string]interface{}{
 					"host":           firstNonEmpty(run.Phone, "1.1.1.1"),
 					"mode":           firstNonEmpty(run.Message, "60KB"),
@@ -1797,6 +1869,8 @@ func (s *Store) AdvanceKeepaliveRuns() []model.EsimKeepaliveRun {
 			if commandFailed(cmd.Status) {
 				if run.KeepaliveType == "data_keepalive" {
 					run.Error = "蜂窝流量 Ping 保活失败：" + cmd.Result
+				} else if cmd.Status == "submitted_unconfirmed" {
+					run.Error = "保活短信已提交但未收到运营商确认（请勿立即重发）：" + cmd.Result
 				} else {
 					run.Error = "保活短信发送失败：" + cmd.Result
 				}
@@ -1884,7 +1958,7 @@ func commandSucceeded(status string) bool {
 }
 
 func commandFailed(status string) bool {
-	return status == "failed" || status == "error"
+	return status == "failed" || status == "error" || status == "submitted_unconfirmed"
 }
 
 func (s *Store) ClaimDueEsimSubscriptions(now time.Time) []model.EsimSubscription {
@@ -2270,6 +2344,10 @@ func (s *Store) RegisterTerminal(req model.TerminalRegisterRequest) (model.Devic
 		if req.Slot > 0 {
 			device.Slot = req.Slot
 		}
+		if req.Capabilities != nil {
+			capCopy := *req.Capabilities
+			device.Capabilities = &capCopy
+		}
 		if device.Name == "" || device.Name == device.DeviceID {
 			device.Name = firstNonEmpty(req.Name, device.DeviceID)
 		}
@@ -2285,11 +2363,17 @@ func (s *Store) RegisterTerminal(req model.TerminalRegisterRequest) (model.Devic
 		return device, nil
 	}
 	name := firstNonEmpty(req.Name, req.DeviceID)
+	var caps *model.ModemCapabilities
+	if req.Capabilities != nil {
+		capCopy := *req.Capabilities
+		caps = &capCopy
+	}
 	device := model.Device{
 		ID: s.nextIDStringLocked("dev"), DeviceID: req.DeviceID, Name: name, Status: "online",
 		FirmwareVersion: req.FirmwareVersion, HardwareModel: req.HardwareModel,
 		SerialPort: strings.TrimSpace(req.SerialPort), BridgeID: strings.TrimSpace(req.BridgeID), Slot: req.Slot,
-		LastSeenAt: now,
+		Capabilities: caps,
+		LastSeenAt:   now,
 	}
 	s.devices = append(s.devices, device)
 	s.dbUpsertDeviceLocked(device)
@@ -2318,6 +2402,10 @@ func (s *Store) Heartbeat(req model.TerminalHeartbeatRequest) (model.Device, err
 	device.BridgeID = firstNonEmpty(strings.TrimSpace(req.BridgeID), device.BridgeID)
 	if req.Slot > 0 {
 		device.Slot = req.Slot
+	}
+	if req.Capabilities != nil {
+		capCopy := *req.Capabilities
+		device.Capabilities = &capCopy
 	}
 	device.IMEI = firstNonEmpty(strings.TrimSpace(req.IMEI), device.IMEI)
 	if req.ClearSIMIdentity {
