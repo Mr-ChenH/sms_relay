@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import AppIcon from '../components/AppIcon.vue'
 import PaginationBar from '../components/PaginationBar.vue'
@@ -49,6 +49,8 @@ const showEsimTaskDialog = ref(false)
 const profileRefreshBusy = ref(false)
 const taskSubmitting = ref(false)
 const esimQrResult = ref('')
+const esimQrDecoding = ref(false)
+const esimQrDragOver = ref(false)
 const esimQrInput = ref<HTMLInputElement | null>(null)
 const esimTaskForm = ref({ activationCode: '', confirmationCode: '' })
 const confirmationCodeRequired = ref(false)
@@ -377,33 +379,161 @@ function clearEsimTaskForm() {
   esimTaskForm.value = { activationCode: '', confirmationCode: '' }
   confirmationCodeRequired.value = false
   esimQrResult.value = ''
+  esimQrDragOver.value = false
 }
 
-async function readEsimQr(event: Event) {
-  esimQrResult.value = ''
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  if (!file) return
+async function decodeQrBlob(blob: Blob, sourceLabel: string) {
+  if (esimQrDecoding.value) return
+  esimQrDecoding.value = true
+  esimQrResult.value = `正在解析${sourceLabel}...`
   try {
     const { decodeQrFile } = await import('../utils/qr')
-    const value = await decodeQrFile(file)
+    const value = await decodeQrFile(blob)
     if (!value) {
       esimQrResult.value = '未识别到二维码内容，请使用清晰、完整的二维码图片。'
       return
     }
     parseActivationCode(value)
-    esimQrResult.value = value.toUpperCase().startsWith('LPA:')
-      ? (confirmationCodeRequired.value ? '已识别 eSIM 激活码（该套餐要求填写确认码）' : '已识别 eSIM 激活码')
-      : '已识别二维码内容，请确认是否为 eSIM 激活码'
+    if (value.toUpperCase().startsWith('LPA:')) {
+      esimQrResult.value = confirmationCodeRequired.value
+        ? `已从${sourceLabel}识别 eSIM 激活码（该套餐要求填写确认码）`
+        : `已从${sourceLabel}识别 eSIM 激活码`
+      toastSuccess(`已从${sourceLabel}自动填充 eSIM 激活码`)
+    } else {
+      esimQrResult.value = `已从${sourceLabel}识别二维码内容，请确认是否为 eSIM 激活码`
+    }
   } catch (decodeError) {
     esimQrResult.value =
       decodeError instanceof Error && decodeError.message === 'image-load-failed'
         ? '无法读取图片，请转换为 PNG 或 JPG 后重试。'
         : '二维码解析失败，请使用清晰、完整且未裁掉边缘的图片。'
   } finally {
+    esimQrDecoding.value = false
+  }
+}
+
+async function readEsimQr(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  try {
+    await decodeQrBlob(file, '上传图片')
+  } finally {
     input.value = ''
   }
 }
+
+function extractImageFromClipboard(data: DataTransfer | null): File | null {
+  if (!data) return null
+  if (data.items) {
+    for (const item of Array.from(data.items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile()
+        if (file) return file
+      }
+    }
+  }
+  if (data.files) {
+    for (const file of Array.from(data.files)) {
+      if (file.type.startsWith('image/')) return file
+    }
+  }
+  return null
+}
+
+function onWindowPaste(event: ClipboardEvent) {
+  if (!showEsimTaskDialog.value) return
+  const imageFile = extractImageFromClipboard(event.clipboardData)
+  if (imageFile) {
+    event.preventDefault()
+    void decodeQrBlob(imageFile, '粘贴截图')
+    return
+  }
+  // If user pasted raw LPA text while focus is outside text inputs, populate activation code directly.
+  const target = event.target as HTMLElement | null
+  const inEditable = Boolean(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable))
+  if (!inEditable) {
+    const pastedText = event.clipboardData?.getData('text/plain')?.trim() || ''
+    if (pastedText.toUpperCase().startsWith('LPA:1$')) {
+      event.preventDefault()
+      parseActivationCode(pastedText)
+      esimQrResult.value = confirmationCodeRequired.value
+        ? '已粘贴 eSIM 激活码（该套餐要求填写确认码）'
+        : '已粘贴 eSIM 激活码'
+    }
+  }
+}
+
+async function pasteEsimQrFromClipboard() {
+  if (esimQrDecoding.value) return
+  if (!navigator.clipboard || typeof navigator.clipboard.read !== 'function') {
+    esimQrResult.value = '当前非 HTTPS 环境不支持按钮直读剪贴板，请直接按 Ctrl+V / ⌘V 粘贴二维码截图。'
+    toastInfo('请直接按 Ctrl+V / ⌘V 粘贴二维码截图')
+    return
+  }
+  try {
+    const items = await navigator.clipboard.read()
+    for (const item of items) {
+      const imageType = item.types.find((t) => t.startsWith('image/'))
+      if (imageType) {
+        const blob = await item.getType(imageType)
+        await decodeQrBlob(blob, '剪贴板图片')
+        return
+      }
+    }
+    for (const item of items) {
+      if (item.types.includes('text/plain')) {
+        const textBlob = await item.getType('text/plain')
+        const text = (await textBlob.text()).trim()
+        if (text.toUpperCase().startsWith('LPA:')) {
+          parseActivationCode(text)
+          esimQrResult.value = confirmationCodeRequired.value
+            ? '已从剪贴板填入 eSIM 激活码（该套餐要求填写确认码）'
+            : '已从剪贴板填入 eSIM 激活码'
+          toastSuccess('已从剪贴板填入 eSIM 激活码')
+          return
+        }
+      }
+    }
+    esimQrResult.value = '剪贴板中未检测到二维码图片或 LPA 激活码，请先截图/复制后重试。'
+  } catch {
+    esimQrResult.value = '无法通过按钮读取剪贴板（可能未授权或非 HTTPS），请直接按 Ctrl+V / ⌘V 粘贴截图。'
+    toastInfo('请直接按 Ctrl+V / ⌘V 粘贴二维码截图')
+  }
+}
+
+function onQrDragOver(event: DragEvent) {
+  event.preventDefault()
+  esimQrDragOver.value = true
+}
+
+function onQrDragLeave() {
+  esimQrDragOver.value = false
+}
+
+function onQrDrop(event: DragEvent) {
+  event.preventDefault()
+  esimQrDragOver.value = false
+  const file = extractImageFromClipboard(event.dataTransfer)
+  if (!file) {
+    esimQrResult.value = '请拖入 PNG、JPG 或 WebP 格式的二维码图片。'
+    return
+  }
+  void decodeQrBlob(file, '拖入图片')
+}
+
+watch(showEsimTaskDialog, (open) => {
+  if (open) {
+    window.addEventListener('paste', onWindowPaste)
+  } else {
+    window.removeEventListener('paste', onWindowPaste)
+    esimQrDragOver.value = false
+  }
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('paste', onWindowPaste)
+})
 
 async function createEsimTask() {
   if (taskSubmitting.value || !selectedDeviceId.value) return
@@ -815,10 +945,27 @@ async function createEsimTask() {
         <div class="esim-form-body">
           <div class="alert">下载由服务端 LPA 通过加密 SM-DP+ 连接与 USB 透明桥完成，期间请勿拔除 USB 线。</div>
           <input ref="esimQrInput" class="visually-hidden" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" @change="readEsimQr">
-          <button class="qr-upload" type="button" @click="esimQrInput?.click()">
-            <b>上传运营商 eSIM 二维码图片</b>
-            <span>{{ esimQrResult || '支持 PNG、JPG、WebP 截图或照片自动解析（优先调用浏览器原生识别）' }}</span>
-          </button>
+          <div
+            :class="['qr-upload', { 'is-dragover': esimQrDragOver }]"
+            role="button"
+            tabindex="0"
+            @click="esimQrInput?.click()"
+            @keydown.enter.prevent="esimQrInput?.click()"
+            @dragover="onQrDragOver"
+            @dragleave="onQrDragLeave"
+            @drop="onQrDrop"
+          >
+            <b>上传、拖拽或 Ctrl+V 粘贴运营商 eSIM 二维码图片</b>
+            <span>{{ esimQrResult || '支持 PNG、JPG、WebP 截图自动解析，弹窗内可直接按 Ctrl+V / ⌘V 粘贴截图' }}</span>
+            <div class="qr-upload-actions">
+              <button class="btn small" type="button" :disabled="esimQrDecoding" @click.stop="esimQrInput?.click()">
+                选择图片文件
+              </button>
+              <button class="btn small" type="button" :disabled="esimQrDecoding" @click.stop="pasteEsimQrFromClipboard">
+                {{ esimQrDecoding ? '正在解析...' : '粘贴剪贴板图片' }}
+              </button>
+            </div>
+          </div>
           <div class="esim-form-divider"><span>或手动粘贴激活码</span></div>
           <div class="form-section">
             <label>LPA 激活码</label>

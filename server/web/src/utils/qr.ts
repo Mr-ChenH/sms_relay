@@ -34,7 +34,7 @@ function canvasFromSource(source: CanvasImageSource, width: number, height: numb
   return canvas
 }
 
-async function loadImage(file: File): Promise<{ source: CanvasImageSource; width: number; height: number; close: () => void }> {
+async function loadImage(file: Blob): Promise<{ source: CanvasImageSource; width: number; height: number; close: () => void }> {
   if ('createImageBitmap' in window) {
     try {
       const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' })
@@ -107,7 +107,7 @@ async function detectNative(source: CanvasImageSource) {
   }
 }
 
-export async function decodeQrFile(file: File) {
+export async function decodeQrFile(file: Blob) {
   const image = await loadImage(file)
 
   try {
