@@ -96,7 +96,9 @@ func (clm920Driver) SupportsDataPing() bool { return false }
 func (clm920Driver) DataPingState() model.CapabilityState { return model.CapabilityUnsupported }
 
 // CLM920 voice support varies across firmware/hardware sub-variants; keep tri-state unknown until verified.
-func (clm920Driver) CellularVoiceState(_ string) model.CapabilityState { return model.CapabilityUnknown }
+func (clm920Driver) CellularVoiceState(_ string) model.CapabilityState {
+	return model.CapabilityUnknown
+}
 
 func (clm920Driver) SupportsCellularVoice(_ string) bool { return false }
 
@@ -120,7 +122,9 @@ func (quectelDriver) SupportsDataPing() bool { return false }
 
 func (quectelDriver) DataPingState() model.CapabilityState { return model.CapabilityUnsupported }
 
-func (quectelDriver) CellularVoiceState(_ string) model.CapabilityState { return model.CapabilityUnknown }
+func (quectelDriver) CellularVoiceState(_ string) model.CapabilityState {
+	return model.CapabilityUnknown
+}
 
 func (quectelDriver) SupportsCellularVoice(_ string) bool { return false }
 
@@ -144,7 +148,9 @@ func (simcomDriver) SupportsDataPing() bool { return false }
 
 func (simcomDriver) DataPingState() model.CapabilityState { return model.CapabilityUnsupported }
 
-func (simcomDriver) CellularVoiceState(_ string) model.CapabilityState { return model.CapabilityUnknown }
+func (simcomDriver) CellularVoiceState(_ string) model.CapabilityState {
+	return model.CapabilityUnknown
+}
 
 func (simcomDriver) SupportsCellularVoice(_ string) bool { return false }
 
@@ -169,7 +175,9 @@ func (genericDriver) SupportsDataPing() bool { return false }
 func (genericDriver) DataPingState() model.CapabilityState { return model.CapabilityUnsupported }
 
 // Generic driver is intentionally conservative: unverified modems are reported as unknown/false.
-func (genericDriver) CellularVoiceState(_ string) model.CapabilityState { return model.CapabilityUnknown }
+func (genericDriver) CellularVoiceState(_ string) model.CapabilityState {
+	return model.CapabilityUnknown
+}
 
 func (genericDriver) SupportsCellularVoice(_ string) bool { return false }
 

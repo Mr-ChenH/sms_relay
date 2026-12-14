@@ -96,35 +96,35 @@ type SlotSession struct {
 	lifecycleMu           sync.Mutex
 	done                  chan struct{}
 
-	stateMu            sync.RWMutex
-	modemModel         string
-	driver             ModemDriver
-	imei               string
-	imeiProbed         bool
-	simAbsent          bool
-	iccid              string
-	imsi               string
-	eid                string
-	esimInfo           esim.EUICCInfo
-	operator           string
-	activeProfileHint  string
-	csca               string
-	detectedPhone      string
-	lastCLIP           string
-	csq                int
-	rssi               int
-	atFailStreak       int
-	esimSupported      bool
-	simAPDUState       model.CapabilityState
-	esimState          model.CapabilityState
-	smsSendReady       bool
-	smsRecvReady       bool
-	smsStorage         string
-	smsReadyNote       string
-	onIdentityPromote  func(ss *SlotSession, oldDeviceID, imei string) (string, bool)
-	onCellularCall     func(CellularCallEvent)
-	imsSMSSender       func(ctx context.Context, deviceID, phone, body string, preferIMS bool) (string, bool, error)
-	onProfileSwitched  func(deviceID, iccid string)
+	stateMu           sync.RWMutex
+	modemModel        string
+	driver            ModemDriver
+	imei              string
+	imeiProbed        bool
+	simAbsent         bool
+	iccid             string
+	imsi              string
+	eid               string
+	esimInfo          esim.EUICCInfo
+	operator          string
+	activeProfileHint string
+	csca              string
+	detectedPhone     string
+	lastCLIP          string
+	csq               int
+	rssi              int
+	atFailStreak      int
+	esimSupported     bool
+	simAPDUState      model.CapabilityState
+	esimState         model.CapabilityState
+	smsSendReady      bool
+	smsRecvReady      bool
+	smsStorage        string
+	smsReadyNote      string
+	onIdentityPromote func(ss *SlotSession, oldDeviceID, imei string) (string, bool)
+	onCellularCall    func(CellularCallEvent)
+	imsSMSSender      func(ctx context.Context, deviceID, phone, body string, preferIMS bool) (string, bool, error)
+	onProfileSwitched func(deviceID, iccid string)
 }
 
 type wireEngine struct {

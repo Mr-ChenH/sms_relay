@@ -22,6 +22,7 @@ var reDirectIMEI = regexp.MustCompile(`\b\d{15}\b`)
 //  2. Reliable physical USB serial number ("usb-sn-<serial>")
 //  3. Unique ephemeral provisional identity ("usb-tmp-<rand>") with IdentityProvisional=true
 //     so two distinct physical modems on the same OS port NEVER inherit each other's device record.
+//
 // On failure, rwc is closed and an error is returned.
 func ConnectDirectModem(ctx context.Context, portName string, rwc io.ReadWriteCloser) (*Bridge, error) {
 	now := time.Now()

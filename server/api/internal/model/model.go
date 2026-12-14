@@ -16,16 +16,16 @@ type BridgeSlotStatus struct {
 }
 
 type BridgeStatus struct {
-	Port        string             `json:"port"`
+	Port                string             `json:"port"`
 	BridgeID            string             `json:"bridgeId"`
 	Firmware            string             `json:"firmware"`
 	IdentityProvisional bool               `json:"identityProvisional,omitempty"`
 	Slots               int                `json:"slots"`
-	ActiveSlots int                `json:"activeSlots"`
-	DeviceIDs   []string           `json:"deviceIds"`
-	SlotStates  []BridgeSlotStatus `json:"slotStates,omitempty"`
-	FreeHeapKB  int                `json:"freeHeapKb"`
-	UptimeSec   int64              `json:"uptimeSec"`
+	ActiveSlots         int                `json:"activeSlots"`
+	DeviceIDs           []string           `json:"deviceIds"`
+	SlotStates          []BridgeSlotStatus `json:"slotStates,omitempty"`
+	FreeHeapKB          int                `json:"freeHeapKb"`
+	UptimeSec           int64              `json:"uptimeSec"`
 }
 
 type CapabilityState string
@@ -72,29 +72,29 @@ type Device struct {
 	BridgeID                   string             `json:"bridgeId,omitempty"`
 	Slot                       int                `json:"slot,omitempty"`
 	Capabilities               *ModemCapabilities `json:"capabilities,omitempty"`
-	IMEI                       string    `json:"imei,omitempty"`
-	IMSI                       string    `json:"imsi,omitempty"`
-	SMSC                       string    `json:"smsc,omitempty"`
-	VoWiFiStatus               string    `json:"vowifiStatus,omitempty"`
-	VoWiFiSummary              string    `json:"vowifiSummary,omitempty"`
-	ICCID                      string    `json:"iccid"`
-	EID                        string    `json:"eid"`
-	EsimProfileVersion         string    `json:"esimProfileVersion"`
-	EsimSVN                    string    `json:"esimSvn"`
-	EsimFirmwareVersion        string    `json:"esimFirmwareVersion"`
-	EsimGlobalPlatformVersion  string    `json:"esimGlobalPlatformVersion"`
-	EsimCategory               string    `json:"esimCategory"`
-	EsimSASAccreditationNumber string    `json:"esimSasAccreditationNumber"`
-	EsimInstalledApplications  uint32    `json:"esimInstalledApplications"`
-	EsimFreeNVMemory           uint32    `json:"esimFreeNvMemory"`
-	EsimFreeVolatileMemory     uint32    `json:"esimFreeVolatileMemory"`
-	Operator                   string    `json:"operator"`
-	PhoneNumber                string    `json:"phoneNumber"`
-	CellularRSSI               int       `json:"cellularRssi"`
-	CellularCSQ                int       `json:"cellularCsq"`
-	FreeHeapKB                 int       `json:"freeHeapKb"`
-	Uptime                     string    `json:"uptime"`
-	LastSeenAt                 time.Time `json:"lastSeenAt"`
+	IMEI                       string             `json:"imei,omitempty"`
+	IMSI                       string             `json:"imsi,omitempty"`
+	SMSC                       string             `json:"smsc,omitempty"`
+	VoWiFiStatus               string             `json:"vowifiStatus,omitempty"`
+	VoWiFiSummary              string             `json:"vowifiSummary,omitempty"`
+	ICCID                      string             `json:"iccid"`
+	EID                        string             `json:"eid"`
+	EsimProfileVersion         string             `json:"esimProfileVersion"`
+	EsimSVN                    string             `json:"esimSvn"`
+	EsimFirmwareVersion        string             `json:"esimFirmwareVersion"`
+	EsimGlobalPlatformVersion  string             `json:"esimGlobalPlatformVersion"`
+	EsimCategory               string             `json:"esimCategory"`
+	EsimSASAccreditationNumber string             `json:"esimSasAccreditationNumber"`
+	EsimInstalledApplications  uint32             `json:"esimInstalledApplications"`
+	EsimFreeNVMemory           uint32             `json:"esimFreeNvMemory"`
+	EsimFreeVolatileMemory     uint32             `json:"esimFreeVolatileMemory"`
+	Operator                   string             `json:"operator"`
+	PhoneNumber                string             `json:"phoneNumber"`
+	CellularRSSI               int                `json:"cellularRssi"`
+	CellularCSQ                int                `json:"cellularCsq"`
+	FreeHeapKB                 int                `json:"freeHeapKb"`
+	Uptime                     string             `json:"uptime"`
+	LastSeenAt                 time.Time          `json:"lastSeenAt"`
 }
 
 type UpdateDeviceRequest struct {
