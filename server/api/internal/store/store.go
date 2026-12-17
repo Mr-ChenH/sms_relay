@@ -51,6 +51,7 @@ type Store struct {
 	audit             []model.AuditLog
 	commands          []model.DeviceCommand
 	mcpSettings       model.MCPSettings
+	callTranslation   model.CallTranslationConfig
 	nextID            int
 	smsEpoch          string
 	smsVersion        uint64
@@ -3421,12 +3422,25 @@ func (s *Store) UpdateDeviceVoWiFiRuntime(deviceID, status, summary string) {
 	s.emitEventLocked("device.updated", dev)
 }
 
+func cloneCallRecord(rec model.CallRecord) model.CallRecord {
+	if len(rec.Transcript) > 0 {
+		cp := make([]model.CallTranscriptSegment, len(rec.Transcript))
+		copy(cp, rec.Transcript)
+		rec.Transcript = cp
+	}
+	return rec
+}
+
 func (s *Store) CallRecords(deviceID string) []model.CallRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	filter := strings.TrimSpace(deviceID)
 	if filter == "" || filter == "all" {
-		return append([]model.CallRecord{}, s.callRecords...)
+		out := make([]model.CallRecord, len(s.callRecords))
+		for i, item := range s.callRecords {
+			out[i] = cloneCallRecord(item)
+		}
+		return out
 	}
 	var matchDevID string
 	if dev, ok := s.findDeviceLocked(filter); ok {
@@ -3435,7 +3449,7 @@ func (s *Store) CallRecords(deviceID string) []model.CallRecord {
 	out := make([]model.CallRecord, 0, len(s.callRecords))
 	for _, item := range s.callRecords {
 		if item.DeviceID == filter || (matchDevID != "" && item.DeviceID == matchDevID) {
-			out = append(out, item)
+			out = append(out, cloneCallRecord(item))
 		}
 	}
 	return out
@@ -3465,22 +3479,65 @@ func (s *Store) SaveCallRecord(rec model.CallRecord) model.CallRecord {
 	}
 	for i := range s.callRecords {
 		if s.callRecords[i].ID == rec.ID {
+			if len(s.callRecords[i].Transcript) > 0 {
+				rec.Transcript = s.callRecords[i].Transcript
+			} else if len(rec.Transcript) > 0 {
+				rec = cloneCallRecord(rec)
+			}
 			s.callRecords[i] = rec
-			s.dbUpsertCallRecordLocked(rec)
-			s.emitEventLocked("call.updated", rec)
-			return rec
+			out := cloneCallRecord(rec)
+			s.dbUpsertCallRecordLocked(out)
+			s.emitEventLocked("call.updated", out)
+			return out
 		}
 	}
+	rec = cloneCallRecord(rec)
 	s.callRecords = append([]model.CallRecord{rec}, s.callRecords...)
-	s.dbUpsertCallRecordLocked(rec)
+	out := cloneCallRecord(rec)
+	s.dbUpsertCallRecordLocked(out)
 	if len(s.callRecords) > maxRetainedCallRecords {
 		for _, old := range s.callRecords[maxRetainedCallRecords:] {
 			s.dbDeleteCallRecordLocked(old.ID)
 		}
 		s.callRecords = s.callRecords[:maxRetainedCallRecords]
 	}
-	s.emitEventLocked("call.updated", rec)
-	return rec
+	s.emitEventLocked("call.updated", out)
+	return out
+}
+
+func (s *Store) AppendCallTranscript(callID string, seg model.CallTranscriptSegment) (model.CallRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	target := strings.TrimSpace(callID)
+	for i := range s.callRecords {
+		if s.callRecords[i].ID == target {
+			if seg.ID == "" {
+				seg.ID = s.nextIDStringLocked("tr")
+				s.dbSaveNextIDLocked()
+			}
+			if seg.Timestamp.IsZero() {
+				seg.Timestamp = time.Now()
+			}
+			nextTranscript := make([]model.CallTranscriptSegment, len(s.callRecords[i].Transcript)+1)
+			copy(nextTranscript, s.callRecords[i].Transcript)
+			nextTranscript[len(s.callRecords[i].Transcript)] = seg
+			if len(nextTranscript) > 300 {
+				nextTranscript = append([]model.CallTranscriptSegment(nil), nextTranscript[len(nextTranscript)-300:]...)
+			}
+			s.callRecords[i].Transcript = nextTranscript
+			if seg.Error == "" {
+				s.callRecords[i].TranslateError = ""
+			} else {
+				s.callRecords[i].TranslateError = seg.Error
+			}
+			out := cloneCallRecord(s.callRecords[i])
+			s.dbUpsertCallRecordLocked(out)
+			s.emitEventLocked("call.updated", out)
+			return out, true
+		}
+	}
+	return model.CallRecord{}, false
 }
 
 func (s *Store) DeleteCallRecord(id string) error {

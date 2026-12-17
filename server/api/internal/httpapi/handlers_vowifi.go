@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"sms-forwarding/server/api/internal/model"
+	"sms-forwarding/server/api/internal/store"
+	"sms-forwarding/server/api/internal/vowifi"
 )
 
 func redactVoWiFiConfig(cfg model.VoWiFiConfig) model.VoWiFiConfig {
@@ -187,6 +189,98 @@ func (s *Server) muteCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: rec})
+}
+
+func (s *Server) translateCall(w http.ResponseWriter, r *http.Request) {
+	if s.vowifi == nil {
+		writeJSON(w, http.StatusServiceUnavailable, model.APIResponse{Success: false, Error: "通话引擎未就绪"})
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	rec, err := s.vowifi.SetCallTranslation(strings.TrimSpace(r.PathValue("id")), req.Enabled)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, model.APIResponse{Success: false, Error: err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: rec})
+}
+
+func redactCallTranslationConfig(cfg model.CallTranslationConfig) model.CallTranslationConfig {
+	if strings.TrimSpace(cfg.OpenAIAPIKey) != "" {
+		cfg.HasOpenAIAPIKey = true
+		cfg.OpenAIAPIKey = ""
+	}
+	if strings.TrimSpace(cfg.ChatAPIKey) != "" {
+		cfg.HasChatAPIKey = true
+		cfg.ChatAPIKey = ""
+	}
+	if strings.TrimSpace(cfg.GeminiAPIKey) != "" {
+		cfg.HasGeminiAPIKey = true
+		cfg.GeminiAPIKey = ""
+	}
+	if raw := strings.TrimSpace(cfg.ProxyURL); raw != "" {
+		if u, err := url.Parse(raw); err == nil && u.User != nil {
+			if _, hasPass := u.User.Password(); hasPass {
+				cfg.HasProxyPassword = true
+				u.User = url.UserPassword(u.User.Username(), "***")
+				cfg.ProxyURL = u.String()
+			}
+		}
+	}
+	return cfg
+}
+
+func (s *Server) getCallTranslationConfig(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, model.APIResponse{
+		Success: true,
+		Data:    redactCallTranslationConfig(s.store.CallTranslationConfig()),
+	})
+}
+
+func (s *Server) updateCallTranslationConfig(w http.ResponseWriter, r *http.Request) {
+	var req model.CallTranslationConfig
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	saved, err := s.store.UpdateCallTranslationConfig(req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, model.APIResponse{
+		Success: true,
+		Data:    redactCallTranslationConfig(saved),
+	})
+}
+
+func (s *Server) testCallTranslationConfig(w http.ResponseWriter, r *http.Request) {
+	existing := s.store.CallTranslationConfig()
+	cfg := existing
+	if r.ContentLength != 0 {
+		var req model.CallTranslationConfig
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		cfg = store.ResolveCallTranslationConfig(req, existing)
+	}
+	if err := store.ValidateCallTranslationURLs(cfg); err != nil {
+		writeJSON(w, http.StatusOK, model.APIResponse{
+			Success: true,
+			Data: model.CallTranslationTestResult{
+				OK:       false,
+				Provider: cfg.Provider,
+				Detail:   err.Error(),
+			},
+		})
+		return
+	}
+	result := vowifi.TestCallTranslationConfig(r.Context(), cfg)
+	writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: result})
 }
 
 func (s *Server) deleteCall(w http.ResponseWriter, r *http.Request) {

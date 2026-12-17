@@ -556,21 +556,65 @@ type VoWiFiStateSnapshot struct {
 	UpdatedAt      time.Time `json:"updatedAt"`
 }
 
+type CallTranscriptSegment struct {
+	ID         string    `json:"id"`
+	Speaker    string    `json:"speaker"` // "remote"
+	Original   string    `json:"original"`
+	Translated string    `json:"translated,omitempty"`
+	Error      string    `json:"error,omitempty"`
+	Timestamp  time.Time `json:"timestamp"`
+}
+
 type CallRecord struct {
-	ID           string     `json:"id"`
-	DeviceID     string     `json:"deviceId"`
-	DeviceName   string     `json:"deviceName"`
-	Channel      string     `json:"channel"`
-	Direction    string     `json:"direction"`
-	RemoteNumber string     `json:"remoteNumber"`
-	State        string     `json:"state"`
-	Codec        string     `json:"codec,omitempty"`
-	Muted        bool       `json:"muted,omitempty"`
-	Cause        string     `json:"cause,omitempty"`
-	StartedAt    time.Time  `json:"startedAt"`
-	AnsweredAt   *time.Time `json:"answeredAt,omitempty"`
-	EndedAt      *time.Time `json:"endedAt,omitempty"`
-	DurationSec  int        `json:"durationSec"`
+	ID               string                  `json:"id"`
+	DeviceID         string                  `json:"deviceId"`
+	DeviceName       string                  `json:"deviceName"`
+	Channel          string                  `json:"channel"`
+	Direction        string                  `json:"direction"`
+	RemoteNumber     string                  `json:"remoteNumber"`
+	State            string                  `json:"state"`
+	Codec            string                  `json:"codec,omitempty"`
+	Muted            bool                    `json:"muted,omitempty"`
+	Cause            string                  `json:"cause,omitempty"`
+	TranslateEnabled bool                    `json:"translateEnabled,omitempty"`
+	TranslateError   string                  `json:"translateError,omitempty"`
+	Transcript       []CallTranscriptSegment `json:"transcript,omitempty"`
+	StartedAt        time.Time               `json:"startedAt"`
+	AnsweredAt       *time.Time              `json:"answeredAt,omitempty"`
+	EndedAt          *time.Time              `json:"endedAt,omitempty"`
+	DurationSec      int                     `json:"durationSec"`
+}
+
+type CallTranslationConfig struct {
+	Enabled          bool      `json:"enabled"`
+	AutoStart        bool      `json:"autoStart"`
+	Provider         string    `json:"provider"` // "openai" | "gemini"
+	SourceLanguage   string    `json:"sourceLanguage,omitempty"`
+	TargetLanguage   string    `json:"targetLanguage,omitempty"`
+	OpenAIBaseURL    string    `json:"openaiBaseUrl,omitempty"`
+	OpenAIAPIKey     string    `json:"openaiApiKey,omitempty"`
+	HasOpenAIAPIKey  bool      `json:"hasOpenaiApiKey,omitempty"`
+	ASRModel         string    `json:"asrModel,omitempty"`
+	ChatBaseURL      string    `json:"chatBaseUrl,omitempty"`
+	ChatAPIKey       string    `json:"chatApiKey,omitempty"`
+	HasChatAPIKey    bool      `json:"hasChatApiKey,omitempty"`
+	ChatModel        string    `json:"chatModel,omitempty"`
+	GeminiBaseURL    string    `json:"geminiBaseUrl,omitempty"`
+	GeminiAPIKey     string    `json:"geminiApiKey,omitempty"`
+	HasGeminiAPIKey  bool      `json:"hasGeminiApiKey,omitempty"`
+	GeminiModel      string    `json:"geminiModel,omitempty"`
+	ProxyURL         string    `json:"proxyUrl,omitempty"`
+	HasProxyPassword bool      `json:"hasProxyPassword,omitempty"`
+	UpdatedAt        time.Time `json:"updatedAt"`
+}
+
+type CallTranslationTestResult struct {
+	OK               bool   `json:"ok"`
+	Provider         string `json:"provider"`
+	LatencyMS        int64  `json:"latencyMs"`
+	SampleOriginal   string `json:"sampleOriginal,omitempty"`
+	SampleTranslated string `json:"sampleTranslated,omitempty"`
+	Detail           string `json:"detail,omitempty"`
 }
 
 type DialCallRequest struct {

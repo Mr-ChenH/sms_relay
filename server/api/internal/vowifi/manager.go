@@ -37,7 +37,9 @@ type StoreBackend interface {
 	CallRecords(deviceID string) []model.CallRecord
 	NextCallID() string
 	SaveCallRecord(rec model.CallRecord) model.CallRecord
+	AppendCallTranscript(callID string, seg model.CallTranscriptSegment) (model.CallRecord, bool)
 	DeleteCallRecord(id string) error
+	CallTranslationConfig() model.CallTranslationConfig
 	StoreTerminalSMS(req model.TerminalSMSRequest) (model.SMSMessage, bool, error)
 	StoreTerminalLogs(req model.TerminalLogRequest) error
 }
@@ -66,13 +68,15 @@ type deviceRunner struct {
 }
 
 type activeCall struct {
-	mu         sync.Mutex
-	record     model.CallRecord
-	terminalID string
-	imsCall    *imsvoice.Call
-	imsCallID  string
-	dialCancel context.CancelFunc
-	audio      *CallAudioBridge
+	mu              sync.Mutex
+	record          model.CallRecord
+	terminalID      string
+	imsCall         *imsvoice.Call
+	imsCallID       string
+	dialCancel      context.CancelFunc
+	audio           *CallAudioBridge
+	translator      *callTranslatorSession
+	translateOptOut bool
 }
 
 type dynamicCallEndpoint struct {
@@ -1178,6 +1182,7 @@ func (m *Manager) runVoWiFiOutgoingDial(ctx context.Context, ac *activeCall, dev
 	saved := m.store.SaveCallRecord(ac.record)
 	ac.record = saved
 	ac.mu.Unlock()
+	m.maybeAutoStartCallTranslation(ac)
 }
 
 func (m *Manager) handleIncomingIMSCall(dev model.Device, inc ims.IncomingCall) {
@@ -1261,6 +1266,7 @@ func (m *Manager) handleIMSCallEvent(dev model.Device, ev ims.CallEvent) {
 		ac.record.State = "early_media"
 		ac.record = m.store.SaveCallRecord(ac.record)
 		ac.mu.Unlock()
+		m.maybeAutoStartCallTranslation(ac)
 
 	case imsvoice.CallStateAnswering:
 		ac.mu.Lock()
@@ -1281,6 +1287,7 @@ func (m *Manager) handleIMSCallEvent(dev model.Device, ev ims.CallEvent) {
 		}
 		ac.record = m.store.SaveCallRecord(ac.record)
 		ac.mu.Unlock()
+		m.maybeAutoStartCallTranslation(ac)
 
 	case imsvoice.CallStateEnded:
 		m.finishActiveCall(ac, "ended", ev.Cause)
@@ -1375,6 +1382,7 @@ func (m *Manager) Answer(ctx context.Context, callID string) (model.CallRecord, 
 		rec := m.store.SaveCallRecord(ac.record)
 		ac.record = rec
 		ac.mu.Unlock()
+		m.maybeAutoStartCallTranslation(ac)
 		return rec, nil
 	}
 
@@ -1449,6 +1457,112 @@ func (m *Manager) SetMute(callID string, muted bool) (model.CallRecord, error) {
 	if ac.audio != nil {
 		ac.audio.SetMuted(muted)
 	}
+	rec := m.store.SaveCallRecord(ac.record)
+	ac.record = rec
+	ac.mu.Unlock()
+	return rec, nil
+}
+
+func (m *Manager) maybeAutoStartCallTranslation(ac *activeCall) {
+	if ac == nil {
+		return
+	}
+	cfg := m.store.CallTranslationConfig()
+	if !cfg.Enabled || !cfg.AutoStart {
+		return
+	}
+	if ValidateCallTranslationConfig(cfg) != nil {
+		return
+	}
+	ac.mu.Lock()
+	already := ac.translator != nil || ac.translateOptOut || ac.audio == nil || ac.record.EndedAt != nil
+	callID := ac.record.ID
+	ac.mu.Unlock()
+	if already {
+		return
+	}
+	_, _ = m.SetCallTranslation(callID, true)
+}
+
+func (m *Manager) SetCallTranslation(callID string, enabled bool) (model.CallRecord, error) {
+	ac := m.getActiveCall(callID)
+	if ac == nil {
+		return model.CallRecord{}, errors.New("当前无活动通话")
+	}
+
+	ac.mu.Lock()
+	if !enabled {
+		ac.translateOptOut = true
+		tr := ac.translator
+		ac.translator = nil
+		ac.record.TranslateEnabled = false
+		ac.record.TranslateError = ""
+		rec := m.store.SaveCallRecord(ac.record)
+		ac.record = rec
+		ac.mu.Unlock()
+		if tr != nil {
+			tr.Stop(false)
+		}
+		return rec, nil
+	}
+	if ac.audio == nil || ac.record.Channel != "vowifi" {
+		ac.mu.Unlock()
+		return model.CallRecord{}, errors.New("实时语音识别翻译仅支持 Wi-Fi Calling 通话音频流")
+	}
+	if ac.translator != nil {
+		rec := ac.record
+		ac.mu.Unlock()
+		return rec, nil
+	}
+	bridge := ac.audio
+	id := ac.record.ID
+	ac.translateOptOut = false
+	ac.mu.Unlock()
+
+	cfg := m.store.CallTranslationConfig()
+	if err := ValidateCallTranslationConfig(cfg); err != nil {
+		return model.CallRecord{}, err
+	}
+	tr, err := startCallTranslator(
+		m.root,
+		bridge,
+		cfg,
+		func(seg model.CallTranscriptSegment) {
+			if updated, ok := m.store.AppendCallTranscript(id, seg); ok {
+				ac.mu.Lock()
+				ac.record.Transcript = updated.Transcript
+				ac.record.TranslateError = updated.TranslateError
+				ac.mu.Unlock()
+			}
+		},
+		func(errMsg string) {
+			ac.mu.Lock()
+			if ac.record.TranslateEnabled && ac.record.EndedAt == nil {
+				ac.record.TranslateError = errMsg
+				ac.record = m.store.SaveCallRecord(ac.record)
+			}
+			ac.mu.Unlock()
+		},
+	)
+	if err != nil {
+		return model.CallRecord{}, err
+	}
+
+	ac.mu.Lock()
+	if ac.record.EndedAt != nil {
+		ac.mu.Unlock()
+		tr.Stop(false)
+		return ac.record, errors.New("通话已结束")
+	}
+	if ac.translator != nil {
+		rec := ac.record
+		ac.mu.Unlock()
+		tr.Stop(false)
+		return rec, nil
+	}
+	ac.translator = tr
+	ac.record.TranslateEnabled = true
+	ac.record.TranslateError = ""
 	rec := m.store.SaveCallRecord(ac.record)
 	ac.record = rec
 	ac.mu.Unlock()
@@ -1718,9 +1832,12 @@ func (m *Manager) finishActiveCall(ac *activeCall, finalState, cause string) mod
 	if strings.TrimSpace(cause) != "" && ac.record.Cause == "" {
 		ac.record.Cause = strings.TrimSpace(cause)
 	}
+	ac.record.TranslateEnabled = false
 	saved := m.store.SaveCallRecord(ac.record)
 	ac.record = saved
 	audio := ac.audio
+	tr := ac.translator
+	ac.translator = nil
 	dialCancel := ac.dialCancel
 	ac.dialCancel = nil
 	ac.mu.Unlock()
@@ -1729,6 +1846,9 @@ func (m *Manager) finishActiveCall(ac *activeCall, finalState, cause string) mod
 	delete(m.activeCalls, id)
 	m.mu.Unlock()
 
+	if tr != nil {
+		tr.Stop(true)
+	}
 	if audio != nil {
 		audio.Stop()
 	}

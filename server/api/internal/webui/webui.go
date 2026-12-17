@@ -28,10 +28,14 @@ func Handler(directory string) (http.Handler, bool) {
 			name = "index.html"
 		}
 		if info, err := fs.Stat(root, name); err != nil || info.IsDir() {
+			w.Header().Set("Cache-Control", "no-cache")
 			clone := r.Clone(r.Context())
 			clone.URL.Path = "/"
 			files.ServeHTTP(w, clone)
 			return
+		}
+		if name == "index.html" {
+			w.Header().Set("Cache-Control", "no-cache")
 		}
 		files.ServeHTTP(w, r)
 	}), true

@@ -1,10 +1,19 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
+import TranscriptList from '../components/TranscriptList.vue'
 import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
-import type { CallRecord, Device, USSDResponse, VoWiFiConfig, VoWiFiStateSnapshot } from '../types'
+import type {
+  CallRecord,
+  CallTranslationConfig,
+  CallTranslationTestResult,
+  Device,
+  USSDResponse,
+  VoWiFiConfig,
+  VoWiFiStateSnapshot
+} from '../types'
 import type { AudioBridgeStatus } from '../utils/callAudio'
-import { formatTime, shortDeviceName, statusClass } from '../utils/ui'
+import { copyText, formatTime, shortDeviceName, statusClass } from '../utils/ui'
 
 const selectedDeviceId = defineModel<string>('selectedDeviceId', { required: true })
 const dialNumber = defineModel<string>('dialNumber', { required: true })
@@ -21,6 +30,25 @@ const sipTransportOptions: UiSelectOption[] = [
   { value: 'udp', label: 'UDP' }
 ]
 
+const translationProviderOptions: UiSelectOption[] = [
+  { value: 'openai', label: 'OpenAI 兼容 API（Whisper + Chat / Groq / 硅基流动）' },
+  { value: 'gemini', label: 'Google Gemini 原生音频（单次直出原文+译文）' }
+]
+
+const sourceLanguageOptions: UiSelectOption[] = [
+  { value: 'en', label: '英语 (en)' },
+  { value: 'auto', label: '自动检测 (auto)' },
+  { value: 'ja', label: '日语 (ja)' },
+  { value: 'ko', label: '韩语 (ko)' },
+  { value: 'zh', label: '中文 (zh)' }
+]
+
+const targetLanguageOptions: UiSelectOption[] = [
+  { value: 'zh-CN', label: '简体中文 (zh-CN)' },
+  { value: 'zh-TW', label: '繁体中文 (zh-TW)' },
+  { value: 'en', label: 'English (en)' }
+]
+
 const props = defineProps<{
   devices: Device[]
   vowifiConfigs: VoWiFiConfig[]
@@ -32,6 +60,11 @@ const props = defineProps<{
   vowifiBusy: boolean
   ussdBusy: boolean
   ussdResponse: USSDResponse | null
+  translationConfig: CallTranslationConfig
+  translationBusy: boolean
+  translationToggling: boolean
+  translationTesting: boolean
+  translationTestResult: CallTranslationTestResult | null
 }>()
 
 const emit = defineEmits<{
@@ -39,6 +72,9 @@ const emit = defineEmits<{
   answer: [callId: string]
   hangup: [callId: string]
   toggleMute: [callId: string, muted: boolean]
+  toggleTranslation: [callId: string, enabled: boolean]
+  saveTranslationConfig: [config: CallTranslationConfig]
+  testTranslationConfig: [config: CallTranslationConfig]
   keypadPress: [key: string]
   deleteCall: [callId: string]
   saveVoWiFi: [config: VoWiFiConfig]
@@ -71,15 +107,139 @@ const keypadRows = [
   ]
 ]
 
-const rightTab = ref<'history' | 'vowifi' | 'ussd'>('vowifi')
-const mobileView = ref<'keypad' | 'vowifi' | 'ussd' | 'history'>('keypad')
+const rightTab = ref<'history' | 'vowifi' | 'ussd' | 'translate'>('vowifi')
+const mobileView = ref<'keypad' | 'vowifi' | 'ussd' | 'translate' | 'history'>('keypad')
 const ussdInput = ref('*100#')
 const callFilterDevice = ref<'current' | 'all'>('current')
+const liveTranscriptEl = ref<HTMLElement | null>(null)
+const copiedTranscriptCallId = ref('')
 
-function selectMobileTab(tab: 'keypad' | 'vowifi' | 'ussd' | 'history') {
+function buildTranslationForm(src: CallTranslationConfig): CallTranslationConfig {
+  return {
+    ...src,
+    openaiApiKey: '',
+    chatApiKey: '',
+    geminiApiKey: ''
+  }
+}
+
+const translationForm = ref<CallTranslationConfig>(buildTranslationForm(props.translationConfig))
+const lastSyncedTranslationJson = ref('')
+const forceSyncTranslationForm = ref(true)
+
+watch(
+  () => props.translationConfig,
+  (next) => {
+    const candidate = buildTranslationForm(next)
+    const candidateJson = JSON.stringify(candidate)
+    const isDirty = lastSyncedTranslationJson.value !== '' && JSON.stringify(translationForm.value) !== lastSyncedTranslationJson.value
+    if (forceSyncTranslationForm.value || !isDirty) {
+      translationForm.value = candidate
+      lastSyncedTranslationJson.value = candidateJson
+      forceSyncTranslationForm.value = false
+    }
+  },
+  { immediate: true, deep: true }
+)
+
+watch(
+  () => props.translationBusy,
+  (busy, prev) => {
+    if (prev && !busy) {
+      void nextTick(() => {
+        forceSyncTranslationForm.value = false
+      })
+    }
+  }
+)
+
+const transcriptPinnedToBottom = ref(true)
+
+function onLiveTranscriptScroll() {
+  const el = liveTranscriptEl.value
+  if (!el) return
+  transcriptPinnedToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight <= 48
+}
+
+watch(
+  () => props.activeCall?.id,
+  () => {
+    transcriptPinnedToBottom.value = true
+  }
+)
+
+watch(
+  () => props.activeCall?.transcript?.length || 0,
+  () => {
+    void nextTick(() => {
+      const el = liveTranscriptEl.value
+      if (el && transcriptPinnedToBottom.value) {
+        el.scrollTop = el.scrollHeight
+      }
+    })
+  }
+)
+
+function selectMobileTab(tab: 'keypad' | 'vowifi' | 'ussd' | 'translate' | 'history') {
   mobileView.value = tab
   if (tab !== 'keypad') {
     rightTab.value = tab
+  }
+}
+
+function applyTranslationPreset(preset: 'gemini' | 'groq' | 'siliconflow' | 'openai') {
+  translationForm.value.enabled = true
+  if (preset === 'gemini') {
+    translationForm.value.provider = 'gemini'
+    translationForm.value.geminiBaseUrl = 'https://generativelanguage.googleapis.com'
+    translationForm.value.geminiModel = 'gemini-2.5-flash'
+  } else if (preset === 'groq') {
+    translationForm.value.provider = 'openai'
+    translationForm.value.openaiBaseUrl = 'https://api.groq.com/openai/v1'
+    translationForm.value.asrModel = 'whisper-large-v3-turbo'
+    translationForm.value.chatBaseUrl = ''
+    translationForm.value.chatModel = 'llama-3.3-70b-versatile'
+  } else if (preset === 'siliconflow') {
+    translationForm.value.provider = 'openai'
+    translationForm.value.openaiBaseUrl = 'https://api.siliconflow.cn/v1'
+    translationForm.value.asrModel = 'FunAudioLLM/SenseVoiceSmall'
+    translationForm.value.chatBaseUrl = ''
+    translationForm.value.chatModel = 'Qwen/Qwen2.5-7B-Instruct'
+  } else {
+    translationForm.value.provider = 'openai'
+    translationForm.value.openaiBaseUrl = 'https://api.openai.com/v1'
+    translationForm.value.asrModel = 'whisper-1'
+    translationForm.value.chatBaseUrl = ''
+    translationForm.value.chatModel = 'gpt-4o-mini'
+  }
+}
+
+function submitTranslationConfig() {
+  forceSyncTranslationForm.value = true
+  emit('saveTranslationConfig', { ...translationForm.value })
+}
+
+function triggerTestTranslationConfig() {
+  emit('testTranslationConfig', { ...translationForm.value })
+}
+
+function openTranslationSettingsTab() {
+  rightTab.value = 'translate'
+  mobileView.value = 'translate'
+}
+
+async function copyCallTranscript(call: CallRecord) {
+  const lines = (call.transcript || []).map((seg) => {
+    const time = formatTime(seg.timestamp)
+    const zh = seg.translated ? `\n  译文: ${seg.translated}` : ''
+    return `[${time}] ${seg.original}${zh}`
+  })
+  if (!lines.length) return
+  if (await copyText(lines.join('\n'))) {
+    copiedTranscriptCallId.value = call.id
+    window.setTimeout(() => {
+      if (copiedTranscriptCallId.value === call.id) copiedTranscriptCallId.value = ''
+    }, 1800)
   }
 }
 
@@ -427,6 +587,9 @@ function submitUssd() {
         <button :class="['subnav-tab', { active: mobileView === 'ussd' }]" type="button" @click="selectMobileTab('ussd')">
           USSD
         </button>
+        <button :class="['subnav-tab', { active: mobileView === 'translate' }]" type="button" @click="selectMobileTab('translate')">
+          翻译
+        </button>
         <button :class="['subnav-tab', { active: mobileView === 'history' }]" type="button" @click="selectMobileTab('history')">
           记录 ({{ calls.length }})
         </button>
@@ -469,7 +632,7 @@ function submitUssd() {
               </div>
               <div v-if="audioStatus.error" class="incall-audio-warn">{{ audioStatus.error }}</div>
 
-              <div class="incall-actions">
+              <div :class="['incall-actions', { 'has-3': activeCall.channel === 'vowifi' && !(activeCall.direction === 'incoming' && activeCall.state === 'ringing') }]">
                 <template v-if="activeCall.direction === 'incoming' && activeCall.state === 'ringing'">
                   <button class="btn call-answer-btn" type="button" @click="emit('answer', activeCall.id)">接听来电</button>
                   <button class="btn danger" type="button" @click="emit('hangup', activeCall.id)">拒接</button>
@@ -480,10 +643,42 @@ function submitUssd() {
                     type="button"
                     @click="emit('toggleMute', activeCall.id, !activeCall.muted)"
                   >
-                    {{ activeCall.muted ? '取消静音' : '静音麦克风' }}
+                    {{ activeCall.muted ? '取消静音' : '静音' }}
                   </button>
-                  <button class="btn danger" type="button" @click="emit('hangup', activeCall.id)">挂断通话</button>
+                  <button
+                    v-if="activeCall.channel === 'vowifi'"
+                    :class="['btn', { primary: activeCall.translateEnabled }]"
+                    type="button"
+                    :disabled="translationToggling"
+                    @click="emit('toggleTranslation', activeCall.id, !activeCall.translateEnabled)"
+                  >
+                    {{ translationToggling ? '切换中...' : activeCall.translateEnabled ? '翻译中' : '实时翻译' }}
+                  </button>
+                  <button class="btn danger" type="button" @click="emit('hangup', activeCall.id)">挂断</button>
                 </template>
+              </div>
+
+              <!-- Live Bilingual Subtitles Panel -->
+              <div
+                v-if="activeCall.channel === 'vowifi' && (activeCall.translateEnabled || (activeCall.transcript?.length || 0) > 0 || activeCall.translateError)"
+                class="incall-transcript-panel"
+              >
+                <div class="incall-transcript-head">
+                  <div class="toolbar">
+                    <b>实时双语字幕</b>
+                    <span :class="['status', activeCall.translateEnabled ? 'ok' : 'gray']">
+                      {{ activeCall.translateEnabled ? '识别翻译中' : '已暂停' }}
+                    </span>
+                  </div>
+                  <button class="btn-link" type="button" @click="openTranslationSettingsTab">配置引擎</button>
+                </div>
+                <div v-if="activeCall.translateError" class="incall-audio-warn">{{ activeCall.translateError }}</div>
+                <div ref="liveTranscriptEl" class="incall-transcript-list" @scroll.passive="onLiveTranscriptScroll">
+                  <TranscriptList
+                    :segments="activeCall.transcript || []"
+                    :empty-text="activeCall.translateEnabled ? '正在聆听对方语音，检测到语句停顿后将自动识别并翻译...' : ''"
+                  />
+                </div>
               </div>
             </div>
 
@@ -580,6 +775,9 @@ function submitUssd() {
               </button>
               <button :class="['subnav-pill', { active: rightTab === 'ussd' }]" type="button" @click="rightTab = 'ussd'">
                 USSD 查询台
+              </button>
+              <button :class="['subnav-pill', { active: rightTab === 'translate' }]" type="button" @click="rightTab = 'translate'">
+                实时翻译
               </button>
               <button :class="['subnav-pill', { active: rightTab === 'history' }]" type="button" @click="rightTab = 'history'">
                 通话记录 ({{ calls.length }})
@@ -790,7 +988,195 @@ function submitUssd() {
             <pre class="ussd-output mono">{{ ussdResponse ? `[${ussdResponse.channel.toUpperCase()}] ${ussdResponse.text}` : '选择上方快捷指令或输入 *代码# 实时查询运营商菜单返回内容。\n\n提示：当 Wi-Fi Calling 已注册时优先通过 IMS USSD 传输；否则自动走蜂窝 AT+CUSD 通道（需模组在线）。' }}</pre>
           </div>
 
-          <!-- Tab 3: Call History -->
+          <!-- Tab 3: Live Call Speech Recognition & Translation Settings -->
+          <div v-else-if="rightTab === 'translate'" class="vowifi-body">
+            <div class="alert">
+              自动监听 VoWiFi 对方 16kHz 语音流，按静音停顿智能分句后实时识别英文并翻译为中文；通话结束后文字稿自动保存在「通话记录」中便于回看验证码与按键菜单。
+            </div>
+
+            <div class="filter-pills">
+              <button class="pill-btn" type="button" @click="applyTranslationPreset('gemini')">预设：Gemini 2.5 Flash（音频直出）</button>
+              <button class="pill-btn" type="button" @click="applyTranslationPreset('groq')">预设：Groq 极速免费</button>
+              <button class="pill-btn" type="button" @click="applyTranslationPreset('siliconflow')">预设：硅基流动（国内直连）</button>
+              <button class="pill-btn" type="button" @click="applyTranslationPreset('openai')">预设：OpenAI 官方</button>
+            </div>
+
+            <form class="vowifi-form" @submit.prevent="submitTranslationConfig">
+              <div class="hermes-switch-list">
+                <label class="hermes-switch-row">
+                  <div>
+                    <b>启用通话语音识别翻译</b>
+                    <small>开启后可在 VoWiFi 通话卡片一键启停实时双语字幕</small>
+                  </div>
+                  <span class="ui-switch">
+                    <input v-model="translationForm.enabled" type="checkbox" />
+                    <span class="ui-switch-track"></span>
+                  </span>
+                </label>
+
+                <label class="hermes-switch-row">
+                  <div>
+                    <b>VoWiFi 通话接通后默认自动开启</b>
+                    <small>关闭时仅在你点击通话卡片「实时翻译」按钮后才开始调用 API</small>
+                  </div>
+                  <span class="ui-switch">
+                    <input v-model="translationForm.autoStart" type="checkbox" />
+                    <span class="ui-switch-track"></span>
+                  </span>
+                </label>
+              </div>
+
+              <div class="form-section">
+                <label>识别与翻译引擎</label>
+                <UiSelect
+                  :model-value="translationForm.provider"
+                  :options="translationProviderOptions"
+                  block
+                  aria-label="选择识别与翻译引擎"
+                  @update:model-value="translationForm.provider = String($event)"
+                />
+              </div>
+
+              <div class="form-grid-2">
+                <div class="form-section">
+                  <label>对方语音语种</label>
+                  <UiSelect
+                    :model-value="translationForm.sourceLanguage || 'en'"
+                    :options="sourceLanguageOptions"
+                    block
+                    aria-label="选择对方语音语种"
+                    @update:model-value="translationForm.sourceLanguage = String($event)"
+                  />
+                </div>
+                <div class="form-section">
+                  <label>字幕目标语言</label>
+                  <UiSelect
+                    :model-value="translationForm.targetLanguage || 'zh-CN'"
+                    :options="targetLanguageOptions"
+                    block
+                    aria-label="选择字幕目标语言"
+                    @update:model-value="translationForm.targetLanguage = String($event)"
+                  />
+                </div>
+              </div>
+
+              <template v-if="translationForm.provider === 'gemini'">
+                <div class="form-grid-2">
+                  <div class="form-section">
+                    <label>Gemini Base URL</label>
+                    <input
+                      v-model="translationForm.geminiBaseUrl"
+                      class="field mono"
+                      placeholder="https://generativelanguage.googleapis.com"
+                    />
+                  </div>
+                  <div class="form-section">
+                    <label>Gemini 模型</label>
+                    <input v-model="translationForm.geminiModel" class="field mono" placeholder="gemini-2.5-flash" />
+                  </div>
+                </div>
+                <div class="form-section">
+                  <label>
+                    Gemini API Key
+                    <span v-if="translationConfig.hasGeminiApiKey" class="status ok" style="margin-left: 6px">已保存</span>
+                  </label>
+                  <input
+                    v-model="translationForm.geminiApiKey"
+                    class="field mono"
+                    type="password"
+                    autocomplete="off"
+                    :placeholder="translationConfig.hasGeminiApiKey ? '已配置，留空保持原 Key 不变' : 'AIza...'"
+                  />
+                </div>
+              </template>
+
+              <template v-else>
+                <div class="form-grid-2">
+                  <div class="form-section">
+                    <label>OpenAI 兼容 Base URL</label>
+                    <input
+                      v-model="translationForm.openaiBaseUrl"
+                      class="field mono"
+                      placeholder="https://api.openai.com/v1"
+                    />
+                  </div>
+                  <div class="form-section">
+                    <label>
+                      API Key
+                      <span v-if="translationConfig.hasOpenaiApiKey" class="status ok" style="margin-left: 6px">已保存</span>
+                    </label>
+                    <input
+                      v-model="translationForm.openaiApiKey"
+                      class="field mono"
+                      type="password"
+                      autocomplete="off"
+                      :placeholder="translationConfig.hasOpenaiApiKey ? '已配置，留空保持原 Key 不变' : 'sk-... / gsk_...'"
+                    />
+                  </div>
+                  <div class="form-section">
+                    <label>语音识别模型（ASR）</label>
+                    <input v-model="translationForm.asrModel" class="field mono" placeholder="whisper-1 / whisper-large-v3-turbo" />
+                  </div>
+                  <div class="form-section">
+                    <label>文本翻译模型（Chat，留空则仅显示原文）</label>
+                    <input v-model="translationForm.chatModel" class="field mono" placeholder="gpt-4o-mini / llama-3.3-70b-versatile" />
+                  </div>
+                </div>
+
+                <details class="vowifi-advanced">
+                  <summary>高级：单独指定翻译 Chat 接口（例如 Groq 识别 + DeepSeek/中转翻译）</summary>
+                  <div class="form-grid-2 top-gap">
+                    <div class="form-section">
+                      <label>独立 Chat Base URL（可选）</label>
+                      <input v-model="translationForm.chatBaseUrl" class="field mono" placeholder="留空复用上方 Base URL" />
+                    </div>
+                    <div class="form-section">
+                      <label>
+                        独立 Chat API Key（可选）
+                        <span v-if="translationConfig.hasChatApiKey" class="status ok" style="margin-left: 6px">已保存</span>
+                      </label>
+                      <input
+                        v-model="translationForm.chatApiKey"
+                        class="field mono"
+                        type="password"
+                        autocomplete="off"
+                        :placeholder="translationConfig.hasChatApiKey ? '已配置，留空保持不变' : '留空复用上方 API Key'"
+                      />
+                    </div>
+                  </div>
+                </details>
+              </template>
+
+              <div class="form-section">
+                <label>API 网络代理（可选，支持 HTTP / SOCKS5）</label>
+                <input
+                  v-model="translationForm.proxyUrl"
+                  class="field mono"
+                  placeholder="如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890（国内直连硅基流动可留空）"
+                />
+              </div>
+
+              <div v-if="translationTestResult" :class="['alert', translationTestResult.ok ? '' : 'danger']">
+                <b>{{ translationTestResult.ok ? `连通测试成功 (${translationTestResult.latencyMs}ms)` : '连通测试失败' }}</b>
+                <div v-if="translationTestResult.detail">{{ translationTestResult.detail }}</div>
+                <div v-if="translationTestResult.sampleTranslated" class="top-gap">
+                  <small class="muted">示例原文：{{ translationTestResult.sampleOriginal }}</small>
+                  <div><b>翻译结果：{{ translationTestResult.sampleTranslated }}</b></div>
+                </div>
+              </div>
+
+              <div class="toolbar vowifi-submit-bar">
+                <button class="btn primary" type="submit" :disabled="translationBusy">
+                  {{ translationBusy ? '保存中...' : '保存翻译配置' }}
+                </button>
+                <button class="btn" type="button" :disabled="translationTesting" @click="triggerTestTranslationConfig">
+                  {{ translationTesting ? '测试中...' : '测试连通性' }}
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Tab 4: Call History -->
           <div v-else class="call-history-body">
             <div class="call-history-toolbar">
               <div class="filter-pills">
@@ -820,8 +1206,17 @@ function submitUssd() {
                   <small>
                     {{ shortDeviceName(call.deviceName, 18) }} · {{ call.channel === 'vowifi' ? 'Wi-Fi Calling' : '蜂窝直拨' }}
                     <template v-if="call.cause"> · {{ call.cause }}</template>
+                    <template v-if="call.transcript?.length"> · {{ call.transcript.length }} 条双语文字稿</template>
                   </small>
                   <div class="toolbar">
+                    <button
+                      v-if="call.transcript?.length"
+                      class="btn small"
+                      type="button"
+                      @click="copyCallTranscript(call)"
+                    >
+                      {{ copiedTranscriptCallId === call.id ? '已复制' : '复制文字稿' }}
+                    </button>
                     <button class="btn small primary" type="button" @click="redial(call)">回拨</button>
                     <button class="btn small" type="button" @click="emit('jumpSms', call.deviceId, call.remoteNumber)">发信</button>
                     <button
@@ -834,6 +1229,13 @@ function submitUssd() {
                     </button>
                   </div>
                 </div>
+
+                <details v-if="call.transcript && call.transcript.length > 0" class="call-transcript-details">
+                  <summary>展开双语通话文字稿（{{ call.transcript.length }} 条）</summary>
+                  <div class="call-transcript-body">
+                    <TranscriptList :segments="call.transcript" />
+                  </div>
+                </details>
               </article>
             </div>
             <div v-else class="call-empty-fill">

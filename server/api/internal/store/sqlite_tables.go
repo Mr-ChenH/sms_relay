@@ -386,6 +386,10 @@ func (s *Store) loadFromRelationalTables(ctx context.Context) error {
 	if err := s.db.QueryRowContext(ctx, `SELECT text_value FROM store_meta WHERE key = ?`, mcpSettingsMetaKey).Scan(&mcpRaw); err == nil && mcpRaw != "" {
 		_ = json.Unmarshal([]byte(mcpRaw), &s.mcpSettings)
 	}
+	var trRaw string
+	if err := s.db.QueryRowContext(ctx, `SELECT text_value FROM store_meta WHERE key = ?`, callTranslationMetaKey).Scan(&trRaw); err == nil && trRaw != "" {
+		_ = json.Unmarshal([]byte(trRaw), &s.callTranslation)
+	}
 	var err error
 	if s.devices, err = scanPayloads[model.Device](ctx, s.db, `SELECT payload FROM devices ORDER BY id ASC`); err != nil {
 		return err

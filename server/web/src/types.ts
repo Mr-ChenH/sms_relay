@@ -434,6 +434,15 @@ export interface VoWiFiOverview {
   states: VoWiFiStateSnapshot[]
 }
 
+export interface CallTranscriptSegment {
+  id: string
+  speaker: 'remote' | string
+  original: string
+  translated?: string
+  error?: string
+  timestamp: string
+}
+
 export interface CallRecord {
   id: string
   deviceId: string
@@ -445,8 +454,43 @@ export interface CallRecord {
   codec?: string
   muted?: boolean
   cause?: string
+  translateEnabled?: boolean
+  translateError?: string
+  transcript?: CallTranscriptSegment[]
   startedAt: string
   durationSec: number
+}
+
+export interface CallTranslationConfig {
+  enabled: boolean
+  autoStart: boolean
+  provider: 'openai' | 'gemini' | string
+  sourceLanguage?: string
+  targetLanguage?: string
+  openaiBaseUrl?: string
+  openaiApiKey?: string
+  hasOpenaiApiKey?: boolean
+  asrModel?: string
+  chatBaseUrl?: string
+  chatApiKey?: string
+  hasChatApiKey?: boolean
+  chatModel?: string
+  geminiBaseUrl?: string
+  geminiApiKey?: string
+  hasGeminiApiKey?: boolean
+  geminiModel?: string
+  proxyUrl?: string
+  hasProxyPassword?: boolean
+  updatedAt?: string
+}
+
+export interface CallTranslationTestResult {
+  ok: boolean
+  provider: string
+  latencyMs: number
+  sampleOriginal?: string
+  sampleTranslated?: string
+  detail?: string
 }
 
 export interface USSDResponse {

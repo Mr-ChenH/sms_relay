@@ -35,6 +35,7 @@ type VoWiFiController interface {
 	Answer(ctx context.Context, callID string) (model.CallRecord, error)
 	Hangup(ctx context.Context, callID string) (model.CallRecord, error)
 	SetMute(callID string, muted bool) (model.CallRecord, error)
+	SetCallTranslation(callID string, enabled bool) (model.CallRecord, error)
 	SendDTMF(ctx context.Context, callID, digits string) error
 	DeleteCall(callID string) error
 	AttachAudio(callID string) (<-chan []byte, func([]byte), func(), error)
@@ -273,8 +274,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/admin/calls/{id}/hangup", s.hangupCall)
 	mux.HandleFunc("POST /api/admin/calls/{id}/dtmf", s.sendCallDTMF)
 	mux.HandleFunc("POST /api/admin/calls/{id}/mute", s.muteCall)
+	mux.HandleFunc("POST /api/admin/calls/{id}/translate", s.translateCall)
 	mux.HandleFunc("DELETE /api/admin/calls/{id}", s.deleteCall)
 	mux.HandleFunc("GET /api/admin/calls/audio", s.streamCallAudio)
+	mux.HandleFunc("GET /api/admin/call-translation", s.getCallTranslationConfig)
+	mux.HandleFunc("PUT /api/admin/call-translation", s.updateCallTranslationConfig)
+	mux.HandleFunc("POST /api/admin/call-translation/test", s.testCallTranslationConfig)
 	mux.HandleFunc("POST /api/admin/ussd", s.sendUSSD)
 
 	var webCandidates []string

@@ -42,22 +42,23 @@ type BackupSummary struct {
 }
 
 type BackupData struct {
-	Devices           []model.Device           `json:"devices"`
-	SMS               []model.SMSMessage       `json:"sms"`
-	AppriseServices   []model.AppriseService   `json:"appriseServices"`
-	AppriseTargets    []model.AppriseTarget    `json:"appriseTargets"`
-	Rules             []model.RoutingRule      `json:"rules"`
-	EsimProfiles      []model.EsimProfile      `json:"esimProfiles"`
-	EsimTasks         []model.EsimTask         `json:"esimTasks"`
-	EsimSubscriptions []model.EsimSubscription `json:"esimSubscriptions"`
-	KeepaliveRuns     []model.EsimKeepaliveRun `json:"keepaliveRuns"`
-	VoWiFiConfigs     []model.VoWiFiConfig     `json:"vowifiConfigs"`
-	CallRecords       []model.CallRecord       `json:"callRecords"`
-	Logs              []model.LogEntry         `json:"logs"`
-	Audit             []model.AuditLog         `json:"audit"`
-	Commands          []model.DeviceCommand    `json:"commands"`
-	MCPSettings       model.MCPSettings        `json:"mcpSettings"`
-	NextID            int                      `json:"nextId"`
+	Devices           []model.Device              `json:"devices"`
+	SMS               []model.SMSMessage          `json:"sms"`
+	AppriseServices   []model.AppriseService      `json:"appriseServices"`
+	AppriseTargets    []model.AppriseTarget       `json:"appriseTargets"`
+	Rules             []model.RoutingRule         `json:"rules"`
+	EsimProfiles      []model.EsimProfile         `json:"esimProfiles"`
+	EsimTasks         []model.EsimTask            `json:"esimTasks"`
+	EsimSubscriptions []model.EsimSubscription    `json:"esimSubscriptions"`
+	KeepaliveRuns     []model.EsimKeepaliveRun    `json:"keepaliveRuns"`
+	VoWiFiConfigs     []model.VoWiFiConfig        `json:"vowifiConfigs"`
+	CallRecords       []model.CallRecord          `json:"callRecords"`
+	Logs              []model.LogEntry            `json:"logs"`
+	Audit             []model.AuditLog            `json:"audit"`
+	Commands          []model.DeviceCommand       `json:"commands"`
+	MCPSettings       model.MCPSettings           `json:"mcpSettings"`
+	CallTranslation   model.CallTranslationConfig `json:"callTranslation,omitempty"`
+	NextID            int                         `json:"nextId"`
 }
 
 type BackupBundle struct {
@@ -131,6 +132,7 @@ func (s *Store) ExportBackup(includeLogs bool) BackupBundle {
 		VoWiFiConfigs:     cloneSlice(s.vowifiConfigs),
 		CallRecords:       cloneSlice(s.callRecords),
 		MCPSettings:       s.mcpSettings,
+		CallTranslation:   s.callTranslation,
 		NextID:            s.nextID,
 	}
 	if includeLogs {
@@ -239,6 +241,7 @@ func (s *Store) ImportBackup(bundle BackupBundle, mode string) (BackupSummary, e
 	prevAudit := s.audit
 	prevCommands := s.commands
 	prevMCP := s.mcpSettings
+	prevCallTranslation := s.callTranslation
 	prevNextID := s.nextID
 
 	restoredDevices := cloneSlice(bundle.Data.Devices)
@@ -266,6 +269,9 @@ func (s *Store) ImportBackup(bundle BackupBundle, mode string) (BackupSummary, e
 	s.esimSubscriptions = cloneSlice(bundle.Data.EsimSubscriptions)
 	s.vowifiConfigs = cloneSlice(bundle.Data.VoWiFiConfigs)
 	s.mcpSettings = bundle.Data.MCPSettings
+	if bundle.Data.CallTranslation.Provider != "" || !bundle.Data.CallTranslation.UpdatedAt.IsZero() {
+		s.callTranslation = bundle.Data.CallTranslation
+	}
 
 	if mode == "full" {
 		s.sms = cloneSlice(bundle.Data.SMS)
@@ -305,6 +311,7 @@ func (s *Store) ImportBackup(bundle BackupBundle, mode string) (BackupSummary, e
 		s.audit = prevAudit
 		s.commands = prevCommands
 		s.mcpSettings = prevMCP
+		s.callTranslation = prevCallTranslation
 		s.nextID = prevNextID
 		return BackupSummary{}, fmt.Errorf("写入数据库失败: %w", err)
 	}
@@ -374,6 +381,13 @@ func (s *Store) replaceAllSQLiteTablesLocked() error {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO store_meta(key, int_value, text_value) VALUES (?, 0, ?) ON CONFLICT(key) DO UPDATE SET text_value = excluded.text_value`, mcpSettingsMetaKey, string(mcpRaw)); err != nil {
+		return err
+	}
+	trRaw, err := json.Marshal(s.callTranslation)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO store_meta(key, int_value, text_value) VALUES (?, 0, ?) ON CONFLICT(key) DO UPDATE SET text_value = excluded.text_value`, callTranslationMetaKey, string(trRaw)); err != nil {
 		return err
 	}
 	return tx.Commit()

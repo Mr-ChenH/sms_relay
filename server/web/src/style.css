@@ -1413,6 +1413,50 @@ label { font-size: 12px; font-weight: 680; color: var(--muted); }
 .mic-meter i { display: block; height: 100%; background: var(--ok); border-radius: 99px; transition: width 0.08s linear; }
 .incall-audio-warn { font-size: 12px; color: var(--warn); }
 .incall-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.incall-actions.has-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.incall-transcript-panel {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 8px;
+}
+.incall-transcript-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.incall-transcript-list {
+  max-height: 210px;
+  overflow-y: auto;
+  display: grid;
+  gap: 8px;
+  padding-right: 2px;
+}
+.transcript-item {
+  border-left: 3px solid var(--brand);
+  background: var(--panel-subtle);
+  border-radius: 0 8px 8px 0;
+  padding: 7px 10px;
+  display: grid;
+  gap: 3px;
+}
+.transcript-zh { font-size: 13.5px; font-weight: 600; color: var(--text); line-height: 1.45; word-break: break-word; }
+.transcript-orig { font-size: 12px; color: var(--muted); line-height: 1.4; word-break: break-word; }
+.transcript-err { font-size: 11.5px; color: var(--warn); line-height: 1.35; word-break: break-word; }
+.transcript-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--soft); }
+.call-transcript-details {
+  margin-top: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-subtle);
+  padding: 6px 10px;
+}
+.call-transcript-details summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--brand);
+  user-select: none;
+}
+.call-transcript-body { margin-top: 8px; display: grid; gap: 6px; }
 
 .vowifi-telemetry { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; padding: 13px 14px; border: 1px solid var(--line); border-radius: 11px; background: var(--panel-subtle); }
 .vowifi-telemetry span { display: block; font-size: 11px; font-weight: 700; color: var(--muted); margin-bottom: 3px; }

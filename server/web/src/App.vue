@@ -15,6 +15,8 @@ import type {
   AppriseTarget,
   AuditLog,
   CallRecord,
+  CallTranslationConfig,
+  CallTranslationTestResult,
   CommandResult,
   CreateDeviceCommandRequest,
   CreateEsimSubscriptionRequest,
@@ -155,6 +157,22 @@ const dialChannel = ref<'auto' | 'vowifi' | 'cellular'>('auto')
 const dialBusy = ref(false)
 const vowifiBusy = ref(false)
 const ussdBusy = ref(false)
+const callTranslationConfig = ref<CallTranslationConfig>({
+  enabled: false,
+  autoStart: true,
+  provider: 'openai',
+  sourceLanguage: 'en',
+  targetLanguage: 'zh-CN',
+  openaiBaseUrl: 'https://api.openai.com/v1',
+  asrModel: 'whisper-1',
+  chatModel: 'gpt-4o-mini',
+  geminiBaseUrl: 'https://generativelanguage.googleapis.com',
+  geminiModel: 'gemini-2.5-flash'
+})
+const callTranslationBusy = ref(false)
+const callTranslationToggling = ref(false)
+const callTranslationTesting = ref(false)
+const callTranslationTestResult = ref<CallTranslationTestResult | null>(null)
 const currentUssdResponse = computed<USSDResponse | null>(() => {
   const devId = selectedDeviceId.value || preferredDefaultDevice()?.id || ''
   return devId ? (ussdResponses[devId] ?? null) : null
@@ -737,16 +755,20 @@ async function loadCommandsPage() {
 }
 
 async function loadDialerPage() {
-  const [devs, vw, callRows] = await Promise.all([
+  const [devs, vw, callRows, trCfg] = await Promise.all([
     api.get<Device[]>('/api/admin/devices'),
     api.get<VoWiFiOverview>('/api/admin/vowifi'),
-    api.get<CallRecord[]>('/api/admin/calls')
+    api.get<CallRecord[]>('/api/admin/calls'),
+    api.get<CallTranslationConfig>('/api/admin/call-translation').catch(() => callTranslationConfig.value)
   ])
   devices.value = devs
   applyDeviceDefaults(devs)
   vowifiConfigs.value = vw.configs || []
   vowifiStates.value = vw.states || []
   calls.value = callRows || []
+  if (trCfg) {
+    callTranslationConfig.value = trCfg
+  }
 }
 
 async function pollCallsQuietly() {
@@ -807,6 +829,51 @@ async function toggleCallMuteAction(callId: string, muted: boolean) {
   } catch (err) {
     callAudio.setMuted(!muted)
     toastError(err instanceof Error ? err.message : '静音切换失败')
+  }
+}
+
+async function toggleCallTranslationAction(callId: string, enabled: boolean) {
+  if (callTranslationToggling.value) return
+  callTranslationToggling.value = true
+  try {
+    const rec = await api.post<CallRecord>(`/api/admin/calls/${callId}/translate`, { enabled })
+    calls.value = calls.value.map((item) => (item.id === rec.id ? rec : item))
+    toastInfo(enabled ? '已开启通话实时识别翻译' : '已暂停通话实时翻译')
+  } catch (err) {
+    toastError(err instanceof Error ? err.message : '切换通话实时翻译失败')
+  } finally {
+    callTranslationToggling.value = false
+  }
+}
+
+async function saveCallTranslationConfigAction(cfg: CallTranslationConfig) {
+  callTranslationBusy.value = true
+  try {
+    const saved = await api.put<CallTranslationConfig>('/api/admin/call-translation', cfg)
+    callTranslationConfig.value = saved
+    toastSuccess('通话实时识别翻译配置已保存')
+  } catch (err) {
+    toastError(err instanceof Error ? err.message : '保存翻译配置失败')
+  } finally {
+    callTranslationBusy.value = false
+  }
+}
+
+async function testCallTranslationConfigAction(cfg: CallTranslationConfig) {
+  callTranslationTesting.value = true
+  callTranslationTestResult.value = null
+  try {
+    const res = await api.post<CallTranslationTestResult>('/api/admin/call-translation/test', cfg)
+    callTranslationTestResult.value = res
+    if (res.ok) {
+      toastSuccess(`翻译接口连通正常 (${res.latencyMs}ms)`)
+    } else {
+      toastError(res.detail || '翻译接口测试失败')
+    }
+  } catch (err) {
+    toastError(err instanceof Error ? err.message : '翻译接口测试失败')
+  } finally {
+    callTranslationTesting.value = false
   }
 }
 
@@ -1768,10 +1835,18 @@ onBeforeUnmount(() => {
       :vowifi-busy="vowifiBusy"
       :ussd-busy="ussdBusy"
       :ussd-response="currentUssdResponse"
+      :translation-config="callTranslationConfig"
+      :translation-busy="callTranslationBusy"
+      :translation-toggling="callTranslationToggling"
+      :translation-testing="callTranslationTesting"
+      :translation-test-result="callTranslationTestResult"
       @dial="dialCallAction"
       @answer="answerCallAction"
       @hangup="hangupCallAction"
       @toggle-mute="toggleCallMuteAction"
+      @toggle-translation="toggleCallTranslationAction"
+      @save-translation-config="saveCallTranslationConfigAction"
+      @test-translation-config="testCallTranslationConfigAction"
       @keypad-press="keypadPressAction"
       @delete-call="deleteCallRecordAction"
       @save-vo-wi-fi="saveVoWiFiConfigAction"
