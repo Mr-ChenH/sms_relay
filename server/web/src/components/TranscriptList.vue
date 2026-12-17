@@ -11,20 +11,23 @@ defineProps<{
 <template>
   <template v-if="segments.length > 0">
     <div v-for="seg in segments" :key="seg.id" :class="['transcript-item', { 'is-partial': seg.partial }]">
-      <div v-if="seg.translated" class="transcript-zh">
-        {{ seg.translated }}<span v-if="seg.partial" class="transcript-cursor" aria-hidden="true"></span>
-      </div>
-      <div v-else-if="seg.partial && seg.original" class="transcript-streaming-hint">
-        正在流式翻译…
-      </div>
-      <div :class="seg.translated || seg.partial ? 'transcript-orig' : 'transcript-zh'">
-        {{ seg.original }}
-      </div>
+      <template v-if="seg.translated">
+        <div class="transcript-zh">
+          {{ seg.translated }}<span v-if="seg.partial" class="transcript-cursor" aria-hidden="true"></span>
+        </div>
+        <div class="transcript-orig">{{ seg.original }}</div>
+      </template>
+      <template v-else>
+        <div class="transcript-zh">
+          {{ seg.original }}<span v-if="seg.partial" class="transcript-cursor" aria-hidden="true"></span>
+        </div>
+      </template>
       <div v-if="seg.error" class="transcript-err">翻译异常：{{ seg.error }}</div>
       <div class="transcript-meta">
         <span>
           对方语音
-          <em v-if="seg.partial" class="transcript-live-tag">实时流式</em>
+          <em v-if="seg.partial && !seg.translated" class="transcript-live-tag">翻译中…</em>
+          <em v-else-if="seg.partial" class="transcript-live-tag">流式输出</em>
         </span>
         <span>{{ formatTime(seg.timestamp) }}</span>
       </div>

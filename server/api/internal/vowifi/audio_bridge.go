@@ -368,12 +368,13 @@ func (b *CallAudioBridge) rxLoop(ctx context.Context) {
 				continue
 			}
 			if delta > 1 && delta <= 6 && haveGood {
-				// Lightweight Packet Loss Concealment (attenuated continuation) across 1..5 lost frames
+				// Smooth decay to zero across lost RTP frames (avoids 50Hz cyclic waveform buzz)
 				missing := int(delta - 1)
-				copy(plcScratch, lastGood16k)
+				lastSample := int32(lastGood16k[len(lastGood16k)-1])
 				for m := 0; m < missing; m++ {
 					for i := range plcScratch {
-						plcScratch[i] = int16((int32(plcScratch[i]) * 3) / 4)
+						lastSample = (lastSample * 245) >> 8
+						plcScratch[i] = int16(lastSample)
 					}
 					b.broadcastPCM16(plcScratch)
 				}
@@ -491,13 +492,37 @@ func upsample8kTo16k(src8k, dst16k []int16, prev *int16) []int16 {
 	} else {
 		dst16k = dst16k[:needed]
 	}
-	last := *prev
-	for i, cur := range src8k {
-		dst16k[2*i] = int16((int32(last) + int32(cur)) / 2)
-		dst16k[2*i+1] = cur
-		last = cur
+	n := len(src8k)
+	if n == 0 {
+		return dst16k
 	}
-	*prev = last
+	p0 := int32(*prev)
+	for i := 0; i < n; i++ {
+		var pm1 int32
+		if i == 0 {
+			pm1 = p0
+		} else {
+			pm1 = int32(src8k[i-1])
+		}
+		p1 := int32(src8k[i])
+		var p2 int32
+		if i+1 < n {
+			p2 = int32(src8k[i+1])
+		} else {
+			p2 = p1
+		}
+		// 4-tap Catmull-Rom midpoint interpolation + light de-clicking reduces 4-8kHz PCMU imaging hiss
+		mid := (-pm1 + 9*p0 + 9*p1 - p2 + 8) >> 4
+		if mid > 32767 {
+			mid = 32767
+		} else if mid < -32768 {
+			mid = -32768
+		}
+		dst16k[2*i] = int16(mid)
+		dst16k[2*i+1] = int16(p1)
+		p0 = p1
+	}
+	*prev = int16(p0)
 	return dst16k
 }
 

@@ -1138,9 +1138,13 @@ func (m *Manager) Dial(ctx context.Context, req model.DialCallRequest) (model.Ca
 	m.mu.Unlock()
 
 	if channel == "vowifi" {
-		if trCfg := m.store.CallTranslationConfig(); trCfg.Enabled && trCfg.AutoStart {
+		if trCfg := m.store.CallTranslationConfig(); trCfg.AutoStart {
 			PrewarmCallTranslation(dialCtx, trCfg)
 		}
+		m.maybeAutoStartCallTranslation(ac)
+		ac.mu.Lock()
+		rec = ac.record
+		ac.mu.Unlock()
 		go m.runVoWiFiOutgoingDial(dialCtx, ac, dev, client, number)
 	} else {
 		if err := session.DialCellular(ctx, number); err != nil {
@@ -1234,7 +1238,7 @@ func (m *Manager) handleIncomingIMSCall(dev model.Device, inc ims.IncomingCall) 
 	m.activeCalls[rec.ID] = ac
 	m.mu.Unlock()
 
-	if trCfg := m.store.CallTranslationConfig(); trCfg.Enabled && trCfg.AutoStart {
+	if trCfg := m.store.CallTranslationConfig(); trCfg.AutoStart {
 		PrewarmCallTranslation(callCtx, trCfg)
 	}
 
@@ -1480,7 +1484,7 @@ func (m *Manager) maybeAutoStartCallTranslation(ac *activeCall) {
 		return
 	}
 	cfg := m.store.CallTranslationConfig()
-	if !cfg.Enabled || !cfg.AutoStart {
+	if !cfg.AutoStart {
 		return
 	}
 	if ValidateCallTranslationConfig(cfg) != nil {

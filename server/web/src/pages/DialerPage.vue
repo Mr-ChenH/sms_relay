@@ -115,6 +115,8 @@ const liveTranscriptEl = ref<HTMLElement | null>(null)
 const liveStageEl = ref<HTMLElement | null>(null)
 const subtitleLargeFont = ref(false)
 const copiedTranscriptCallId = ref('')
+const inCallDtmfHistory = ref('')
+const forceOpenSeparateChat = ref(false)
 
 function buildTranslationForm(src: CallTranslationConfig): CallTranslationConfig {
   return {
@@ -188,6 +190,7 @@ watch(
   () => {
     transcriptPinnedToBottom.value = true
     stagePinnedToBottom.value = true
+    inCallDtmfHistory.value = ''
   }
 )
 
@@ -234,8 +237,9 @@ function openLiveStageTab() {
   mobileView.value = 'live'
 }
 
-function applyTranslationPreset(preset: 'gemini' | 'groq' | 'siliconflow' | 'openai') {
+function applyTranslationPreset(preset: 'gemini' | 'groq' | 'siliconflow' | 'openai' | 'nas') {
   translationForm.value.enabled = true
+  translationForm.value.autoStart = true
   if (preset === 'gemini') {
     translationForm.value.provider = 'gemini'
     translationForm.value.geminiBaseUrl = 'https://generativelanguage.googleapis.com'
@@ -252,6 +256,19 @@ function applyTranslationPreset(preset: 'gemini' | 'groq' | 'siliconflow' | 'ope
     translationForm.value.asrModel = 'FunAudioLLM/SenseVoiceSmall'
     translationForm.value.chatBaseUrl = ''
     translationForm.value.chatModel = 'Qwen/Qwen2.5-7B-Instruct'
+  } else if (preset === 'nas') {
+    translationForm.value.provider = 'openai'
+    if (!translationForm.value.openaiBaseUrl || translationForm.value.openaiBaseUrl.includes('api.openai.com')) {
+      translationForm.value.openaiBaseUrl = 'http://192.168.1.100:8000/v1'
+    }
+    if (!translationForm.value.openaiApiKey && !props.translationConfig.hasOpenaiApiKey) {
+      translationForm.value.openaiApiKey = 'local'
+    }
+    translationForm.value.asrModel = 'deepdml/faster-whisper-large-v3-turbo-ct2'
+    if (!translationForm.value.chatModel) {
+      translationForm.value.chatModel = 'gpt-4o-mini'
+    }
+    forceOpenSeparateChat.value = true
   } else {
     translationForm.value.provider = 'openai'
     translationForm.value.openaiBaseUrl = 'https://api.openai.com/v1'
@@ -263,7 +280,29 @@ function applyTranslationPreset(preset: 'gemini' | 'groq' | 'siliconflow' | 'ope
 
 function submitTranslationConfig() {
   forceSyncTranslationForm.value = true
-  emit('saveTranslationConfig', { ...translationForm.value })
+  emit('saveTranslationConfig', {
+    ...translationForm.value,
+    enabled: true
+  })
+}
+
+function toggleQuickAutoTranslate(ev: Event) {
+  const checked = (ev.target as HTMLInputElement).checked
+  translationForm.value.autoStart = checked
+  translationForm.value.enabled = true
+  forceSyncTranslationForm.value = true
+  emit('saveTranslationConfig', {
+    ...translationForm.value,
+    enabled: true,
+    autoStart: checked
+  })
+}
+
+function onDialerKeypadPress(digit: string) {
+  if (props.activeCall && ['early_media', 'active'].includes(props.activeCall.state)) {
+    inCallDtmfHistory.value = `${inCallDtmfHistory.value}${digit}`.slice(-18)
+  }
+  emit('keypadPress', digit)
 }
 
 function triggerTestTranslationConfig() {
@@ -600,6 +639,18 @@ function submitUssd() {
           </span>
         </div>
         <div class="toolbar">
+          <label class="dialer-quick-toggle" title="开启后每次拨打或接听 Wi-Fi Calling 通话都会自动启动实时语音识别翻译">
+            <span>自动翻译</span>
+            <span class="ui-switch">
+              <input
+                type="checkbox"
+                :checked="translationConfig.autoStart"
+                :disabled="translationBusy"
+                @change="toggleQuickAutoTranslate"
+              />
+              <span class="ui-switch-track"></span>
+            </span>
+          </label>
           <button
             v-if="!currentState?.active"
             class="btn small primary"
@@ -674,18 +725,21 @@ function submitUssd() {
                 <b class="mono incall-timer">{{ callStateLabel(activeCall) }}</b>
               </div>
 
-              <div class="incall-number mono">{{ activeCall.remoteNumber }}</div>
+              <div class="incall-number-row">
+                <span class="incall-number mono">{{ activeCall.remoteNumber }}</span>
+                <span v-if="inCallDtmfHistory" class="status gray mono">按键 {{ inCallDtmfHistory }}</span>
+              </div>
 
               <div v-if="activeCall.channel === 'vowifi'" class="incall-audio-bar">
                 <span>
-                  {{ audioStatus.connected ? '双向语音流已建立' : '正在准备语音通道...' }}
-                  <template v-if="audioStatus.micActive"> · {{ activeCall.muted ? '已静音' : '麦克风采集中' }}</template>
+                  {{ audioStatus.connected ? '语音已连通' : '正在建立语音流...' }}
+                  <template v-if="audioStatus.micActive"> · {{ activeCall.muted ? '已静音' : '双向通话' }}</template>
+                  <template v-else-if="audioStatus.error"> · 只听模式（HTTP 未启用麦克风）</template>
                 </span>
-                <div class="mic-meter" title="麦克风实时音量">
+                <div v-if="audioStatus.micActive" class="mic-meter" title="麦克风实时音量">
                   <i :style="{ width: `${activeCall.muted ? 0 : audioStatus.micLevel}%` }"></i>
                 </div>
               </div>
-              <div v-if="audioStatus.error" class="incall-audio-warn">{{ audioStatus.error }}</div>
 
               <div :class="['incall-actions', { 'has-3': activeCall.channel === 'vowifi' && !(activeCall.direction === 'incoming' && activeCall.state === 'ringing') }]">
                 <template v-if="activeCall.direction === 'incoming' && activeCall.state === 'ringing'">
@@ -762,8 +816,8 @@ function submitUssd() {
               </small>
             </div>
 
-            <!-- Number Screen -->
-            <div class="dialer-screen">
+            <!-- Number Screen (hidden during an active call to avoid redundant number display) -->
+            <div v-if="!activeCall" class="dialer-screen">
               <input
                 v-model="dialNumber"
                 class="dialer-input mono"
@@ -783,7 +837,7 @@ function submitUssd() {
                   :key="item.digit"
                   class="keypad-btn"
                   type="button"
-                  @click="emit('keypadPress', item.digit)"
+                  @click="onDialerKeypadPress(item.digit)"
                 >
                   <b>{{ item.digit }}</b>
                   <small>{{ item.sub || '\u00A0' }}</small>
@@ -791,10 +845,9 @@ function submitUssd() {
               </template>
             </div>
 
-            <!-- Primary Call CTA -->
-            <div class="dialer-cta-row">
+            <!-- Primary Call CTA (hidden during an active call because Hangup is already on the call card) -->
+            <div v-if="!activeCall" class="dialer-cta-row">
               <button
-                v-if="!activeCall"
                 class="btn call-dial-btn"
                 type="button"
                 :disabled="dialBusy || !dialNumber.trim() || currentDevice?.status !== 'online'"
@@ -802,14 +855,6 @@ function submitUssd() {
               >
                 <AppIcon name="phone" :size="16" />
                 <span>{{ dialBusy ? '正在呼叫...' : '发起语音呼叫' }}</span>
-              </button>
-              <button
-                v-else
-                class="btn danger call-dial-btn"
-                type="button"
-                @click="emit('hangup', activeCall.id)"
-              >
-                结束当前通话
               </button>
               <button
                 class="btn"
@@ -824,7 +869,7 @@ function submitUssd() {
           </div>
         </section>
 
-        <!-- Right Column: Clean Segmented Tabs (Live Subtitles / VoWiFi Engine / USSD / Settings / Call Log) -->
+        <!-- Right Column: Clean Segmented Tabs -->
         <section class="card dialer-right-card">
           <div class="card-head dialer-tabs-head">
             <div class="subnav-pills">
@@ -832,17 +877,17 @@ function submitUssd() {
                 <span v-if="activeCall?.translateEnabled" class="quiet-dot ok" style="margin-right: 5px"></span>
                 实时字幕{{ liveConsoleCall?.transcript?.length ? ` (${liveConsoleCall.transcript.length})` : '' }}
               </button>
+              <button :class="['subnav-pill', { active: rightTab === 'history' }]" type="button" @click="rightTab = 'history'">
+                通话记录 ({{ calls.length }})
+              </button>
               <button :class="['subnav-pill', { active: rightTab === 'vowifi' }]" type="button" @click="rightTab = 'vowifi'">
-                Wi-Fi Calling 引擎
+                Wi-Fi Calling
               </button>
               <button :class="['subnav-pill', { active: rightTab === 'ussd' }]" type="button" @click="rightTab = 'ussd'">
-                USSD 查询台
+                USSD 查询
               </button>
               <button :class="['subnav-pill', { active: rightTab === 'translate' }]" type="button" @click="rightTab = 'translate'">
                 翻译设置
-              </button>
-              <button :class="['subnav-pill', { active: rightTab === 'history' }]" type="button" @click="rightTab = 'history'">
-                通话记录 ({{ calls.length }})
               </button>
             </div>
           </div>
@@ -852,7 +897,6 @@ function submitUssd() {
             <template v-if="liveConsoleCall">
               <div class="live-subtitle-bar">
                 <div class="toolbar">
-                  <b class="mono">{{ liveConsoleCall.remoteNumber }}</b>
                   <span
                     v-if="activeCall && activeCall.id === liveConsoleCall.id"
                     :class="['status', activeCall.translateEnabled ? 'ok' : 'gray']"
@@ -860,7 +904,7 @@ function submitUssd() {
                     {{ activeCall.translateEnabled ? '实时同传中' : '翻译已暂停' }}
                   </span>
                   <span v-else class="status info">
-                    最近通话文字稿 · 共 {{ liveConsoleCall.transcript?.length || 0 }} 条
+                    上次通话 ({{ liveConsoleCall.remoteNumber }}) · 共 {{ liveConsoleCall.transcript?.length || 0 }} 条
                   </span>
                 </div>
                 <div class="toolbar">
@@ -879,16 +923,6 @@ function submitUssd() {
                   >
                     {{ copiedTranscriptCallId === liveConsoleCall.id ? '已复制' : '复制全文' }}
                   </button>
-                  <button
-                    v-if="activeCall && activeCall.id === liveConsoleCall.id && activeCall.channel === 'vowifi'"
-                    class="btn small"
-                    type="button"
-                    :disabled="translationToggling"
-                    @click="emit('toggleTranslation', activeCall.id, !activeCall.translateEnabled)"
-                  >
-                    {{ activeCall.translateEnabled ? '暂停翻译' : '开启翻译' }}
-                  </button>
-                  <button class="btn small" type="button" @click="openTranslationSettingsTab">翻译设置</button>
                 </div>
               </div>
 
@@ -1130,7 +1164,8 @@ function submitUssd() {
             </div>
 
             <div class="filter-pills">
-              <button class="pill-btn" type="button" @click="applyTranslationPreset('gemini')">预设：Gemini 2.5 Flash（音频直出）</button>
+              <button class="pill-btn" type="button" @click="applyTranslationPreset('nas')">预设：局域网 NAS 识别 + 云端翻译</button>
+              <button class="pill-btn" type="button" @click="applyTranslationPreset('gemini')">预设：Gemini 2.5 Flash</button>
               <button class="pill-btn" type="button" @click="applyTranslationPreset('groq')">预设：Groq 极速免费</button>
               <button class="pill-btn" type="button" @click="applyTranslationPreset('siliconflow')">预设：硅基流动（国内直连）</button>
               <button class="pill-btn" type="button" @click="applyTranslationPreset('openai')">预设：OpenAI 官方</button>
@@ -1140,19 +1175,8 @@ function submitUssd() {
               <div class="hermes-switch-list">
                 <label class="hermes-switch-row">
                   <div>
-                    <b>启用通话语音识别翻译</b>
-                    <small>开启后可在 VoWiFi 通话卡片一键启停实时双语字幕</small>
-                  </div>
-                  <span class="ui-switch">
-                    <input v-model="translationForm.enabled" type="checkbox" />
-                    <span class="ui-switch-track"></span>
-                  </span>
-                </label>
-
-                <label class="hermes-switch-row">
-                  <div>
-                    <b>VoWiFi 通话接通后默认自动开启</b>
-                    <small>关闭时仅在你点击通话卡片「实时翻译」按钮后才开始调用 API</small>
+                    <b>Wi-Fi Calling 通话接通后自动开启实时翻译</b>
+                    <small>开启后无需手动点击，拨出或接听即自动显示双语字幕（也可在页面顶栏随时开关）</small>
                   </div>
                   <span class="ui-switch">
                     <input v-model="translationForm.autoStart" type="checkbox" />
@@ -1261,8 +1285,8 @@ function submitUssd() {
                   </div>
                 </div>
 
-                <details class="vowifi-advanced">
-                  <summary>高级：单独指定翻译 Chat 接口（例如 Groq 识别 + DeepSeek/中转翻译）</summary>
+                <details :open="Boolean(translationForm.chatBaseUrl) || forceOpenSeparateChat" class="vowifi-advanced">
+                  <summary>高级：单独指定翻译 Chat 接口（例如 NAS 离线识别 + 云端翻译）</summary>
                   <div class="form-grid-2 top-gap">
                     <div class="form-section">
                       <label>独立 Chat Base URL（可选）</label>

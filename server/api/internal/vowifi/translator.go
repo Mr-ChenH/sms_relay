@@ -25,22 +25,22 @@ import (
 )
 
 const (
-	vadPreRollFrames      = 12    // 240ms pre-roll before speech onset
+	vadPreRollFrames      = 10    // 200ms pre-roll before speech onset
 	vadOverlapFrames      = 8     // 160ms overlap preserved on max-length split
 	vadSoftOverlapFrames  = 6     // 120ms overlap preserved on soft breath-pause split
 	vadMinSpeechFrames    = 10    // 200ms minimum voiced speech (catches short prompts & PCMU words)
-	vadEndSilenceFrames   = 22    // 440ms silence flush for short phrases / spoken digit sequences ("4... 8... 2... 9")
-	vadFastEndSilence     = 16    // 320ms silence flush once >=1.0s of speech is buffered
-	vadFastSpeechFrames   = 50    // 1.0s speech threshold enabling 320ms flush
-	vadSoftSplitFrames    = 115   // 2.3s clause threshold enabling natural inter-clause breath split
-	vadSoftSplitSilence   = 10    // 200ms true silence triggers clean clause split after 2.3s
-	vadMaxUtteranceFrame  = 200   // 4.0s hard cap so non-stop IVR menus output continuously without waiting
-	vadFirstInterimFrames = 65    // 1.3s active duration before first rolling draft preview
-	vadNextInterimFrames  = 85    // 1.7s interval between rolling draft updates
+	vadEndSilenceFrames   = 18    // 360ms silence flush for short phrases / spoken digit sequences ("4... 8... 2... 9")
+	vadFastEndSilence     = 13    // 260ms snappy silence flush once >=0.7s of speech is buffered
+	vadFastSpeechFrames   = 35    // 0.7s speech threshold enabling 260ms flush
+	vadSoftSplitFrames    = 85    // 1.7s clause threshold enabling natural inter-clause breath split
+	vadSoftSplitSilence   = 8     // 160ms true silence triggers clean clause split after 1.7s
+	vadMaxUtteranceFrame  = 145   // 2.9s hard cap so non-stop IVR menus output crisp short clips without CPU backlog
+	vadFirstInterimFrames = 65    // 1.3s threshold retained for peekInterim helper
+	vadNextInterimFrames  = 85    // 1.7s interval retained for peekInterim helper
 	vadSpeechRMSThresh    = 145.0 // ~-47 dBFS onset floor to capture G.711 PCMU telephony IVR audio cleanly
 	vadSustainRatio       = 0.62  // hysteresis sustain ratio (~90 RMS) so soft syllables never fragment speech
 	vadIdleNoiseCap       = 140.0 // normal idle frames cannot ratchet noiseFloor into speech levels
-	vadMaxNoiseFloor      = 900.0 // ceiling only reachable via 4s zero-modulation flat line-hiss calibration
+	vadMaxNoiseFloor      = 900.0 // ceiling only reachable via zero-modulation flat line-hiss calibration
 	streamDeltaMinGap     = 45 * time.Millisecond
 	prewarmCooldown       = 45 * time.Second
 )
@@ -1076,6 +1076,8 @@ func callOpenAIASR(
 	}
 	_ = mw.WriteField("model", asrModel)
 	_ = mw.WriteField("response_format", "json")
+	// Force greedy single-pass decoding (disables 6x multi-temperature fallback retries on 8kHz PCMU audio)
+	_ = mw.WriteField("temperature", "0")
 	if includeLanguage {
 		if src := strings.TrimSpace(cfg.SourceLanguage); src != "" && !strings.EqualFold(src, "auto") {
 			_ = mw.WriteField("language", src)
@@ -1449,29 +1451,37 @@ func startCallTranslator(
 		doneCh:       make(chan struct{}),
 	}
 	subCh, unsub := bridge.Subscribe()
-	chunkCh := make(chan vadUtterance, 12)
-	interimCh := make(chan vadUtterance, 1)
+	chunkCh := make(chan vadUtterance, 6)
 
+	// Note: speculative interim re-uploads are intentionally omitted during live sessions because
+	// cancelling an HTTP request does not abort synchronous CTranslate2/faster-whisper CPU inference
+	// on local NAS servers, which otherwise causes multi-sentence CPU queue pile-ups. Instead, VAD emits
+	// crisp 1.2s-2.9s single-shot clauses processed by parallel non-blocking ASR + Chat workers.
 	var wg sync.WaitGroup
-	go s.vadLoop(parent, subCh, unsub, chunkCh, interimCh)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		s.interimLoop(interimCh)
-	}()
+	go s.vadLoop(parent, subCh, unsub, chunkCh)
 	if strings.EqualFold(strings.TrimSpace(cfg.Provider), "gemini") {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			s.geminiWorkerLoop(chunkCh)
-		}()
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s.geminiWorkerLoop(chunkCh)
+			}()
+		}
 	} else {
 		chatCh := make(chan chatTranslationJob, 16)
-		wg.Add(1)
+		var asrWG sync.WaitGroup
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			asrWG.Add(1)
+			go func() {
+				defer wg.Done()
+				defer asrWG.Done()
+				s.openaiASRLoop(chunkCh, chatCh)
+			}()
+		}
 		go func() {
-			defer wg.Done()
-			defer close(chatCh)
-			s.openaiASRLoop(chunkCh, chatCh)
+			asrWG.Wait()
+			close(chatCh)
 		}()
 		for i := 0; i < 2; i++ {
 			wg.Add(1)
@@ -1582,11 +1592,9 @@ func (s *callTranslatorSession) vadLoop(
 	subCh <-chan []byte,
 	unsub func(),
 	chunkCh chan vadUtterance,
-	interimCh chan vadUtterance,
 ) {
 	defer func() {
 		unsub()
-		close(interimCh)
 		close(chunkCh)
 	}()
 	var chunker vadChunker
@@ -1616,22 +1624,6 @@ func (s *callTranslatorSession) vadLoop(
 			}
 		}
 	}
-	tryEnqueueInterim := func(u *vadUtterance) {
-		if u == nil || len(u.PCM) == 0 || s.onLive == nil || s.interimBusy.Load() {
-			return
-		}
-		// Final utterances always get 100% priority over speculative interim drafts
-		if s.finalBusy.Load() || len(chunkCh) > 0 {
-			return
-		}
-		if backoff := s.interimBackoffUnix.Load(); backoff > 0 && time.Now().UnixNano() < backoff {
-			return
-		}
-		select {
-		case interimCh <- *u:
-		default:
-		}
-	}
 	for {
 		select {
 		case <-parent.Done():
@@ -1653,124 +1645,8 @@ func (s *callTranslatorSession) vadLoop(
 			}
 			if u := chunker.pushUtterance(frame); u != nil {
 				enqueueLatest(u)
-			} else if interim := chunker.peekInterim(); interim != nil {
-				tryEnqueueInterim(interim)
 			}
 		}
-	}
-}
-
-func (s *callTranslatorSession) interimLoop(interimCh <-chan vadUtterance) {
-	var interimRev int
-	var lastSeq uint64
-	var lastInterimOrig string
-	for u := range interimCh {
-		if s.workerCtx.Err() != nil || u.Seq <= s.activeFinalSeq.Load() || s.finalBusy.Load() {
-			continue
-		}
-		if u.Seq != lastSeq {
-			lastSeq = u.Seq
-			interimRev = 0
-			lastInterimOrig = ""
-		}
-		s.interimBusy.Store(true)
-		reqCtx, cancel := context.WithTimeout(s.workerCtx, 8*time.Second)
-		s.interimMu.Lock()
-		if u.Seq <= s.activeFinalSeq.Load() {
-			s.interimMu.Unlock()
-			cancel()
-			s.interimBusy.Store(false)
-			continue
-		}
-		s.interimSeq = u.Seq
-		s.interimCancel = cancel
-		s.interimMu.Unlock()
-
-		wav := encodePCM16ToWAV(u.PCM, BrowserSampleRate)
-		segID := s.segmentID(u.Seq)
-		var lastEmit time.Time
-		emitInterim := func(orig, trans string, force bool) {
-			if s.onLive == nil || u.Seq <= s.activeFinalSeq.Load() || s.workerCtx.Err() != nil {
-				return
-			}
-			effectiveTrans := s.resolveOrStoreDraftTrans(u.Seq, trans)
-			if orig == "" && effectiveTrans == "" {
-				return
-			}
-			now := time.Now()
-			if !force && !lastEmit.IsZero() && now.Sub(lastEmit) < streamDeltaMinGap {
-				return
-			}
-			lastEmit = now
-			if interimRev < 90 {
-				interimRev++
-			}
-			ts := u.OnsetTime
-			if ts.IsZero() {
-				ts = now
-			}
-			s.onLive(model.CallTranscriptLiveEvent{
-				CallID:    s.callID,
-				SegmentID: segID,
-				Segment: &model.CallTranscriptSegment{
-					ID:         segID,
-					Speaker:    "remote",
-					Original:   orig,
-					Translated: effectiveTrans,
-					Partial:    true,
-					Revision:   interimRev,
-					Timestamp:  ts,
-				},
-			})
-		}
-
-		var orig, trans string
-		var err error
-		if !strings.EqualFold(strings.TrimSpace(s.cfg.Provider), "gemini") {
-			// In OpenAI mode, run ASR first and skip redundant LLM calls if ASR text didn't change.
-			orig, err = callOpenAIASR(reqCtx, s.asrClient, s.cfg, wav, "interim.wav", true)
-			if err == nil && !isLikelyASRHallucination(orig) {
-				if orig == lastInterimOrig {
-					cancel()
-					s.interimMu.Lock()
-					if s.interimSeq == u.Seq {
-						s.interimCancel = nil
-					}
-					s.interimMu.Unlock()
-					s.interimBusy.Store(false)
-					continue
-				}
-				lastInterimOrig = orig
-				emitInterim(orig, "", false)
-				if strings.TrimSpace(s.cfg.ChatModel) != "" {
-					trans, err = translateTextWithOpenAIChatStreaming(reqCtx, s.chatClient, s.cfg, orig, s.recentSnapshot(), func(pt string) {
-						emitInterim(orig, pt, false)
-					})
-				}
-			} else if err == nil {
-				orig = ""
-			}
-		} else {
-			orig, trans, err = translateAudioSegmentStreaming(reqCtx, s.chatClient, s.cfg, wav, s.recentSnapshot(), func(o, t string) {
-				emitInterim(o, t, false)
-			})
-		}
-		cancel()
-		s.interimMu.Lock()
-		if s.interimSeq == u.Seq {
-			s.interimCancel = nil
-		}
-		s.interimMu.Unlock()
-		s.interimBusy.Store(false)
-
-		if err != nil {
-			// Back off interim previews for 30s on HTTP 429 rate-limit without alarming the user.
-			if strings.Contains(err.Error(), "HTTP 429") {
-				s.interimBackoffUnix.Store(time.Now().Add(30 * time.Second).UnixNano())
-			}
-			continue
-		}
-		emitInterim(orig, trans, true)
 	}
 }
 

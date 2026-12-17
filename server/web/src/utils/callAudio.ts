@@ -53,9 +53,9 @@ class SmsHubCallProcessor extends AudioWorkletProcessor {
       if (msg.type === 'play' && msg.pcm instanceof ArrayBuffer) {
         const view = new DataView(msg.pcm)
         const count = msg.pcm.byteLength >> 1
-        if (this.buffered + count > 6400) {
-          // Cap jitter queue to 400ms by advancing readPos
-          const drop = (this.buffered + count) - 3200
+        if (this.buffered + count > 9600) {
+          // Cap jitter queue to 600ms by advancing readPos smoothly to 220ms
+          const drop = (this.buffered + count) - 3520
           this.readPos = (this.readPos + drop) % this.ringSize
           this.buffered = Math.max(0, this.buffered - drop)
         }
@@ -64,7 +64,8 @@ class SmsHubCallProcessor extends AudioWorkletProcessor {
           this.writePos = (this.writePos + 1) % this.ringSize
         }
         this.buffered += count
-        if (!this.primed && this.buffered >= 640) {
+        // Prime with 100ms (1600 samples) jitter cushion for overseas IPSec VoWiFi tunnels
+        if (!this.primed && this.buffered >= 1600) {
           this.primed = true
         }
       }
@@ -80,8 +81,8 @@ class SmsHubCallProcessor extends AudioWorkletProcessor {
         if (this.buffered === 0) this.primed = false
       } else {
         const baseStep = 16000 / sampleRate
-        // Gentle 0.4% catch-up if jitter buffer exceeds 140ms (2240 samples)
-        const step = this.buffered > 2240 ? baseStep * 1.004 : baseStep
+        // Gentle 0.4% catch-up only when jitter buffer exceeds 240ms (3840 samples)
+        const step = this.buffered > 3840 ? baseStep * 1.004 : baseStep
         for (let i = 0; i < outCh.length; i++) {
           if (this.buffered < 2) {
             outCh[i] = 0
@@ -179,8 +180,15 @@ export class BrowserCallAudio {
   private mediaStream: MediaStream | null = null
   private sourceNode: MediaStreamAudioSourceNode | null = null
   private workletNode: AudioWorkletNode | null = null
+  private speakerFilterOut: AudioNode | null = null
+  private fallbackSpeakerNode: ScriptProcessorNode | null = null
   private fallbackProcessor: ScriptProcessorNode | null = null
-  private nextPlayTime = 0
+  private spkRing = new Float32Array(16000)
+  private spkWritePos = 0
+  private spkReadPos = 0
+  private spkBuffered = 0
+  private spkPrimed = false
+  private spkLastSample = 0
   private ringTimer: number | null = null
   private ringIncoming: boolean | null = null
   private wsReconnectTimer: number | null = null
@@ -262,7 +270,9 @@ export class BrowserCallAudio {
       void ctx.close().catch(() => undefined)
       return
     }
-    this.nextPlayTime = ctx.currentTime + 0.04
+    this.resetFallbackRing()
+    const speakerDest = this.createVoiceCleanFilterChain(ctx)
+    this.speakerFilterOut = speakerDest
 
     // Try initializing duplex AudioWorkletNode (supported on localhost & HTTPS)
     if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
@@ -291,12 +301,15 @@ export class BrowserCallAudio {
             this.ws.send(data.pcm)
           }
         }
-        node.connect(ctx.destination)
+        node.connect(speakerDest)
         this.workletNode = node
       } catch {
-        // Gracefully fall back to legacy path if AudioWorklet module loading is restricted
+        // Gracefully fall back to continuous ring-buffered ScriptProcessor speaker path
         this.workletNode = null
       }
+    }
+    if (!this.workletNode) {
+      this.attachFallbackSpeaker(ctx, speakerDest)
     }
 
     const openAudioSocket = () => {
@@ -443,6 +456,16 @@ export class BrowserCallAudio {
       this.workletNode.disconnect()
       this.workletNode = null
     }
+    if (this.fallbackSpeakerNode) {
+      this.fallbackSpeakerNode.onaudioprocess = null
+      this.fallbackSpeakerNode.disconnect()
+      this.fallbackSpeakerNode = null
+    }
+    if (this.speakerFilterOut) {
+      this.speakerFilterOut.disconnect()
+      this.speakerFilterOut = null
+    }
+    this.resetFallbackRing()
     if (this.fallbackProcessor) {
       this.fallbackProcessor.disconnect()
       this.fallbackProcessor.onaudioprocess = null
@@ -571,6 +594,83 @@ export class BrowserCallAudio {
     this.ringIncoming = null
   }
 
+  private resetFallbackRing() {
+    this.spkWritePos = 0
+    this.spkReadPos = 0
+    this.spkBuffered = 0
+    this.spkPrimed = false
+    this.spkLastSample = 0
+  }
+
+  // Band-limits telephony speaker output (85 Hz - 4100 Hz) to strip G.711 PCMU quantization hiss,
+  // 8kHz->16kHz ultrasonic mirror images, and low-frequency hum for clean earpiece-like clarity.
+  private createVoiceCleanFilterChain(ctx: AudioContext): AudioNode {
+    try {
+      const hp = ctx.createBiquadFilter()
+      hp.type = 'highpass'
+      hp.frequency.value = 85
+      hp.Q.value = 0.707
+
+      const lp = ctx.createBiquadFilter()
+      lp.type = 'lowpass'
+      lp.frequency.value = 4100
+      lp.Q.value = 0.707
+
+      hp.connect(lp)
+      lp.connect(ctx.destination)
+      return hp
+    } catch {
+      return ctx.destination
+    }
+  }
+
+  // Continuous ring-buffered speaker playback for non-HTTPS LAN environments where AudioWorklet is unavailable.
+  // Eliminates the 50x/sec createBufferSource micro-gap clicking and overlapping double-voice bugs.
+  private attachFallbackSpeaker(ctx: AudioContext, dest: AudioNode) {
+    const spk = ctx.createScriptProcessor(1024, 0, 1)
+    const outRate = ctx.sampleRate || TARGET_SAMPLE_RATE
+    const ringSize = this.spkRing.length
+
+    spk.onaudioprocess = (ev) => {
+      const outCh = ev.outputBuffer.getChannelData(0)
+      if (!this.spkPrimed || this.spkBuffered < 2) {
+        for (let i = 0; i < outCh.length; i++) {
+          this.spkLastSample *= 0.92
+          outCh[i] = Math.abs(this.spkLastSample) < 1e-5 ? 0 : this.spkLastSample
+        }
+        if (this.spkBuffered === 0) this.spkPrimed = false
+        return
+      }
+      const baseStep = TARGET_SAMPLE_RATE / outRate
+      const step = this.spkBuffered > 3840 ? baseStep * 1.004 : baseStep
+      for (let i = 0; i < outCh.length; i++) {
+        if (this.spkBuffered < 2) {
+          this.spkLastSample *= 0.92
+          outCh[i] = this.spkLastSample
+          this.spkPrimed = false
+          continue
+        }
+        const idx0 = Math.floor(this.spkReadPos) % ringSize
+        const idx1 = (idx0 + 1) % ringSize
+        const frac = this.spkReadPos - Math.floor(this.spkReadPos)
+        const s = this.spkRing[idx0] + (this.spkRing[idx1] - this.spkRing[idx0]) * frac
+        outCh[i] = s
+        this.spkLastSample = s
+        const prevFloor = Math.floor(this.spkReadPos)
+        this.spkReadPos += step
+        const advanced = Math.floor(this.spkReadPos) - prevFloor
+        if (advanced > 0) {
+          this.spkBuffered = Math.max(0, this.spkBuffered - advanced)
+          if (this.spkReadPos >= ringSize) {
+            this.spkReadPos -= ringSize
+          }
+        }
+      }
+    }
+    spk.connect(dest)
+    this.fallbackSpeakerNode = spk
+  }
+
   private playPCM16LE(buf: ArrayBuffer) {
     if (!this.ctx || buf.byteLength < 2) return
     if (this.ctx.state === 'suspended') {
@@ -582,26 +682,23 @@ export class BrowserCallAudio {
       return
     }
 
-    // Fallback scheduled playback when AudioWorklet is unavailable
+    // Push into continuous jitter ring buffer consumed by attachFallbackSpeaker
     const view = new DataView(buf)
-    const sampleCount = Math.floor(buf.byteLength / 2)
-    const audioBuf = this.ctx.createBuffer(1, sampleCount, TARGET_SAMPLE_RATE)
-    const ch = audioBuf.getChannelData(0)
-    for (let i = 0; i < sampleCount; i++) {
-      ch[i] = view.getInt16(i * 2, true) / 32768
+    const count = buf.byteLength >> 1
+    const ringSize = this.spkRing.length
+    if (this.spkBuffered + count > 9600) {
+      const drop = (this.spkBuffered + count) - 3520
+      this.spkReadPos = (this.spkReadPos + drop) % ringSize
+      this.spkBuffered = Math.max(0, this.spkBuffered - drop)
     }
-
-    const now = this.ctx.currentTime
-    if (this.nextPlayTime < now) {
-      this.nextPlayTime = now + 0.03
-    } else if (this.nextPlayTime > now + 0.25) {
-      this.nextPlayTime = now + 0.04
+    for (let i = 0; i < count; i++) {
+      this.spkRing[this.spkWritePos] = view.getInt16(i * 2, true) / 32768
+      this.spkWritePos = (this.spkWritePos + 1) % ringSize
     }
-    const src = this.ctx.createBufferSource()
-    src.buffer = audioBuf
-    src.connect(this.ctx.destination)
-    src.start(this.nextPlayTime)
-    this.nextPlayTime += audioBuf.duration
+    this.spkBuffered += count
+    if (!this.spkPrimed && this.spkBuffered >= 1600) {
+      this.spkPrimed = true
+    }
   }
 
   private updateStatus(patch: Partial<AudioBridgeStatus>) {

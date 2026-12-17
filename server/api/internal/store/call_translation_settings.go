@@ -14,7 +14,7 @@ const callTranslationMetaKey = "call_translation_settings"
 
 func defaultCallTranslationConfig() model.CallTranslationConfig {
 	return model.CallTranslationConfig{
-		Enabled:        false,
+		Enabled:        true,
 		AutoStart:      true,
 		Provider:       "openai",
 		SourceLanguage: "en",
@@ -160,6 +160,9 @@ func ResolveCallTranslationConfig(req, existing model.CallTranslationConfig) mod
 	}
 	next.GeminiAPIKey = preserveHostScopedSecret(req.GeminiAPIKey, existing.GeminiAPIKey, next.GeminiBaseURL, existing.GeminiBaseURL)
 	next.ProxyURL = preserveMaskedProxyPassword(next.ProxyURL, existing.ProxyURL)
+	if next.AutoStart {
+		next.Enabled = true
+	}
 	return next
 }
 

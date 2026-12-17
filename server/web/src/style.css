@@ -1407,7 +1407,19 @@ label { font-size: 12px; font-weight: 680; color: var(--muted); }
 .incall-box.is-ringing { border-color: var(--warn-border); background: var(--warn-soft); }
 .incall-box.is-active { border-color: var(--ok-border); background: var(--ok-soft); }
 .incall-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.incall-number-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .incall-number { font-size: 22px; font-weight: 800; word-break: break-all; }
+.dialer-quick-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  padding: 2px 6px;
+}
 .incall-audio-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--muted); }
 .mic-meter { width: 88px; height: 7px; border-radius: 99px; background: var(--line-strong); overflow: hidden; flex-shrink: 0; }
 .mic-meter i { display: block; height: 100%; background: var(--ok); border-radius: 99px; transition: width 0.08s linear; }
