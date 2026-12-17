@@ -327,6 +327,10 @@ func TestCallTranslatorManualPauseCancelsInFlightRequest(t *testing.T) {
 	reqStarted := make(chan struct{}, 1)
 	releaseSrv := make(chan struct{})
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		select {
 		case reqStarted <- struct{}{}:
 		default:
@@ -355,7 +359,7 @@ func TestCallTranslatorManualPauseCancelsInFlightRequest(t *testing.T) {
 		GeminiModel:    "gemini-2.5-flash",
 	}
 	errReported := make(chan string, 1)
-	sess, err := startCallTranslator(context.Background(), bridge, cfg, nil, func(msg string) {
+	sess, err := startCallTranslator(context.Background(), "call-cancel", bridge, cfg, nil, nil, func(msg string) {
 		select {
 		case errReported <- msg:
 		default:
@@ -468,5 +472,201 @@ func TestGeminiThinkingConfigAndThoughtPartFiltering(t *testing.T) {
 	}
 	if sawLegacyThinkingConfig {
 		t.Fatalf("gemini-2.0-flash must NOT send thinkingConfig")
+	}
+}
+
+func TestLowLatencyVADSoftClauseSplitAndInterimPreview(t *testing.T) {
+	quiet := makePCMFrame(15)
+	var v vadChunker
+
+	var sawInterim bool
+	for i := 0; i < vadSoftSplitFrames+2; i++ {
+		amp := int16(1700)
+		if i%4 == 0 {
+			amp = 1100
+		}
+		if out := v.pushUtterance(makePCMFrame(amp)); out != nil {
+			t.Fatalf("unexpected final flush before breath pause at frame %d", i)
+		}
+		if interim := v.peekInterim(); interim != nil {
+			sawInterim = true
+			if !interim.Interim || len(interim.PCM) == 0 {
+				t.Fatalf("invalid interim snapshot: %+v", interim)
+			}
+		}
+	}
+	if !sawInterim {
+		t.Fatalf("expected rolling interim preview during continuous >1.4s speech")
+	}
+
+	// A 260ms inter-clause breath pause (13 frames < vadEndSilenceFrames) must trigger a clean soft clause split
+	// AND preserve vadSoftOverlapFrames in preRoll so the next clause's initial consonant is not clipped.
+	var flushed *vadUtterance
+	for i := 0; i < vadSoftSplitSilence; i++ {
+		if out := v.pushUtterance(quiet); out != nil {
+			flushed = out
+			break
+		}
+	}
+	if flushed == nil || len(flushed.PCM) == 0 {
+		t.Fatalf("expected soft clause split after %d-frame breath pause", vadSoftSplitSilence)
+	}
+	if len(v.preRoll) != vadSoftOverlapFrames {
+		t.Fatalf("expected %d overlap frames preserved on soft split, got %d", vadSoftOverlapFrames, len(v.preRoll))
+	}
+
+	// Verify spoken digit sequences ("4 ... [340ms pause] ... 8") stay grouped in one utterance instead of splitting
+	var digitVAD vadChunker
+	voiced := makePCMFrame(1600)
+	for i := 0; i < 18; i++ { // 360ms digit "four"
+		_ = digitVAD.pushUtterance(voiced)
+	}
+	for i := 0; i < 17; i++ { // 340ms inter-digit pause (< 480ms base end-silence)
+		if out := digitVAD.pushUtterance(quiet); out != nil {
+			t.Fatalf("340ms inter-digit pause prematurely split verification code at frame %d", i)
+		}
+	}
+	for i := 0; i < 18; i++ { // 360ms digit "eight"
+		_ = digitVAD.pushUtterance(voiced)
+	}
+	if fullCode := digitVAD.flushUtterance(); fullCode == nil {
+		t.Fatalf("expected combined spoken digits to flush cleanly")
+	}
+
+	// Verify draft Chinese translation never blinks back to blank during re-recognition
+	s := &callTranslatorSession{draftTrans: make(map[uint64]string)}
+	if got := s.resolveOrStoreDraftTrans(1, "欢迎致电 2degrees"); got != "欢迎致电 2degrees" {
+		t.Fatalf("unexpected stored draft: %q", got)
+	}
+	if got := s.resolveOrStoreDraftTrans(1, ""); got != "欢迎致电 2degrees" {
+		t.Fatalf("empty re-recognition delta wiped existing Chinese draft: got %q", got)
+	}
+	if got := s.resolveOrStoreDraftTrans(1, "欢迎致电 2degrees，按 1"); got != "欢迎致电 2degrees，按 1" {
+		t.Fatalf("new streaming token failed to update draft: got %q", got)
+	}
+}
+
+func TestOpenAIInstantASRDeltaAndSSEChatStreaming(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/audio/transcriptions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"text":"Press 1 for balance."}`))
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			chunks := []string{
+				`data: {"choices":[{"delta":{"content":"按 1 "}}]}`,
+				`data: {"choices":[{"delta":{"content":"查询余额。"}}]}`,
+				`data: [DONE]`,
+			}
+			for _, line := range chunks {
+				_, _ = io.WriteString(w, line+"\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := model.CallTranslationConfig{
+		Enabled:        true,
+		Provider:       "openai",
+		SourceLanguage: "en",
+		TargetLanguage: "zh-CN",
+		OpenAIBaseURL:  srv.URL + "/v1",
+		OpenAIAPIKey:   "sk-sse-test",
+		ASRModel:       "whisper-large-v3-turbo",
+		ChatModel:      "llama-3.3-70b-versatile",
+	}
+
+	type deltaPair struct {
+		orig  string
+		trans string
+	}
+	var deltas []deltaPair
+	wav := encodePCM16ToWAV(makePCMFrame(1200), 16000)
+	orig, trans, err := translateAudioSegmentStreaming(context.Background(), srv.Client(), cfg, wav, nil, func(o, tr string) {
+		deltas = append(deltas, deltaPair{orig: o, trans: tr})
+	})
+	if err != nil {
+		t.Fatalf("translateAudioSegmentStreaming(openai) failed: %v", err)
+	}
+	if orig != "Press 1 for balance." || trans != "按 1 查询余额。" {
+		t.Fatalf("unexpected final output: orig=%q trans=%q", orig, trans)
+	}
+	if len(deltas) < 3 {
+		t.Fatalf("expected instant ASR delta + 2 SSE chat deltas, got %+v", deltas)
+	}
+	if deltas[0].orig != "Press 1 for balance." || deltas[0].trans != "" {
+		t.Fatalf("first delta must push English ASR immediately before translation finishes, got %+v", deltas[0])
+	}
+	if deltas[1].trans != "按 1" || deltas[len(deltas)-1].trans != "按 1 查询余额。" {
+		t.Fatalf("unexpected SSE translation progression: %+v", deltas)
+	}
+}
+
+func TestGeminiSSEStreamingAndTwoLineParser(t *testing.T) {
+	if o, tr, isNone := parseGeminiBilingualStream("NO"); !isNone || o != "" || tr != "" {
+		t.Fatalf("partial NONE prefix must be suppressed, got o=%q tr=%q isNone=%v", o, tr, isNone)
+	}
+	if o, tr, isNone := parseGeminiBilingualStream("ORIG: Code 8391\nTR"); isNone || o != "Code 8391" || tr != "" {
+		t.Fatalf("partial TRAN tag must not leak into orig, got o=%q tr=%q isNone=%v", o, tr, isNone)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, ":streamGenerateContent") || r.URL.Query().Get("alt") != "sse" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		events := []string{
+			`data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"thinking..."}]}}]}`,
+			`data: {"candidates":[{"content":{"parts":[{"text":"ORIG: Your code "}]}}]}`,
+			`data: {"candidates":[{"content":{"parts":[{"text":"is 8391.\nTR"}]}}]}`,
+			`data: {"candidates":[{"content":{"parts":[{"text":"AN: 您的验证码"}]}}]}`,
+			`data: {"candidates":[{"content":{"parts":[{"text":"是 8391。"}]}}]}`,
+		}
+		for _, ev := range events {
+			_, _ = io.WriteString(w, ev+"\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	cfg := model.CallTranslationConfig{
+		Enabled:        true,
+		Provider:       "gemini",
+		SourceLanguage: "en",
+		TargetLanguage: "zh-CN",
+		GeminiBaseURL:  srv.URL,
+		GeminiAPIKey:   "AIza-stream-test",
+		GeminiModel:    "gemini-2.5-flash",
+	}
+
+	var seenOrigOnly, seenPartialZh bool
+	wav := encodePCM16ToWAV(makePCMFrame(1200), 16000)
+	orig, trans, err := translateAudioSegmentStreaming(context.Background(), srv.Client(), cfg, wav, nil, func(o, tr string) {
+		if strings.HasPrefix(o, "Your code") && tr == "" {
+			seenOrigOnly = true
+		}
+		if tr == "您的验证码" {
+			seenPartialZh = true
+		}
+	})
+	if err != nil {
+		t.Fatalf("translateAudioSegmentStreaming(gemini) failed: %v", err)
+	}
+	if !seenOrigOnly || !seenPartialZh {
+		t.Fatalf("expected progressive SSE deltas (seenOrigOnly=%v seenPartialZh=%v)", seenOrigOnly, seenPartialZh)
+	}
+	if orig != "Your code is 8391." || trans != "您的验证码是 8391。" {
+		t.Fatalf("unexpected final Gemini stream result: orig=%q trans=%q", orig, trans)
 	}
 }

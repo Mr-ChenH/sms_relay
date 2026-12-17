@@ -219,6 +219,17 @@ func (s *Store) emitEventLocked(eventType string, payload interface{}) {
 	go fn(eventType, payload)
 }
 
+// EmitTransientEvent broadcasts an in-memory WebSocket event (such as live streaming subtitle deltas)
+// synchronously without touching SQLite or spawning out-of-order goroutines.
+func (s *Store) EmitTransientEvent(eventType string, payload interface{}) {
+	s.mu.Lock()
+	fn := s.onEvent
+	s.mu.Unlock()
+	if fn != nil {
+		fn(eventType, payload)
+	}
+}
+
 func (s *Store) appendAuditLocked(entry model.AuditLog) {
 	s.audit = append([]model.AuditLog{entry}, s.audit...)
 	s.dbUpsertAuditLocked(entry)
@@ -3519,9 +3530,21 @@ func (s *Store) AppendCallTranscript(callID string, seg model.CallTranscriptSegm
 			if seg.Timestamp.IsZero() {
 				seg.Timestamp = time.Now()
 			}
-			nextTranscript := make([]model.CallTranscriptSegment, len(s.callRecords[i].Transcript)+1)
-			copy(nextTranscript, s.callRecords[i].Transcript)
-			nextTranscript[len(s.callRecords[i].Transcript)] = seg
+			seg.Partial = false
+			existing := s.callRecords[i].Transcript
+			replaced := false
+			nextTranscript := make([]model.CallTranscriptSegment, len(existing))
+			copy(nextTranscript, existing)
+			for j := range nextTranscript {
+				if nextTranscript[j].ID == seg.ID {
+					nextTranscript[j] = seg
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				nextTranscript = append(nextTranscript, seg)
+			}
 			if len(nextTranscript) > 300 {
 				nextTranscript = append([]model.CallTranscriptSegment(nil), nextTranscript[len(nextTranscript)-300:]...)
 			}

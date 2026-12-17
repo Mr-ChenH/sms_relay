@@ -440,7 +440,16 @@ export interface CallTranscriptSegment {
   original: string
   translated?: string
   error?: string
+  partial?: boolean
+  revision?: number
   timestamp: string
+}
+
+export interface CallTranscriptLiveEvent {
+  callId: string
+  segmentId: string
+  clear?: boolean
+  segment?: CallTranscriptSegment
 }
 
 export interface CallRecord {

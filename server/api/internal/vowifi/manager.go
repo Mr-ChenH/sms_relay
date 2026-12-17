@@ -40,6 +40,7 @@ type StoreBackend interface {
 	AppendCallTranscript(callID string, seg model.CallTranscriptSegment) (model.CallRecord, bool)
 	DeleteCallRecord(id string) error
 	CallTranslationConfig() model.CallTranslationConfig
+	EmitTransientEvent(eventType string, payload interface{})
 	StoreTerminalSMS(req model.TerminalSMSRequest) (model.SMSMessage, bool, error)
 	StoreTerminalLogs(req model.TerminalLogRequest) error
 }
@@ -76,6 +77,7 @@ type activeCall struct {
 	dialCancel      context.CancelFunc
 	audio           *CallAudioBridge
 	translator      *callTranslatorSession
+	liveSegments    map[string]model.CallTranscriptSegment
 	translateOptOut bool
 }
 
@@ -1026,6 +1028,9 @@ func (m *Manager) Calls(deviceID string) []model.CallRecord {
 	for id, ac := range m.activeCalls {
 		ac.mu.Lock()
 		rec := ac.record
+		if len(ac.liveSegments) > 0 {
+			rec.Transcript = mergeLiveTranscriptSegments(rec.Transcript, ac.liveSegments)
+		}
 		if rec.AnsweredAt != nil && rec.EndedAt == nil {
 			rec.DurationSec = int(now.Sub(*rec.AnsweredAt).Seconds())
 		}
@@ -1133,6 +1138,9 @@ func (m *Manager) Dial(ctx context.Context, req model.DialCallRequest) (model.Ca
 	m.mu.Unlock()
 
 	if channel == "vowifi" {
+		if trCfg := m.store.CallTranslationConfig(); trCfg.Enabled && trCfg.AutoStart {
+			PrewarmCallTranslation(dialCtx, trCfg)
+		}
 		go m.runVoWiFiOutgoingDial(dialCtx, ac, dev, client, number)
 	} else {
 		if err := session.DialCellular(ctx, number); err != nil {
@@ -1225,6 +1233,10 @@ func (m *Manager) handleIncomingIMSCall(dev model.Device, inc ims.IncomingCall) 
 	m.mu.Lock()
 	m.activeCalls[rec.ID] = ac
 	m.mu.Unlock()
+
+	if trCfg := m.store.CallTranslationConfig(); trCfg.Enabled && trCfg.AutoStart {
+		PrewarmCallTranslation(callCtx, trCfg)
+	}
 
 	m.logDevice(dev.DeviceID, "info", fmt.Sprintf("收到 Wi-Fi Calling 来电: %s", remote))
 }
@@ -1495,6 +1507,11 @@ func (m *Manager) SetCallTranslation(callID string, enabled bool) (model.CallRec
 		ac.translateOptOut = true
 		tr := ac.translator
 		ac.translator = nil
+		var clearedIDs []string
+		for segID := range ac.liveSegments {
+			clearedIDs = append(clearedIDs, segID)
+		}
+		ac.liveSegments = nil
 		ac.record.TranslateEnabled = false
 		ac.record.TranslateError = ""
 		rec := m.store.SaveCallRecord(ac.record)
@@ -1502,6 +1519,13 @@ func (m *Manager) SetCallTranslation(callID string, enabled bool) (model.CallRec
 		ac.mu.Unlock()
 		if tr != nil {
 			tr.Stop(false)
+		}
+		for _, segID := range clearedIDs {
+			m.store.EmitTransientEvent("call.transcript_live", model.CallTranscriptLiveEvent{
+				CallID:    callID,
+				SegmentID: segID,
+				Clear:     true,
+			})
 		}
 		return rec, nil
 	}
@@ -1525,9 +1549,35 @@ func (m *Manager) SetCallTranslation(callID string, enabled bool) (model.CallRec
 	}
 	tr, err := startCallTranslator(
 		m.root,
+		id,
 		bridge,
 		cfg,
+		func(ev model.CallTranscriptLiveEvent) {
+			ac.mu.Lock()
+			if ac.record.EndedAt != nil && !ev.Clear {
+				ac.mu.Unlock()
+				return
+			}
+			if ac.liveSegments == nil {
+				ac.liveSegments = make(map[string]model.CallTranscriptSegment)
+			}
+			if ev.Clear {
+				delete(ac.liveSegments, ev.SegmentID)
+			} else if ev.Segment != nil {
+				if prev, ok := ac.liveSegments[ev.SegmentID]; !ok || ev.Segment.Revision >= prev.Revision {
+					ac.liveSegments[ev.SegmentID] = *ev.Segment
+				} else {
+					ac.mu.Unlock()
+					return
+				}
+			}
+			ac.mu.Unlock()
+			m.store.EmitTransientEvent("call.transcript_live", ev)
+		},
 		func(seg model.CallTranscriptSegment) {
+			ac.mu.Lock()
+			delete(ac.liveSegments, seg.ID)
+			ac.mu.Unlock()
 			if updated, ok := m.store.AppendCallTranscript(id, seg); ok {
 				ac.mu.Lock()
 				ac.record.Transcript = updated.Transcript

@@ -562,7 +562,16 @@ type CallTranscriptSegment struct {
 	Original   string    `json:"original"`
 	Translated string    `json:"translated,omitempty"`
 	Error      string    `json:"error,omitempty"`
+	Partial    bool      `json:"partial,omitempty"`
+	Revision   int       `json:"revision,omitempty"`
 	Timestamp  time.Time `json:"timestamp"`
+}
+
+type CallTranscriptLiveEvent struct {
+	CallID    string                 `json:"callId"`
+	SegmentID string                 `json:"segmentId"`
+	Clear     bool                   `json:"clear,omitempty"`
+	Segment   *CallTranscriptSegment `json:"segment,omitempty"`
 }
 
 type CallRecord struct {

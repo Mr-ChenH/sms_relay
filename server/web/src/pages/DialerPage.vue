@@ -169,7 +169,12 @@ watch(
 )
 
 watch(
-  () => props.activeCall?.transcript?.length || 0,
+  () => {
+    const list = props.activeCall?.transcript
+    if (!list?.length) return '0'
+    const last = list[list.length - 1]
+    return `${list.length}:${last.id}:${last.revision || 0}:${last.translated?.length || 0}:${last.original?.length || 0}`
+  },
   () => {
     void nextTick(() => {
       const el = liveTranscriptEl.value
@@ -991,7 +996,7 @@ function submitUssd() {
           <!-- Tab 3: Live Call Speech Recognition & Translation Settings -->
           <div v-else-if="rightTab === 'translate'" class="vowifi-body">
             <div class="alert">
-              自动监听 VoWiFi 对方 16kHz 语音流，按静音停顿智能分句后实时识别英文并翻译为中文；通话结束后文字稿自动保存在「通话记录」中便于回看验证码与按键菜单。
+              低延迟流式同传：通话拨出即预热连接，对方讲话满 1.4 秒边说边出实时预览字幕，停顿 0.32 秒即通过 SSE 逐字流式刷新双语结果；挂断后文字稿自动保存在「通话记录」中便于回看验证码与按键菜单。
             </div>
 
             <div class="filter-pills">

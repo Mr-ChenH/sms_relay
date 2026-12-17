@@ -15,6 +15,8 @@ import type {
   AppriseTarget,
   AuditLog,
   CallRecord,
+  CallTranscriptLiveEvent,
+  CallTranscriptSegment,
   CallTranslationConfig,
   CallTranslationTestResult,
   CommandResult,
@@ -302,6 +304,27 @@ function scheduleProfilesRefresh() {
   }, 250)
 }
 
+function mergeCallLiveSegments(incoming: CallRecord, prev?: CallRecord): CallRecord {
+  if (!prev?.transcript?.length) return incoming
+  if (!incoming.translateEnabled || ['ended', 'missed', 'failed'].includes(incoming.state)) {
+    return incoming
+  }
+  const partials = prev.transcript.filter((seg) => seg.partial)
+  if (!partials.length) return incoming
+  const base = incoming.transcript ? [...incoming.transcript] : []
+  const byId = new Map<string, number>()
+  base.forEach((seg, i) => byId.set(seg.id, i))
+  for (const draft of partials) {
+    const idx = byId.get(draft.id)
+    if (idx === undefined) {
+      base.push(draft)
+    } else if (base[idx].partial && (draft.revision || 0) > (base[idx].revision || 0)) {
+      base[idx] = draft
+    }
+  }
+  return { ...incoming, transcript: base }
+}
+
 function handleWsEvent(event: WsEventEnvelope) {
   switch (event.type) {
     case 'device.updated': {
@@ -424,11 +447,43 @@ function handleWsEvent(event: WsEventEnvelope) {
       const idx = calls.value.findIndex((item) => item.id === rec.id)
       if (idx >= 0) {
         const next = [...calls.value]
-        next[idx] = rec
+        next[idx] = mergeCallLiveSegments(rec, calls.value[idx])
         calls.value = next
       } else {
         calls.value = [rec, ...calls.value]
       }
+      break
+    }
+    case 'call.transcript_live': {
+      const ev = event.payload as CallTranscriptLiveEvent | undefined
+      if (!ev?.callId || !ev.segmentId) return
+      const idx = calls.value.findIndex((item) => item.id === ev.callId)
+      if (idx < 0) return
+      const target = calls.value[idx]
+      const list: CallTranscriptSegment[] = target.transcript ? [...target.transcript] : []
+      const segIdx = list.findIndex((item) => item.id === ev.segmentId)
+      if (ev.clear) {
+        if (segIdx < 0 || !list[segIdx].partial) return
+        list.splice(segIdx, 1)
+      } else if (ev.segment) {
+        if (segIdx >= 0) {
+          const prev = list[segIdx]
+          if (!prev.partial) return
+          if ((ev.segment.revision || 0) < (prev.revision || 0)) return
+          list[segIdx] = ev.segment
+        } else {
+          list.push(ev.segment)
+        }
+      } else {
+        return
+      }
+      const next = [...calls.value]
+      next[idx] = {
+        ...target,
+        translateError: ev.segment ? '' : target.translateError,
+        transcript: list
+      }
+      calls.value = next
       break
     }
     case 'call.deleted': {
@@ -773,7 +828,9 @@ async function loadDialerPage() {
 
 async function pollCallsQuietly() {
   try {
-    calls.value = await api.get<CallRecord[]>('/api/admin/calls')
+    const rows = await api.get<CallRecord[]>('/api/admin/calls')
+    const prevById = new Map(calls.value.map((c) => [c.id, c]))
+    calls.value = rows.map((row) => mergeCallLiveSegments(row, prevById.get(row.id)))
   } catch {
     // ignore transient poll error
   }
