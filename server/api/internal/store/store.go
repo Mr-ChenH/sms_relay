@@ -3543,7 +3543,13 @@ func (s *Store) AppendCallTranscript(callID string, seg model.CallTranscriptSegm
 				}
 			}
 			if !replaced {
-				nextTranscript = append(nextTranscript, seg)
+				insertAt := len(nextTranscript)
+				for insertAt > 0 && nextTranscript[insertAt-1].Timestamp.After(seg.Timestamp) {
+					insertAt--
+				}
+				nextTranscript = append(nextTranscript, model.CallTranscriptSegment{})
+				copy(nextTranscript[insertAt+1:], nextTranscript[insertAt:])
+				nextTranscript[insertAt] = seg
 			}
 			if len(nextTranscript) > 300 {
 				nextTranscript = append([]model.CallTranscriptSegment(nil), nextTranscript[len(nextTranscript)-300:]...)

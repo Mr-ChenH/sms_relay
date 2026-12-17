@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -668,5 +671,167 @@ func TestGeminiSSEStreamingAndTwoLineParser(t *testing.T) {
 	}
 	if orig != "Your code is 8391." || trans != "您的验证码是 8391。" {
 		t.Fatalf("unexpected final Gemini stream result: orig=%q trans=%q", orig, trans)
+	}
+}
+
+func TestPCMULowAmplitudeIVRSpeechNeverRatchetsNoiseFloorDeaf(t *testing.T) {
+	var v vadChunker
+	silence := makePCMFrame(18)
+
+	// Simulate 5 consecutive low-amplitude G.711 PCMU IVR menu items (RMS 105..280, well below the old 300 threshold)
+	for item := 0; item < 5; item++ {
+		for i := 0; i < 10; i++ {
+			_ = v.PushFrame(silence)
+		}
+		var flushed []byte
+		for f := 0; f < 45; f++ {
+			amp := int16(240)
+			if f%3 == 1 {
+				amp = 105 // soft syllable sustained via hysteresis
+			} else if f%5 == 0 {
+				amp = 285
+			}
+			if out := v.PushFrame(makePCMFrame(amp)); out != nil {
+				flushed = out
+			}
+		}
+		for s := 0; s < vadEndSilenceFrames+2 && flushed == nil; s++ {
+			if out := v.PushFrame(silence); out != nil {
+				flushed = out
+			}
+		}
+		if len(flushed) == 0 {
+			t.Fatalf("PCMU low-amplitude IVR sentence #%d was swallowed (noiseFloor=%v thresh=%v)", item+1, v.noiseFloor, v.speechThreshold())
+		}
+		if v.noiseFloor > vadIdleNoiseCap {
+			t.Fatalf("noiseFloor ratcheted into speech range: %v > %v", v.noiseFloor, vadIdleNoiseCap)
+		}
+	}
+}
+
+func TestDecoupledASRLoopNeverBlockedBySlowChatAndLANProxyBypass(t *testing.T) {
+	if got := effectiveProxyForEndpoint("http://172.16.0.20:8000/v1", "http://127.0.0.1:7890"); got != "" {
+		t.Fatalf("expected private LAN NAS endpoint to bypass proxy, got %q", got)
+	}
+	if got := effectiveProxyForEndpoint("https://api.openai.com/v1", "http://127.0.0.1:7890"); got != "http://127.0.0.1:7890" {
+		t.Fatalf("expected external endpoint to use proxy, got %q", got)
+	}
+
+	var asrCount atomic.Int32
+	chatGate := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/audio/transcriptions":
+			n := asrCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"text":"Menu option %d"}`, n)
+		case "/v1/chat/completions":
+			// Block Chat LLM until all 3 English sentences have already appeared on screen!
+			<-chatGate
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"菜单选项译文"}}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	bridge := NewCallAudioBridge(nil)
+	defer bridge.Stop()
+
+	cfg := model.CallTranslationConfig{
+		Enabled:       true,
+		Provider:      "openai",
+		OpenAIBaseURL: srv.URL + "/v1",
+		OpenAIAPIKey:  "local",
+		ASRModel:      "faster-whisper-large-v3-turbo",
+		ChatModel:     "slow-thinking-model",
+	}
+
+	var mu sync.Mutex
+	liveOrigs := make(map[string]bool)
+	allEnglishShown := make(chan struct{})
+	finalDone := make(chan struct{})
+	var finalCount int
+
+	sess, err := startCallTranslator(
+		context.Background(),
+		"call-decouple",
+		bridge,
+		cfg,
+		func(ev model.CallTranscriptLiveEvent) {
+			if ev.Segment == nil {
+				return
+			}
+			mu.Lock()
+			if strings.HasPrefix(ev.Segment.Original, "Menu option ") {
+				liveOrigs[ev.Segment.Original] = true
+				if len(liveOrigs) == 3 {
+					select {
+					case <-allEnglishShown:
+					default:
+						close(allEnglishShown)
+					}
+				}
+			}
+			mu.Unlock()
+		},
+		func(seg model.CallTranscriptSegment) {
+			mu.Lock()
+			finalCount++
+			if finalCount == 3 {
+				close(finalDone)
+			}
+			mu.Unlock()
+		},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("startCallTranslator failed: %v", err)
+	}
+	defer sess.Stop(false)
+
+	makeSamples := func(amp int16) []int16 {
+		out := make([]int16, BrowserFrameSamples)
+		for i := range out {
+			if i%2 == 0 {
+				out[i] = amp
+			} else {
+				out[i] = -amp
+			}
+		}
+		return out
+	}
+	voiced := makeSamples(500)
+	quiet := makeSamples(10)
+
+	// Push 3 consecutive spoken menu items while Chat LLM is completely blocked
+	for item := 0; item < 3; item++ {
+		for f := 0; f < vadMinSpeechFrames+4; f++ {
+			bridge.broadcastPCM16(voiced)
+			time.Sleep(time.Millisecond)
+		}
+		for s := 0; s < vadEndSilenceFrames+2; s++ {
+			bridge.broadcastPCM16(quiet)
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	select {
+	case <-allEnglishShown:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("ASR loop was blocked by slow Chat LLM; only saw %d/3 live English sentences", len(liveOrigs))
+	}
+
+	// Now unblock slow Chat LLM and verify all 3 translations complete cleanly
+	close(chatGate)
+	select {
+	case <-finalDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for parallel Chat workers to finalize all 3 segments")
 	}
 }

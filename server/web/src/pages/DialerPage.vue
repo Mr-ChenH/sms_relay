@@ -107,11 +107,13 @@ const keypadRows = [
   ]
 ]
 
-const rightTab = ref<'history' | 'vowifi' | 'ussd' | 'translate'>('vowifi')
-const mobileView = ref<'keypad' | 'vowifi' | 'ussd' | 'translate' | 'history'>('keypad')
+const rightTab = ref<'live' | 'history' | 'vowifi' | 'ussd' | 'translate'>('vowifi')
+const mobileView = ref<'keypad' | 'live' | 'vowifi' | 'ussd' | 'translate' | 'history'>('keypad')
 const ussdInput = ref('*100#')
 const callFilterDevice = ref<'current' | 'all'>('current')
 const liveTranscriptEl = ref<HTMLElement | null>(null)
+const liveStageEl = ref<HTMLElement | null>(null)
+const subtitleLargeFont = ref(false)
 const copiedTranscriptCallId = ref('')
 
 function buildTranslationForm(src: CallTranslationConfig): CallTranslationConfig {
@@ -153,7 +155,21 @@ watch(
   }
 )
 
+const liveConsoleCall = computed<CallRecord | null>(() => {
+  if (props.activeCall && props.activeCall.channel === 'vowifi') {
+    return props.activeCall
+  }
+  return props.calls.find((c) => (c.transcript?.length || 0) > 0) ?? null
+})
+
+const isLikelyReasoningChatModel = computed(() => {
+  const m = (translationForm.value.chatModel || '').trim().toLowerCase()
+  if (!m) return false
+  return /^(gpt-[56]|o[134](-|$)|deepseek-r1|qwq)/.test(m) || m.includes('reasoner') || m.includes('thinking')
+})
+
 const transcriptPinnedToBottom = ref(true)
+const stagePinnedToBottom = ref(true)
 
 function onLiveTranscriptScroll() {
   const el = liveTranscriptEl.value
@@ -161,35 +177,61 @@ function onLiveTranscriptScroll() {
   transcriptPinnedToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight <= 48
 }
 
+function onLiveStageScroll() {
+  const el = liveStageEl.value
+  if (!el) return
+  stagePinnedToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight <= 60
+}
+
 watch(
   () => props.activeCall?.id,
   () => {
     transcriptPinnedToBottom.value = true
+    stagePinnedToBottom.value = true
   }
 )
 
 watch(
+  () => (props.activeCall?.channel === 'vowifi' && (props.activeCall.translateEnabled || (props.activeCall.transcript?.length || 0) > 0) ? props.activeCall.id : ''),
+  (callId, prevId) => {
+    if (callId && callId !== prevId) {
+      rightTab.value = 'live'
+    }
+  },
+  { immediate: true }
+)
+
+watch(
   () => {
-    const list = props.activeCall?.transcript
+    const list = liveConsoleCall.value?.transcript
     if (!list?.length) return '0'
     const last = list[list.length - 1]
-    return `${list.length}:${last.id}:${last.revision || 0}:${last.translated?.length || 0}:${last.original?.length || 0}`
+    return `${liveConsoleCall.value?.id}:${list.length}:${last.id}:${last.revision || 0}:${last.translated?.length || 0}:${last.original?.length || 0}`
   },
   () => {
     void nextTick(() => {
-      const el = liveTranscriptEl.value
-      if (el && transcriptPinnedToBottom.value) {
-        el.scrollTop = el.scrollHeight
+      const inlineEl = liveTranscriptEl.value
+      if (inlineEl && transcriptPinnedToBottom.value) {
+        inlineEl.scrollTop = inlineEl.scrollHeight
+      }
+      const stageEl = liveStageEl.value
+      if (stageEl && stagePinnedToBottom.value) {
+        stageEl.scrollTop = stageEl.scrollHeight
       }
     })
   }
 )
 
-function selectMobileTab(tab: 'keypad' | 'vowifi' | 'ussd' | 'translate' | 'history') {
+function selectMobileTab(tab: 'keypad' | 'live' | 'vowifi' | 'ussd' | 'translate' | 'history') {
   mobileView.value = tab
   if (tab !== 'keypad') {
     rightTab.value = tab
   }
+}
+
+function openLiveStageTab() {
+  rightTab.value = 'live'
+  mobileView.value = 'live'
 }
 
 function applyTranslationPreset(preset: 'gemini' | 'groq' | 'siliconflow' | 'openai') {
@@ -581,10 +623,18 @@ function submitUssd() {
         </div>
       </div>
 
-      <!-- Tablet / Mobile 4-in-1 Segmented Switcher (<960px) -->
+      <!-- Tablet / Mobile Segmented Switcher (<960px) -->
       <div class="workspace-subnav dialer-mobile-tabs top-gap" role="tablist" aria-label="电话与 VoWiFi 功能切换">
         <button :class="['subnav-tab', { active: mobileView === 'keypad' }]" type="button" @click="selectMobileTab('keypad')">
           拨号盘
+        </button>
+        <button
+          v-if="liveConsoleCall"
+          :class="['subnav-tab', { active: mobileView === 'live' }]"
+          type="button"
+          @click="selectMobileTab('live')"
+        >
+          字幕 ({{ liveConsoleCall.transcript?.length || 0 }})
         </button>
         <button :class="['subnav-tab', { active: mobileView === 'vowifi' }]" type="button" @click="selectMobileTab('vowifi')">
           VoWiFi
@@ -593,7 +643,7 @@ function submitUssd() {
           USSD
         </button>
         <button :class="['subnav-tab', { active: mobileView === 'translate' }]" type="button" @click="selectMobileTab('translate')">
-          翻译
+          翻译设置
         </button>
         <button :class="['subnav-tab', { active: mobileView === 'history' }]" type="button" @click="selectMobileTab('history')">
           记录 ({{ calls.length }})
@@ -663,10 +713,10 @@ function submitUssd() {
                 </template>
               </div>
 
-              <!-- Live Bilingual Subtitles Panel -->
+              <!-- Compact / Mobile Live Bilingual Subtitles Panel (hidden on desktop when right-hand Big Stage is open) -->
               <div
                 v-if="activeCall.channel === 'vowifi' && (activeCall.translateEnabled || (activeCall.transcript?.length || 0) > 0 || activeCall.translateError)"
-                class="incall-transcript-panel"
+                :class="['incall-transcript-panel', { 'hide-on-desktop-live': rightTab === 'live' }]"
               >
                 <div class="incall-transcript-head">
                   <div class="toolbar">
@@ -675,20 +725,23 @@ function submitUssd() {
                       {{ activeCall.translateEnabled ? '识别翻译中' : '已暂停' }}
                     </span>
                   </div>
-                  <button class="btn-link" type="button" @click="openTranslationSettingsTab">配置引擎</button>
+                  <div class="toolbar">
+                    <button class="btn-link" type="button" @click="openLiveStageTab">大屏查看</button>
+                    <button class="btn-link" type="button" @click="openTranslationSettingsTab">配置引擎</button>
+                  </div>
                 </div>
                 <div v-if="activeCall.translateError" class="incall-audio-warn">{{ activeCall.translateError }}</div>
                 <div ref="liveTranscriptEl" class="incall-transcript-list" @scroll.passive="onLiveTranscriptScroll">
                   <TranscriptList
                     :segments="activeCall.transcript || []"
-                    :empty-text="activeCall.translateEnabled ? '正在聆听对方语音，检测到语句停顿后将自动识别并翻译...' : ''"
+                    :empty-text="activeCall.translateEnabled ? '正在聆听对方语音，检测到语句后将自动流式识别并翻译...' : ''"
                   />
                 </div>
               </div>
             </div>
 
-            <!-- Channel Picker -->
-            <div class="dialer-channel-group">
+            <!-- Channel Picker (hidden during an active call so DTMF keypad stays compact) -->
+            <div v-if="!activeCall" class="dialer-channel-group">
               <label>呼叫通道</label>
               <div class="filter-pills">
                 <button :class="['pill-btn', { active: dialChannel === 'auto' }]" type="button" @click="dialChannel = 'auto'">
@@ -771,10 +824,14 @@ function submitUssd() {
           </div>
         </section>
 
-        <!-- Right Column: Clean Segmented Tabs (VoWiFi Engine / USSD / Call Log) -->
+        <!-- Right Column: Clean Segmented Tabs (Live Subtitles / VoWiFi Engine / USSD / Settings / Call Log) -->
         <section class="card dialer-right-card">
           <div class="card-head dialer-tabs-head">
             <div class="subnav-pills">
+              <button :class="['subnav-pill', { active: rightTab === 'live' }]" type="button" @click="rightTab = 'live'">
+                <span v-if="activeCall?.translateEnabled" class="quiet-dot ok" style="margin-right: 5px"></span>
+                实时字幕{{ liveConsoleCall?.transcript?.length ? ` (${liveConsoleCall.transcript.length})` : '' }}
+              </button>
               <button :class="['subnav-pill', { active: rightTab === 'vowifi' }]" type="button" @click="rightTab = 'vowifi'">
                 Wi-Fi Calling 引擎
               </button>
@@ -782,7 +839,7 @@ function submitUssd() {
                 USSD 查询台
               </button>
               <button :class="['subnav-pill', { active: rightTab === 'translate' }]" type="button" @click="rightTab = 'translate'">
-                实时翻译
+                翻译设置
               </button>
               <button :class="['subnav-pill', { active: rightTab === 'history' }]" type="button" @click="rightTab = 'history'">
                 通话记录 ({{ calls.length }})
@@ -790,8 +847,81 @@ function submitUssd() {
             </div>
           </div>
 
+          <!-- Tab 0: Spacious Full-Height Live Bilingual Subtitles Console -->
+          <div v-if="rightTab === 'live'" class="live-subtitle-console">
+            <template v-if="liveConsoleCall">
+              <div class="live-subtitle-bar">
+                <div class="toolbar">
+                  <b class="mono">{{ liveConsoleCall.remoteNumber }}</b>
+                  <span
+                    v-if="activeCall && activeCall.id === liveConsoleCall.id"
+                    :class="['status', activeCall.translateEnabled ? 'ok' : 'gray']"
+                  >
+                    {{ activeCall.translateEnabled ? '实时同传中' : '翻译已暂停' }}
+                  </span>
+                  <span v-else class="status info">
+                    最近通话文字稿 · 共 {{ liveConsoleCall.transcript?.length || 0 }} 条
+                  </span>
+                </div>
+                <div class="toolbar">
+                  <button
+                    :class="['btn small', { primary: subtitleLargeFont }]"
+                    type="button"
+                    @click="subtitleLargeFont = !subtitleLargeFont"
+                  >
+                    {{ subtitleLargeFont ? '标准字号' : '大字模式' }}
+                  </button>
+                  <button
+                    v-if="liveConsoleCall.transcript?.length"
+                    class="btn small"
+                    type="button"
+                    @click="copyCallTranscript(liveConsoleCall)"
+                  >
+                    {{ copiedTranscriptCallId === liveConsoleCall.id ? '已复制' : '复制全文' }}
+                  </button>
+                  <button
+                    v-if="activeCall && activeCall.id === liveConsoleCall.id && activeCall.channel === 'vowifi'"
+                    class="btn small"
+                    type="button"
+                    :disabled="translationToggling"
+                    @click="emit('toggleTranslation', activeCall.id, !activeCall.translateEnabled)"
+                  >
+                    {{ activeCall.translateEnabled ? '暂停翻译' : '开启翻译' }}
+                  </button>
+                  <button class="btn small" type="button" @click="openTranslationSettingsTab">翻译设置</button>
+                </div>
+              </div>
+
+              <div v-if="liveConsoleCall.translateError" class="alert danger" style="margin: 12px 18px 0">
+                {{ liveConsoleCall.translateError }}
+              </div>
+
+              <div
+                ref="liveStageEl"
+                :class="['live-subtitle-stream', { 'is-large-font': subtitleLargeFont }]"
+                @scroll.passive="onLiveStageScroll"
+              >
+                <TranscriptList
+                  :segments="liveConsoleCall.transcript || []"
+                  :empty-text="
+                    activeCall && activeCall.id === liveConsoleCall.id && activeCall.translateEnabled
+                      ? '正在实时监听对方语音流，识别出英文后 0.3 秒内立即上屏并流式补齐中文译文...'
+                      : '当前通话暂未开启实时翻译，点击右上角「开启翻译」即可实时显示双语字幕。'
+                  "
+                />
+              </div>
+            </template>
+
+            <div v-else class="call-empty-fill">
+              <span class="metric-icon is-info"><AppIcon name="phone" :size="20" /></span>
+              <b>实时双语字幕台就绪</b>
+              <p>发起或接听 Wi-Fi Calling 语音通话后，此处将自动展开大屏双语字幕，挂断后文字稿也会保留在此便于查看与复制。</p>
+              <button class="btn small" type="button" @click="openTranslationSettingsTab">前往配置翻译引擎</button>
+            </div>
+          </div>
+
           <!-- Tab 1: VoWiFi Engine -->
-          <div v-if="rightTab === 'vowifi'" class="vowifi-body">
+          <div v-else-if="rightTab === 'vowifi'" class="vowifi-body">
             <div class="vowifi-pipeline">
               <div :class="['vowifi-stage', { 'is-done': currentState?.active || ['authenticating', 'registered'].includes(currentState?.status || '') }]">
                 <span>1</span>
@@ -1124,7 +1254,10 @@ function submitUssd() {
                   </div>
                   <div class="form-section">
                     <label>文本翻译模型（Chat，留空则仅显示原文）</label>
-                    <input v-model="translationForm.chatModel" class="field mono" placeholder="gpt-4o-mini / llama-3.3-70b-versatile" />
+                    <input v-model="translationForm.chatModel" class="field mono" placeholder="gpt-4o-mini / deepseek-chat / Qwen2.5-7B" />
+                    <small v-if="isLikelyReasoningChatModel" class="dialer-ml307-hint">
+                      提示：<b>{{ translationForm.chatModel }}</b> 疑似带深度思考的推理模型，每次翻译前会先思考数秒导致字幕慢。实时通话强烈建议改用非思考快模型（如 <b>gpt-4o-mini</b>、<b>gpt-4.1-mini</b>、<b>deepseek-chat</b> 或 <b>Qwen/Qwen2.5-7B-Instruct</b>），可实现 0.3 秒秒翻！
+                    </small>
                   </div>
                 </div>
 

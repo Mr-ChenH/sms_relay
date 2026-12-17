@@ -472,7 +472,12 @@ function handleWsEvent(event: WsEventEnvelope) {
           if ((ev.segment.revision || 0) < (prev.revision || 0)) return
           list[segIdx] = ev.segment
         } else {
-          list.push(ev.segment)
+          const incomingTs = Date.parse(ev.segment.timestamp || '') || 0
+          let insertAt = list.length
+          while (insertAt > 0 && (Date.parse(list[insertAt - 1].timestamp || '') || 0) > incomingTs) {
+            insertAt -= 1
+          }
+          list.splice(insertAt, 0, ev.segment)
         }
       } else {
         return

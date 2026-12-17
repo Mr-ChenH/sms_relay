@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -27,17 +28,19 @@ const (
 	vadPreRollFrames      = 12    // 240ms pre-roll before speech onset
 	vadOverlapFrames      = 8     // 160ms overlap preserved on max-length split
 	vadSoftOverlapFrames  = 6     // 120ms overlap preserved on soft breath-pause split
-	vadMinSpeechFrames    = 14    // 280ms minimum voiced speech (catches "Press 1", "Hello", digits)
-	vadEndSilenceFrames   = 24    // 480ms silence flush for short phrases / spoken digit sequences ("4... 8... 2... 9")
-	vadFastEndSilence     = 19    // 380ms silence flush once >=1.4s of speech is buffered (above stop-consonant closure)
-	vadFastSpeechFrames   = 70    // 1.4s speech threshold enabling 380ms flush
-	vadSoftSplitFrames    = 160   // 3.2s clause threshold enabling natural inter-clause breath split
-	vadSoftSplitSilence   = 13    // 260ms breath pause (>220ms plosive closure) triggers clean clause split after 3.2s
-	vadMaxUtteranceFrame  = 280   // 5.6s hard cap so continuous speech streams rapidly
-	vadFirstInterimFrames = 90    // 1.8s active duration before first rolling draft preview (RPM-friendly)
-	vadNextInterimFrames  = 120   // 2.4s interval between rolling draft updates (at most 1-2 per 5.6s clause)
-	vadSpeechRMSThresh    = 300.0 // minimum ~-40 dBFS floor in int16 scale
-	vadMaxNoiseFloor      = 1100.0
+	vadMinSpeechFrames    = 10    // 200ms minimum voiced speech (catches short prompts & PCMU words)
+	vadEndSilenceFrames   = 22    // 440ms silence flush for short phrases / spoken digit sequences ("4... 8... 2... 9")
+	vadFastEndSilence     = 16    // 320ms silence flush once >=1.0s of speech is buffered
+	vadFastSpeechFrames   = 50    // 1.0s speech threshold enabling 320ms flush
+	vadSoftSplitFrames    = 115   // 2.3s clause threshold enabling natural inter-clause breath split
+	vadSoftSplitSilence   = 10    // 200ms true silence triggers clean clause split after 2.3s
+	vadMaxUtteranceFrame  = 200   // 4.0s hard cap so non-stop IVR menus output continuously without waiting
+	vadFirstInterimFrames = 65    // 1.3s active duration before first rolling draft preview
+	vadNextInterimFrames  = 85    // 1.7s interval between rolling draft updates
+	vadSpeechRMSThresh    = 145.0 // ~-47 dBFS onset floor to capture G.711 PCMU telephony IVR audio cleanly
+	vadSustainRatio       = 0.62  // hysteresis sustain ratio (~90 RMS) so soft syllables never fragment speech
+	vadIdleNoiseCap       = 140.0 // normal idle frames cannot ratchet noiseFloor into speech levels
+	vadMaxNoiseFloor      = 900.0 // ceiling only reachable via 4s zero-modulation flat line-hiss calibration
 	streamDeltaMinGap     = 45 * time.Millisecond
 	prewarmCooldown       = 45 * time.Second
 )
@@ -114,7 +117,7 @@ type vadChunker struct {
 func (v *vadChunker) speechThreshold() float64 {
 	thresh := vadSpeechRMSThresh
 	if v.noiseFloor > 0 {
-		adaptive := v.noiseFloor * 2.2
+		adaptive := v.noiseFloor * 1.9
 		if adaptive > thresh {
 			thresh = adaptive
 		}
@@ -122,17 +125,33 @@ func (v *vadChunker) speechThreshold() float64 {
 	return thresh
 }
 
+func (v *vadChunker) sustainThreshold() float64 {
+	sustain := v.speechThreshold() * vadSustainRatio
+	if sustain < 85.0 {
+		sustain = 85.0
+	}
+	return sustain
+}
+
+// updateNoiseFloor tracks idle comfort noise without allowing soft speech syllables
+// to ratchet the threshold upward and deafen the VAD on G.711 PCMU calls.
 func (v *vadChunker) updateNoiseFloor(rms float64) {
 	if rms <= 0 {
 		return
 	}
 	if v.noiseFloor == 0 {
-		v.noiseFloor = rms
-	} else {
-		v.noiseFloor = v.noiseFloor*0.92 + rms*0.08
+		v.noiseFloor = math.Min(rms, vadIdleNoiseCap)
+		return
 	}
-	if v.noiseFloor > vadMaxNoiseFloor {
-		v.noiseFloor = vadMaxNoiseFloor
+	if rms < v.noiseFloor {
+		// Fast downward decay during genuine quiet gaps
+		v.noiseFloor = v.noiseFloor*0.72 + rms*0.28
+		return
+	}
+	// Bounded upward adaptation on idle line only (never exceeds vadIdleNoiseCap unless flat-hiss calibrated)
+	if v.noiseFloor < vadIdleNoiseCap {
+		capped := math.Min(rms, vadIdleNoiseCap)
+		v.noiseFloor = math.Min(vadIdleNoiseCap, v.noiseFloor*0.96+capped*0.04)
 	}
 }
 
@@ -155,10 +174,9 @@ func (v *vadChunker) pushUtterance(frame []byte) *vadUtterance {
 		return nil
 	}
 	rms := pcm16FrameRMS(frame)
-	voiced := rms >= v.speechThreshold()
 
 	if !v.active {
-		if voiced {
+		if rms >= v.speechThreshold() {
 			v.active = true
 			v.seq++
 			v.onsetTime = time.Now()
@@ -191,6 +209,7 @@ func (v *vadChunker) pushUtterance(frame []byte) *vadUtterance {
 		return nil
 	}
 
+	voiced := rms >= v.sustainThreshold()
 	v.buf.Write(frame)
 	v.totalFrames++
 	v.measuredFrames++
@@ -210,7 +229,6 @@ func (v *vadChunker) pushUtterance(frame []byte) *vadUtterance {
 		v.silenceFrames = 0
 	} else {
 		v.silenceFrames++
-		v.updateNoiseFloor(rms)
 	}
 
 	endSilence := vadEndSilenceFrames
@@ -234,13 +252,13 @@ func (v *vadChunker) pushUtterance(frame []byte) *vadUtterance {
 // peekInterim snapshots an in-progress utterance so the UI can display live rolling draft subtitles
 // while the remote speaker is still talking.
 func (v *vadChunker) peekInterim() *vadUtterance {
-	if !v.active || v.speechFrames < 36 {
+	if !v.active || v.speechFrames < 28 {
 		return nil
 	}
-	// Skip flat steady background hiss before calibrated
+	// Skip zero-modulation flat constant hiss before calibrated
 	if v.measuredFrames > 40 {
 		avgRMS := v.sumRMS / float64(v.measuredFrames)
-		if avgRMS < 900 && (v.maxRMS-v.minRMS) < 80 {
+		if avgRMS < 900 && (v.maxRMS-v.minRMS) < 45 {
 			return nil
 		}
 	}
@@ -303,8 +321,8 @@ func (v *vadChunker) flushLocked(overlapFrames int, hitMaxCap bool) *vadUtteranc
 	v.maxRMS = 0
 	v.buf.Reset()
 
-	// Detect flat steady background line noise that hit the max cap: calibrate noiseFloor and discard.
-	if hitMaxCap && avgRMS < 900 && rmsSpread < 80 {
+	// Detect flat zero-modulation constant line noise that hit the max cap: calibrate noiseFloor and discard.
+	if hitMaxCap && avgRMS < 900 && rmsSpread < 45 {
 		v.noiseFloor = math.Min(vadMaxNoiseFloor, avgRMS)
 		return nil
 	}
@@ -361,6 +379,32 @@ func sharedTranslationTransport(proxyURL string) (*http.Transport, error) {
 	return tr, nil
 }
 
+func isLocalOrPrivateEndpoint(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return false
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".lan") || strings.HasSuffix(host, ".internal") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+	}
+	return false
+}
+
+func effectiveProxyForEndpoint(targetURL, proxyURL string) string {
+	trimmed := strings.TrimSpace(proxyURL)
+	if trimmed == "" || isLocalOrPrivateEndpoint(targetURL) {
+		return ""
+	}
+	return trimmed
+}
+
 func buildTranslationHTTPClient(proxyURL string, timeout time.Duration) (*http.Client, error) {
 	tr, err := sharedTranslationTransport(proxyURL)
 	if err != nil {
@@ -372,14 +416,42 @@ func buildTranslationHTTPClient(proxyURL string, timeout time.Duration) (*http.C
 	}, nil
 }
 
+func buildEndpointHTTPClient(targetURL, proxyURL string, timeout time.Duration) (*http.Client, error) {
+	return buildTranslationHTTPClient(effectiveProxyForEndpoint(targetURL, proxyURL), timeout)
+}
+
+func resolveProviderEndpointClients(cfg model.CallTranslationConfig, asrTimeout, chatTimeout time.Duration) (asrClient, chatClient *http.Client, err error) {
+	if strings.EqualFold(strings.TrimSpace(cfg.Provider), "gemini") {
+		base := strings.TrimRight(strings.TrimSpace(cfg.GeminiBaseURL), "/")
+		if base == "" {
+			base = "https://generativelanguage.googleapis.com"
+		}
+		c, err := buildEndpointHTTPClient(base, cfg.ProxyURL, chatTimeout)
+		return c, c, err
+	}
+	asrBase := strings.TrimRight(strings.TrimSpace(cfg.OpenAIBaseURL), "/")
+	if asrBase == "" {
+		asrBase = "https://api.openai.com/v1"
+	}
+	chatBase := strings.TrimRight(strings.TrimSpace(cfg.ChatBaseURL), "/")
+	if chatBase == "" {
+		chatBase = asrBase
+	}
+	asrClient, err = buildEndpointHTTPClient(asrBase, cfg.ProxyURL, asrTimeout)
+	if err != nil {
+		return nil, nil, err
+	}
+	chatClient, err = buildEndpointHTTPClient(chatBase, cfg.ProxyURL, chatTimeout)
+	if err != nil {
+		return nil, nil, err
+	}
+	return asrClient, chatClient, nil
+}
+
 // PrewarmCallTranslation establishes warm TCP+TLS+HTTP/2 connections in the shared transport pool
 // during call dialing/ringing so the first spoken sentence incurs zero handshake latency.
 func PrewarmCallTranslation(parent context.Context, cfg model.CallTranslationConfig) {
 	if ValidateCallTranslationConfig(cfg) != nil {
-		return
-	}
-	client, err := buildTranslationHTTPClient(cfg.ProxyURL, 4*time.Second)
-	if err != nil {
 		return
 	}
 	type prewarmTarget struct {
@@ -422,9 +494,9 @@ func PrewarmCallTranslation(parent context.Context, cfg model.CallTranslationCon
 		}
 	}
 	now := time.Now()
-	proxyKey := strings.TrimSpace(cfg.ProxyURL)
 	for _, target := range targets {
-		cacheKey := proxyKey + "|" + target.url
+		effProxy := effectiveProxyForEndpoint(target.url, cfg.ProxyURL)
+		cacheKey := effProxy + "|" + target.url
 		translationTransportMu.Lock()
 		if last, ok := translationPrewarmLast[cacheKey]; ok && now.Sub(last) < prewarmCooldown {
 			translationTransportMu.Unlock()
@@ -439,7 +511,11 @@ func PrewarmCallTranslation(parent context.Context, cfg model.CallTranslationCon
 		translationPrewarmLast[cacheKey] = now
 		translationTransportMu.Unlock()
 
-		go func(t prewarmTarget) {
+		go func(t prewarmTarget, pxy string) {
+			client, err := buildTranslationHTTPClient(pxy, 4*time.Second)
+			if err != nil {
+				return
+			}
 			ctx, cancel := context.WithTimeout(parent, 4*time.Second)
 			defer cancel()
 			req, err := http.NewRequestWithContext(ctx, http.MethodHead, t.url, nil)
@@ -455,7 +531,7 @@ func PrewarmCallTranslation(parent context.Context, cfg model.CallTranslationCon
 			}
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
-		}(target)
+		}(target, effProxy)
 	}
 }
 
@@ -1239,12 +1315,12 @@ func TestCallTranslationConfig(ctx context.Context, cfg model.CallTranslationCon
 		res.Detail = err.Error()
 		return res
 	}
-	client, err := buildTranslationHTTPClient(cfg.ProxyURL, 15*time.Second)
+	asrClient, chatClient, err := resolveProviderEndpointClients(cfg, 15*time.Second, 20*time.Second)
 	if err != nil {
 		res.Detail = err.Error()
 		return res
 	}
-	testCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	testCtx, cancel := context.WithTimeout(ctx, 22*time.Second)
 	defer cancel()
 
 	start := time.Now()
@@ -1252,7 +1328,7 @@ func TestCallTranslationConfig(ctx context.Context, cfg model.CallTranslationCon
 		parts := []map[string]interface{}{
 			{"text": fmt.Sprintf("Translate to %s only, no extra commentary: %s", targetLanguageLabel(cfg.TargetLanguage), res.SampleOriginal)},
 		}
-		translated, modelName, err := callGeminiGenerate(testCtx, client, cfg, parts, false)
+		translated, modelName, err := callGeminiGenerate(testCtx, chatClient, cfg, parts, false)
 		res.LatencyMS = time.Since(start).Milliseconds()
 		if err != nil {
 			res.Detail = err.Error()
@@ -1268,13 +1344,13 @@ func TestCallTranslationConfig(ctx context.Context, cfg model.CallTranslationCon
 	// Chat-only endpoints (which 404 on Whisper ASR) are caught immediately before a real call.
 	probePCM := make([]byte, BrowserSampleRate) // 0.5s @ 16kHz 16-bit mono silence
 	probeWAV := encodePCM16ToWAV(probePCM, BrowserSampleRate)
-	if _, err := callOpenAIASR(testCtx, client, cfg, probeWAV, "probe.wav", false); err != nil {
+	if _, err := callOpenAIASR(testCtx, asrClient, cfg, probeWAV, "probe.wav", false); err != nil {
 		res.LatencyMS = time.Since(start).Milliseconds()
 		res.Detail = fmt.Sprintf("语音识别接口 (/audio/transcriptions) 测试失败: %v", err)
 		return res
 	}
 	if strings.TrimSpace(cfg.ChatModel) != "" {
-		translated, err := translateTextWithOpenAIChat(testCtx, client, cfg, res.SampleOriginal, nil)
+		translated, err := translateTextWithOpenAIChat(testCtx, chatClient, cfg, res.SampleOriginal, nil)
 		res.LatencyMS = time.Since(start).Milliseconds()
 		if err != nil {
 			res.Detail = fmt.Sprintf("语音识别接口已通过，但文本翻译接口 (/chat/completions) 失败: %v", err)
@@ -1291,14 +1367,23 @@ func TestCallTranslationConfig(ctx context.Context, cfg model.CallTranslationCon
 	return res
 }
 
+type chatTranslationJob struct {
+	seq       uint64
+	segID     string
+	orig      string
+	recentCtx []string
+	ts        time.Time
+}
+
 type callTranslatorSession struct {
-	callID    string
-	bridge    *CallAudioBridge
-	cfg       model.CallTranslationConfig
-	client    *http.Client
-	onLive    func(model.CallTranscriptLiveEvent)
-	onSegment func(model.CallTranscriptSegment)
-	onError   func(string)
+	callID     string
+	bridge     *CallAudioBridge
+	cfg        model.CallTranslationConfig
+	asrClient  *http.Client
+	chatClient *http.Client
+	onLive     func(model.CallTranscriptLiveEvent)
+	onSegment  func(model.CallTranscriptSegment)
+	onError    func(string)
 
 	workerCtx      context.Context
 	workerCancel   context.CancelFunc
@@ -1338,7 +1423,7 @@ func startCallTranslator(
 	if err := ValidateCallTranslationConfig(cfg); err != nil {
 		return nil, err
 	}
-	client, err := buildTranslationHTTPClient(cfg.ProxyURL, 18*time.Second)
+	asrClient, chatClient, err := resolveProviderEndpointClients(cfg, 15*time.Second, 25*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -1352,7 +1437,8 @@ func startCallTranslator(
 		callID:       callID,
 		bridge:       bridge,
 		cfg:          cfg,
-		client:       client,
+		asrClient:    asrClient,
+		chatClient:   chatClient,
 		onLive:       onLive,
 		onSegment:    onSegment,
 		onError:      onError,
@@ -1363,20 +1449,38 @@ func startCallTranslator(
 		doneCh:       make(chan struct{}),
 	}
 	subCh, unsub := bridge.Subscribe()
-	chunkCh := make(chan vadUtterance, 4)
+	chunkCh := make(chan vadUtterance, 12)
 	interimCh := make(chan vadUtterance, 1)
 
 	var wg sync.WaitGroup
-	wg.Add(2)
 	go s.vadLoop(parent, subCh, unsub, chunkCh, interimCh)
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		s.interimLoop(interimCh)
 	}()
-	go func() {
-		defer wg.Done()
-		s.workerLoop(chunkCh)
-	}()
+	if strings.EqualFold(strings.TrimSpace(cfg.Provider), "gemini") {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.geminiWorkerLoop(chunkCh)
+		}()
+	} else {
+		chatCh := make(chan chatTranslationJob, 16)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(chatCh)
+			s.openaiASRLoop(chunkCh, chatCh)
+		}()
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s.openaiChatWorkerLoop(chatCh)
+			}()
+		}
+	}
 	go func() {
 		wg.Wait()
 		s.workerCancel()
@@ -1624,7 +1728,7 @@ func (s *callTranslatorSession) interimLoop(interimCh <-chan vadUtterance) {
 		var err error
 		if !strings.EqualFold(strings.TrimSpace(s.cfg.Provider), "gemini") {
 			// In OpenAI mode, run ASR first and skip redundant LLM calls if ASR text didn't change.
-			orig, err = callOpenAIASR(reqCtx, s.client, s.cfg, wav, "interim.wav", true)
+			orig, err = callOpenAIASR(reqCtx, s.asrClient, s.cfg, wav, "interim.wav", true)
 			if err == nil && !isLikelyASRHallucination(orig) {
 				if orig == lastInterimOrig {
 					cancel()
@@ -1639,7 +1743,7 @@ func (s *callTranslatorSession) interimLoop(interimCh <-chan vadUtterance) {
 				lastInterimOrig = orig
 				emitInterim(orig, "", false)
 				if strings.TrimSpace(s.cfg.ChatModel) != "" {
-					trans, err = translateTextWithOpenAIChatStreaming(reqCtx, s.client, s.cfg, orig, s.recentSnapshot(), func(pt string) {
+					trans, err = translateTextWithOpenAIChatStreaming(reqCtx, s.chatClient, s.cfg, orig, s.recentSnapshot(), func(pt string) {
 						emitInterim(orig, pt, false)
 					})
 				}
@@ -1647,7 +1751,7 @@ func (s *callTranslatorSession) interimLoop(interimCh <-chan vadUtterance) {
 				orig = ""
 			}
 		} else {
-			orig, trans, err = translateAudioSegmentStreaming(reqCtx, s.client, s.cfg, wav, s.recentSnapshot(), func(o, t string) {
+			orig, trans, err = translateAudioSegmentStreaming(reqCtx, s.chatClient, s.cfg, wav, s.recentSnapshot(), func(o, t string) {
 				emitInterim(o, t, false)
 			})
 		}
@@ -1670,7 +1774,175 @@ func (s *callTranslatorSession) interimLoop(interimCh <-chan vadUtterance) {
 	}
 }
 
-func (s *callTranslatorSession) workerLoop(chunkCh <-chan vadUtterance) {
+// openaiASRLoop runs fast speech-to-text continuously without ever blocking on slower Chat LLM calls,
+// guaranteeing every spoken sentence in an IVR menu or conversation is transcribed and displayed immediately.
+func (s *callTranslatorSession) openaiASRLoop(chunkCh <-chan vadUtterance, chatCh chan<- chatTranslationJob) {
+	hasChat := strings.TrimSpace(s.cfg.ChatModel) != ""
+	for u := range chunkCh {
+		if s.workerCtx.Err() != nil {
+			return
+		}
+		s.finalBusy.Store(true)
+		s.cancelInterimUpTo(u.Seq)
+		wav := encodePCM16ToWAV(u.PCM, BrowserSampleRate)
+		segID := s.segmentID(u.Seq)
+		ts := u.OnsetTime
+		if ts.IsZero() {
+			ts = time.Now()
+		}
+
+		reqCtx, cancel := context.WithTimeout(s.workerCtx, 15*time.Second)
+		orig, err := callOpenAIASR(reqCtx, s.asrClient, s.cfg, wav, "segment.wav", true)
+		cancel()
+		s.finalBusy.Store(false)
+		if s.workerCtx.Err() != nil {
+			return
+		}
+		if err != nil {
+			s.clearDraftTrans(u.Seq)
+			if s.onLive != nil {
+				s.onLive(model.CallTranscriptLiveEvent{
+					CallID:    s.callID,
+					SegmentID: segID,
+					Clear:     true,
+				})
+			}
+			if s.onError != nil {
+				s.onError(err.Error())
+			}
+			continue
+		}
+		if isLikelyASRHallucination(orig) {
+			s.clearDraftTrans(u.Seq)
+			if s.onLive != nil {
+				s.onLive(model.CallTranscriptLiveEvent{
+					CallID:    s.callID,
+					SegmentID: segID,
+					Clear:     true,
+				})
+			}
+			continue
+		}
+
+		prevCtx := s.recentSnapshot()
+		s.pushRecent(orig)
+
+		if !hasChat {
+			s.clearDraftTrans(u.Seq)
+			if s.onSegment != nil {
+				s.onSegment(model.CallTranscriptSegment{
+					ID:        segID,
+					Speaker:   "remote",
+					Original:  orig,
+					Revision:  1000000,
+					Timestamp: ts,
+				})
+			}
+			continue
+		}
+
+		// Show recognized English on screen IMMEDIATELY (preserving any draft Chinese if present)
+		if s.onLive != nil {
+			s.onLive(model.CallTranscriptLiveEvent{
+				CallID:    s.callID,
+				SegmentID: segID,
+				Segment: &model.CallTranscriptSegment{
+					ID:         segID,
+					Speaker:    "remote",
+					Original:   orig,
+					Translated: s.resolveOrStoreDraftTrans(u.Seq, ""),
+					Partial:    true,
+					Revision:   101,
+					Timestamp:  ts,
+				},
+			})
+		}
+
+		job := chatTranslationJob{
+			seq:       u.Seq,
+			segID:     segID,
+			orig:      orig,
+			recentCtx: prevCtx,
+			ts:        ts,
+		}
+		select {
+		case <-s.workerCtx.Done():
+			return
+		case chatCh <- job:
+		}
+	}
+}
+
+func (s *callTranslatorSession) openaiChatWorkerLoop(chatCh <-chan chatTranslationJob) {
+	for job := range chatCh {
+		if s.workerCtx.Err() != nil {
+			return
+		}
+		rev := 200
+		var lastEmit time.Time
+		emitTrans := func(partialTrans string) {
+			if s.onLive == nil || s.workerCtx.Err() != nil {
+				return
+			}
+			effectiveTrans := s.resolveOrStoreDraftTrans(job.seq, partialTrans)
+			if effectiveTrans == "" {
+				return
+			}
+			now := time.Now()
+			if rev > 200 && !lastEmit.IsZero() && now.Sub(lastEmit) < streamDeltaMinGap {
+				return
+			}
+			lastEmit = now
+			rev++
+			s.onLive(model.CallTranscriptLiveEvent{
+				CallID:    s.callID,
+				SegmentID: job.segID,
+				Segment: &model.CallTranscriptSegment{
+					ID:         job.segID,
+					Speaker:    "remote",
+					Original:   job.orig,
+					Translated: effectiveTrans,
+					Partial:    true,
+					Revision:   rev,
+					Timestamp:  job.ts,
+				},
+			})
+		}
+
+		reqCtx, cancel := context.WithTimeout(s.workerCtx, 25*time.Second)
+		trans, err := translateTextWithOpenAIChatStreaming(reqCtx, s.chatClient, s.cfg, job.orig, job.recentCtx, emitTrans)
+		cancel()
+		s.clearDraftTrans(job.seq)
+		if s.workerCtx.Err() != nil {
+			return
+		}
+		if err != nil {
+			if s.onSegment != nil {
+				s.onSegment(model.CallTranscriptSegment{
+					ID:        job.segID,
+					Speaker:   "remote",
+					Original:  job.orig,
+					Error:     err.Error(),
+					Revision:  1000000,
+					Timestamp: job.ts,
+				})
+			}
+			continue
+		}
+		if s.onSegment != nil {
+			s.onSegment(model.CallTranscriptSegment{
+				ID:         job.segID,
+				Speaker:    "remote",
+				Original:   job.orig,
+				Translated: trans,
+				Revision:   1000000,
+				Timestamp:  job.ts,
+			})
+		}
+	}
+}
+
+func (s *callTranslatorSession) geminiWorkerLoop(chunkCh <-chan vadUtterance) {
 	for u := range chunkCh {
 		if s.workerCtx.Err() != nil {
 			return
@@ -1716,7 +1988,7 @@ func (s *callTranslatorSession) workerLoop(chunkCh <-chan vadUtterance) {
 		}
 
 		reqCtx, cancel := context.WithTimeout(s.workerCtx, 18*time.Second)
-		orig, trans, err := translateAudioSegmentStreaming(reqCtx, s.client, s.cfg, wav, s.recentSnapshot(), emitDelta)
+		orig, trans, err := translateAudioSegmentStreaming(reqCtx, s.chatClient, s.cfg, wav, s.recentSnapshot(), emitDelta)
 		cancel()
 		s.finalBusy.Store(false)
 		s.clearDraftTrans(u.Seq)
