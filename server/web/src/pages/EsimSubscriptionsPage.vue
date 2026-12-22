@@ -1,15 +1,28 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import SubscriptionCalendar from '../components/SubscriptionCalendar.vue'
-import type { AppriseTarget, EsimSubscription, Page } from '../types'
-import { formatTime, shortDeviceName, statusClass } from '../utils/ui'
+import type { AppriseTarget, Device, EsimProfile, EsimSubscription, Page } from '../types'
+import { activeSimCarrierLabel, formatTime, shortDeviceName, statusClass } from '../utils/ui'
 
-defineProps<{
+const deviceId = defineModel<string>('deviceId', { default: 'all' })
+
+const props = defineProps<{
   subscriptions: EsimSubscription[]
+  devices: Device[]
+  profiles?: EsimProfile[]
   channels: AppriseTarget[]
   togglingId: string
   deletingId: string
 }>()
+
+const scopedDevice = computed(() =>
+  deviceId.value && deviceId.value !== 'all' ? props.devices.find((d) => d.id === deviceId.value) ?? null : null
+)
+
+const visibleSubscriptions = computed(() =>
+  deviceId.value === 'all' ? props.subscriptions : props.subscriptions.filter((sub) => sub.deviceId === deviceId.value)
+)
 
 const emit = defineEmits<{
   navigate: [page: Page]
@@ -22,10 +35,21 @@ const emit = defineEmits<{
 
 <template>
   <section class="page subscriptions-page">
+    <div v-if="scopedDevice" class="scope-focus-bar">
+      <div class="toolbar" style="min-width: 0">
+        <span :class="['quiet-dot', scopedDevice.status === 'online' ? 'ok' : '']"></span>
+        <span>当前仅显示终端：<b>{{ shortDeviceName(scopedDevice.name, 20) }}</b></span>
+        <span v-if="activeSimCarrierLabel(scopedDevice, profiles)" class="slot-tag">
+          {{ activeSimCarrierLabel(scopedDevice, profiles) }}
+        </span>
+      </div>
+      <button class="btn small" type="button" @click="deviceId = 'all'">查看全部终端 ({{ subscriptions.length }})</button>
+    </div>
+
     <!-- Strategy Cards / List (Single clean header with actions) -->
-    <div v-if="subscriptions.length > 0" class="card">
+    <div v-if="visibleSubscriptions.length > 0" :class="['card', { 'top-gap': Boolean(scopedDevice) }]">
       <div class="card-head">
-        <b>已配置的保活与提醒策略（{{ subscriptions.length }}）</b>
+        <b>已配置的保活与提醒策略（{{ visibleSubscriptions.length }}）</b>
         <div class="toolbar">
           <button class="btn small" type="button" @click="emit('navigate', 'routes')">通知渠道</button>
           <button class="btn small primary" type="button" @click="emit('openCreate')">
@@ -49,7 +73,7 @@ const emit = defineEmits<{
             </tr>
           </thead>
           <tbody>
-            <tr v-for="sub in subscriptions" :key="sub.id">
+            <tr v-for="sub in visibleSubscriptions" :key="sub.id">
               <td class="nowrap">
                 <b>{{ shortDeviceName(sub.deviceName, 18) }}</b>
                 <small>{{ sub.country || '地区未填' }}</small>
@@ -97,7 +121,7 @@ const emit = defineEmits<{
 
       <!-- Tablet / Mobile Card View (<1200px) -->
       <div class="ledger-mobile-cards show-tablet">
-        <article v-for="sub in subscriptions" :key="`m-${sub.id}`" class="ledger-mobile-card">
+        <article v-for="sub in visibleSubscriptions" :key="`m-${sub.id}`" class="ledger-mobile-card">
           <div class="feed-row-top">
             <div style="min-width: 0">
               <div class="toolbar" style="gap: 6px">
@@ -140,16 +164,19 @@ const emit = defineEmits<{
       </div>
     </div>
 
-    <div v-else class="card empty-hero-card">
+    <div v-else :class="['card empty-hero-card', { 'top-gap': Boolean(scopedDevice) }]">
       <span class="metric-icon is-info"><AppIcon name="calendar" :size="20" /></span>
-      <b>尚未配置任何订阅保活策略</b>
+      <b>{{ deviceId !== 'all' ? '当前所选终端尚未配置保活策略' : '尚未配置任何订阅保活策略' }}</b>
       <p>针对海外保号卡配置如每 90 / 180 天自动切卡发送保活短信或推送充值提醒，彻底避免忘冲停机销号。</p>
       <div class="toolbar">
         <button class="btn primary" type="button" @click="emit('openCreate')">
           <AppIcon name="plus" :size="15" />
-          <span>添加第一条保活策略</span>
+          <span>{{ deviceId !== 'all' ? '为当前终端添加保活策略' : '添加第一条保活策略' }}</span>
         </button>
-        <button class="btn" type="button" @click="emit('navigate', 'esim-profiles')">从号码台账按卡添加</button>
+        <button v-if="deviceId !== 'all' && subscriptions.length > 0" class="btn" type="button" @click="deviceId = 'all'">
+          查看全部终端策略 ({{ subscriptions.length }})
+        </button>
+        <button v-else class="btn" type="button" @click="emit('navigate', 'esim-profiles')">从号码台账按卡添加</button>
       </div>
     </div>
 
@@ -166,7 +193,7 @@ const emit = defineEmits<{
           <span><i class="data-keepalive"></i>流量保活</span>
         </div>
       </div>
-      <SubscriptionCalendar :subscriptions="subscriptions" />
+      <SubscriptionCalendar :subscriptions="visibleSubscriptions" />
     </div>
   </section>
 </template>

@@ -7,6 +7,13 @@ import ConfirmModal from './components/ConfirmModal.vue'
 import SubscriptionModal, { type SubscriptionFormState } from './components/SubscriptionModal.vue'
 import ToastContainer from './components/ToastContainer.vue'
 import { confirmDialog } from './composables/useConfirm'
+import {
+  parseServerDateTimeLocalInput,
+  syncServerClock,
+  syncServerTimestamp,
+  toServerDateTimeLocalInput,
+  useServerClock
+} from './composables/useServerClock'
 import { useToast } from './composables/useToast'
 import { useWebSocketEvents } from './composables/useWebSocketEvents'
 import OverviewPage from './pages/OverviewPage.vue'
@@ -14,6 +21,7 @@ import type {
   AppriseService,
   AppriseTarget,
   AuditLog,
+  AuthStatus,
   CallRecord,
   CallTranscriptLiveEvent,
   CallTranscriptSegment,
@@ -44,7 +52,14 @@ import type {
   WsEventEnvelope
 } from './types'
 import { BrowserCallAudio, type AudioBridgeStatus } from './utils/callAudio'
-import { formatDeviceSlotLabel, primaryNavPage, sanitizeCsvCell, sortDevices, VALID_PAGES } from './utils/ui'
+import {
+  auditMatchesDeviceScope,
+  formatDeviceSlotLabel,
+  primaryNavPage,
+  sanitizeCsvCell,
+  sortDevices,
+  VALID_PAGES
+} from './utils/ui'
 
 const DevicesPage = defineAsyncComponent(() => import('./pages/DevicesPage.vue'))
 const DialerPage = defineAsyncComponent(() => import('./pages/DialerPage.vue'))
@@ -71,13 +86,6 @@ function parseHashState(): { page: Page; compose: boolean } {
   }
 }
 
-function toLocalDateTimeInput(value?: string): string {
-  const date = value ? new Date(value) : new Date()
-  const target = Number.isNaN(date.getTime()) ? new Date() : date
-  const offsetMs = target.getTimezoneOffset() * 60_000
-  return new Date(target.getTime() - offsetMs).toISOString().slice(0, 16)
-}
-
 const initHash = parseHashState()
 const page = ref<Page>(initHash.page)
 const pendingInitialCompose = ref(initHash.compose)
@@ -89,22 +97,36 @@ const refreshing = ref(false)
 const error = ref('')
 
 const authRequired = ref(false)
+const authTokenMissing = ref(false)
+const authChecking = ref(false)
 const showLoginModal = ref(false)
 const loginToken = ref('')
 const loginBusy = ref(false)
 const loginError = ref('')
 
 const dashboard = ref<Dashboard | null>(null)
+const globalDeliveryFailures = ref(0)
+const dashboardLoadedScope = ref<string | null>(null)
 const devices = ref<Device[]>([])
 const deviceSavingId = ref('')
 const deviceDeletingId = ref('')
 const sms = ref<SMSList | null>(null)
+const smsLoadedScope = ref<string | null>(null)
+const smsDeepLinkSeq = ref(0)
 const smsDeletingId = ref('')
 const lastDeletedSms = ref<{ id: string; seq: number }>({ id: '', seq: 0 })
 const channels = ref<AppriseTarget[]>([])
 const appriseServices = ref<AppriseService[]>([])
 const rules = ref<RoutingRule[]>([])
 const publicBaseURL = ref(window.location.origin)
+const { serverClockOffsetMs, serverTimezone, serverUtcOffset } = useServerClock()
+
+function applyAuthStatus(status?: AuthStatus | null) {
+  if (!status) return
+  syncServerClock(status)
+  authRequired.value = status.authRequired
+  authTokenMissing.value = Boolean(status.tokenMissing)
+}
 const profiles = ref<EsimProfile[]>([])
 const profileSavingId = ref('')
 const profileDeletingId = ref('')
@@ -118,6 +140,18 @@ const audit = ref<AuditLog[]>([])
 const commands = ref<DeviceCommand[]>([])
 const globalSearch = ref('')
 const selectedDeviceId = ref('')
+const globalDeviceScope = ref('all')
+let profilesBootstrapped = false
+
+async function ensureProfilesLoaded() {
+  if (profilesBootstrapped || showLoginModal.value) return
+  profilesBootstrapped = true
+  try {
+    profiles.value = await api.get<EsimProfile[]>('/api/admin/esim/profiles')
+  } catch {
+    profilesBootstrapped = false
+  }
+}
 
 const smsQuery = ref('')
 const smsCommittedQuery = ref('')
@@ -193,8 +227,6 @@ const toolATCommand = ref('AT+CSQ')
 const toolResult = ref('')
 const activeToolCommandId = ref('')
 const lastDispatchedCommandId = ref('')
-const logsDeviceId = ref('')
-const logsFollowGlobalSlot = ref(true)
 const logsFocusContext = ref<TroubleshootingContext | null>(null)
 const auditQuery = ref('')
 const auditFocusContext = ref<TroubleshootingContext | null>(null)
@@ -211,7 +243,7 @@ const esimSubscriptionForm = ref<SubscriptionFormState>({
   enabled: true,
   type: 'recharge',
   intervalDays: 30,
-  startAt: toLocalDateTimeInput(),
+  startAt: toServerDateTimeLocalInput(),
   rechargeAmount: '20 CNY',
   keepaliveNumber: '',
   keepaliveMessage: 'CXLL',
@@ -219,7 +251,30 @@ const esimSubscriptionForm = ref<SubscriptionFormState>({
   note: ''
 })
 
+const SINGLE_SLOT_PAGES: Page[] = ['dialer', 'esim', 'tools']
 const activePrimaryWorkspace = computed(() => primaryNavPage(page.value))
+const allowAllScopeOnPage = computed(() => !SINGLE_SLOT_PAGES.includes(page.value))
+const showDevicePickerOnPage = computed(() => !['routes', 'backup'].includes(page.value))
+const scopedProfileTabCount = computed(() =>
+  globalDeviceScope.value === 'all'
+    ? profiles.value.length
+    : profiles.value.filter((p) => p.deviceId === globalDeviceScope.value).length
+)
+const scopedSubscriptionTabCount = computed(() =>
+  globalDeviceScope.value === 'all'
+    ? esimSubscriptions.value.length
+    : esimSubscriptions.value.filter((s) => s.deviceId === globalDeviceScope.value).length
+)
+const scopedLogsTabCount = computed(() =>
+  globalDeviceScope.value === 'all'
+    ? logs.value.length
+    : logs.value.filter((l) => l.deviceId === globalDeviceScope.value).length
+)
+const scopedAuditTabCount = computed(() =>
+  globalDeviceScope.value === 'all'
+    ? audit.value.length
+    : audit.value.filter((row) => auditMatchesDeviceScope(row, globalDeviceScope.value, devices.value, commands.value)).length
+)
 const showInitialSkeleton = computed(() => loading.value && !loadedPages.value.has(page.value))
 
 function preferredDefaultDevice(devs = devices.value): Device | undefined {
@@ -230,6 +285,7 @@ function applyDeviceDefaults(devs = devices.value) {
   const preferred = preferredDefaultDevice(devs)
   if (!preferred) {
     selectedDeviceId.value = ''
+    globalDeviceScope.value = 'all'
     sendForm.value.deviceId = ''
     toolDeviceId.value = ''
     subscriptionDialogDeviceId.value = ''
@@ -238,17 +294,20 @@ function applyDeviceDefaults(devs = devices.value) {
     }
     return
   }
+  if (globalDeviceScope.value !== 'all' && !devs.some((d) => d.id === globalDeviceScope.value)) {
+    globalDeviceScope.value = 'all'
+  }
   if (!selectedDeviceId.value || !devs.some((d) => d.id === selectedDeviceId.value)) {
-    selectedDeviceId.value = preferred.id
+    selectedDeviceId.value = globalDeviceScope.value !== 'all' ? globalDeviceScope.value : preferred.id
   }
   if (!sendForm.value.deviceId || !devs.some((d) => d.id === sendForm.value.deviceId)) {
-    sendForm.value.deviceId = preferred.id
+    sendForm.value.deviceId = selectedDeviceId.value
   }
   if (!toolDeviceId.value || !devs.some((d) => d.id === toolDeviceId.value)) {
-    toolDeviceId.value = preferred.id
+    toolDeviceId.value = selectedDeviceId.value
   }
   if (!subscriptionDialogDeviceId.value || !devs.some((d) => d.id === subscriptionDialogDeviceId.value)) {
-    subscriptionDialogDeviceId.value = preferred.id
+    subscriptionDialogDeviceId.value = selectedDeviceId.value
   }
   if (smsDeviceFilter.value !== 'all' && !devs.some((d) => d.id === smsDeviceFilter.value)) {
     smsDeviceFilter.value = 'all'
@@ -262,6 +321,30 @@ function syncDashboardCountsFromDevices() {
     totalDevices: devices.value.length,
     onlineDevices: devices.value.filter((d) => d.status === 'online').length
   }
+}
+
+let globalMetaRefreshDebounce: number | null = null
+async function bootstrapGlobalOverviewMeta() {
+  if (showLoginModal.value) return
+  try {
+    const dash = await api.get<Dashboard>('/api/admin/dashboard')
+    syncServerClock(dash)
+    globalDeliveryFailures.value = dash.globalDeliveryFailures ?? dash.deliveryFailures ?? 0
+    if (!dashboard.value && globalDeviceScope.value === 'all') {
+      dashboard.value = dash
+      dashboardLoadedScope.value = 'all'
+    }
+  } catch {
+    // ignore background bootstrap error
+  }
+}
+
+function scheduleGlobalOverviewMetaRefresh() {
+  if (globalMetaRefreshDebounce !== null) return
+  globalMetaRefreshDebounce = window.setTimeout(() => {
+    globalMetaRefreshDebounce = null
+    void bootstrapGlobalOverviewMeta()
+  }, 350)
 }
 
 let smsRefreshDebounce: number | null = null
@@ -295,9 +378,10 @@ function scheduleProfilesRefresh() {
   if (profileRefreshDebounce !== null) return
   profileRefreshDebounce = window.setTimeout(async () => {
     profileRefreshDebounce = null
-    if (!['esim', 'esim-profiles', 'esim-subscriptions'].includes(page.value)) return
+    if (showLoginModal.value) return
     try {
       profiles.value = await api.get<EsimProfile[]>('/api/admin/esim/profiles')
+      profilesBootstrapped = true
     } catch {
       // ignore background refresh error
     }
@@ -326,6 +410,7 @@ function mergeCallLiveSegments(incoming: CallRecord, prev?: CallRecord): CallRec
 }
 
 function handleWsEvent(event: WsEventEnvelope) {
+  syncServerTimestamp(event.ts)
   switch (event.type) {
     case 'device.updated': {
       const dev = event.payload as Device | undefined
@@ -357,7 +442,10 @@ function handleWsEvent(event: WsEventEnvelope) {
     case 'sms.created': {
       const msg = event.payload as SMSMessage | undefined
       if (!msg?.id) return
-      if (dashboard.value) {
+      if (msg.deliveryStatus === 'failed') {
+        scheduleGlobalOverviewMetaRefresh()
+      }
+      if (dashboard.value && (globalDeviceScope.value === 'all' || msg.deviceId === globalDeviceScope.value)) {
         const exists = dashboard.value.recentSms.some((item) => item.id === msg.id)
         dashboard.value = {
           ...dashboard.value,
@@ -373,6 +461,7 @@ function handleWsEvent(event: WsEventEnvelope) {
     case 'sms.updated': {
       const updated = event.payload as SMSMessage | undefined
       if (!updated?.id) return
+      scheduleGlobalOverviewMetaRefresh()
       if (dashboard.value) {
         dashboard.value = {
           ...dashboard.value,
@@ -391,6 +480,7 @@ function handleWsEvent(event: WsEventEnvelope) {
       const payload = event.payload as { id?: string } | undefined
       if (!payload?.id) return
       lastDeletedSms.value = { id: payload.id, seq: lastDeletedSms.value.seq + 1 }
+      scheduleGlobalOverviewMetaRefresh()
       if (dashboard.value) {
         dashboard.value = {
           ...dashboard.value,
@@ -534,7 +624,7 @@ async function probeAuthOnWsFailure() {
   if (showLoginModal.value) return
   try {
     const status = await api.authStatus()
-    authRequired.value = status.authRequired
+    applyAuthStatus(status)
     if (status.authRequired && !status.authenticated) {
       endAdminSession()
     }
@@ -548,12 +638,26 @@ const { connected: wsConnected, connect: connectWs, disconnect: disconnectWs, re
   probeAuthOnWsFailure
 )
 
+function hasUnsentComposeDraft(): boolean {
+  return Boolean(sendForm.value.phone.trim() || sendForm.value.body.trim())
+}
+
 function openComposeDrawer(deviceId?: string, phone?: string) {
   if (deviceId) {
     selectedDeviceId.value = deviceId
     sendForm.value.deviceId = deviceId
-  } else if (!sendForm.value.deviceId) {
-    sendForm.value.deviceId = selectedDeviceId.value || preferredDefaultDevice()?.id || ''
+  } else {
+    const activeTarget =
+      (globalDeviceScope.value !== 'all' ? globalDeviceScope.value : '') ||
+      selectedDeviceId.value ||
+      preferredDefaultDevice()?.id ||
+      ''
+    const currentDeviceValid = Boolean(
+      sendForm.value.deviceId && devices.value.some((d) => d.id === sendForm.value.deviceId)
+    )
+    if (activeTarget && (!currentDeviceValid || !hasUnsentComposeDraft())) {
+      sendForm.value.deviceId = activeTarget
+    }
   }
   if (phone !== undefined) {
     sendForm.value.phone = phone
@@ -569,14 +673,19 @@ function openComposeDrawer(deviceId?: string, phone?: string) {
 }
 
 function navigateTo(target: Page, deviceId?: string) {
-  if (deviceId) {
-    selectedDeviceId.value = deviceId
-    sendForm.value.deviceId = deviceId
-    toolDeviceId.value = deviceId
-  }
   if (target === 'send') {
     openComposeDrawer(deviceId)
     return
+  }
+  if (deviceId) {
+    selectedDeviceId.value = deviceId
+    toolDeviceId.value = deviceId
+    if (!hasUnsentComposeDraft()) {
+      sendForm.value.deviceId = deviceId
+    }
+    if (!SINGLE_SLOT_PAGES.includes(target) || globalDeviceScope.value !== 'all') {
+      globalDeviceScope.value = deviceId
+    }
   }
   if (target !== 'esim-profiles') {
     profileInitialQuery.value = ''
@@ -585,6 +694,8 @@ function navigateTo(target: Page, deviceId?: string) {
 }
 
 function openDeviceInbox(deviceId: string) {
+  selectedDeviceId.value = deviceId
+  globalDeviceScope.value = deviceId
   smsDeviceFilter.value = deviceId
   smsPage.value = 1
   if (page.value === 'sms') {
@@ -595,11 +706,19 @@ function openDeviceInbox(deviceId: string) {
 }
 
 function openSmsDetailFromOverview(smsId: string) {
+  const matched = dashboard.value?.recentSms?.find((m) => m.id === smsId)
+  const keepScope =
+    globalDeviceScope.value !== 'all' && matched?.deviceId === globalDeviceScope.value
+      ? globalDeviceScope.value
+      : 'all'
   smsQuery.value = ''
-  smsDeviceFilter.value = 'all'
+  smsCommittedQuery.value = ''
+  globalDeviceScope.value = keepScope
+  smsDeviceFilter.value = keepScope
   smsCategoryFilter.value = 'all'
   smsPage.value = 1
   selectedSmsId.value = smsId
+  smsDeepLinkSeq.value += 1
   if (page.value === 'sms') {
     void searchSms(1)
   } else {
@@ -610,10 +729,17 @@ function openSmsDetailFromOverview(smsId: string) {
 function openDeviceTools(deviceId: string) {
   toolDeviceId.value = deviceId
   selectedDeviceId.value = deviceId
+  if (globalDeviceScope.value !== 'all') {
+    globalDeviceScope.value = deviceId
+  }
   page.value = 'tools'
 }
 
 function jumpToEditProfile(profile: EsimProfile) {
+  if (profile.deviceId) {
+    selectedDeviceId.value = profile.deviceId
+    globalDeviceScope.value = profile.deviceId
+  }
   profileInitialQuery.value = profile.iccid
   page.value = 'esim-profiles'
 }
@@ -658,11 +784,17 @@ async function deleteDeviceRecord(device: Device) {
 }
 
 async function loadOverview() {
+  const queriedScope =
+    globalDeviceScope.value && globalDeviceScope.value !== 'all' ? globalDeviceScope.value : 'all'
+  const scopeParam = queriedScope !== 'all' ? `?deviceId=${encodeURIComponent(queriedScope)}` : ''
   const [dash, devs] = await Promise.all([
-    api.get<Dashboard>('/api/admin/dashboard'),
+    api.get<Dashboard>(`/api/admin/dashboard${scopeParam}`),
     api.get<Device[]>('/api/admin/devices')
   ])
+  syncServerClock(dash)
   dashboard.value = dash
+  dashboardLoadedScope.value = queriedScope
+  globalDeliveryFailures.value = dash.globalDeliveryFailures ?? dash.deliveryFailures ?? 0
   devices.value = devs
   applyDeviceDefaults(devs)
 }
@@ -671,7 +803,7 @@ async function loadSmsPage() {
   const devs = await api.get<Device[]>('/api/admin/devices')
   devices.value = devs
   applyDeviceDefaults(devs)
-  await searchSms(smsPage.value)
+  await searchSms(smsPage.value, { useCommittedQuery: loadedPages.value.has('sms') })
 }
 
 async function loadRoutesPage() {
@@ -682,6 +814,7 @@ async function loadRoutesPage() {
     api.get<Device[]>('/api/admin/devices'),
     api.get<PublicConfig>('/api/admin/public-config')
   ])
+  syncServerClock(publicConfig)
   publicBaseURL.value = publicConfig.apiBaseUrl || window.location.origin
   devices.value = devs
   applyDeviceDefaults(devs)
@@ -804,13 +937,17 @@ function syncSendResult(commandRows = commands.value) {
 }
 
 async function loadCommandsPage() {
-  const [devs, commandRows] = await Promise.all([
+  const [devs, commandRows, logRows, auditRows] = await Promise.all([
     api.get<Device[]>('/api/admin/devices'),
-    api.get<DeviceCommand[]>('/api/admin/commands')
+    api.get<DeviceCommand[]>('/api/admin/commands'),
+    api.get<LogEntry[]>('/api/admin/logs').catch(() => logs.value),
+    api.get<AuditLog[]>('/api/admin/audit').catch(() => audit.value)
   ])
   devices.value = devs
   applyDeviceDefaults(devs)
   commands.value = commandRows
+  logs.value = logRows
+  audit.value = auditRows
   syncSendResult(commandRows)
 }
 
@@ -1105,7 +1242,10 @@ async function loadPageData(target: Page) {
 
 function resetCachedAppState() {
   dashboard.value = null
+  dashboardLoadedScope.value = null
+  globalDeliveryFailures.value = 0
   sms.value = null
+  smsLoadedScope.value = null
   selectedSmsId.value = ''
   devices.value = []
   profiles.value = []
@@ -1121,6 +1261,7 @@ function resetCachedAppState() {
   vowifiConfigs.value = []
   vowifiStates.value = []
   loadedPages.value = new Set()
+  profilesBootstrapped = false
   applyDeviceDefaults([])
 }
 
@@ -1137,10 +1278,52 @@ async function onBackupRestored() {
 watch(selectedDeviceId, (deviceId) => {
   if (deviceId) {
     toolDeviceId.value = deviceId
-    sendForm.value.deviceId = deviceId
-    if (logsFollowGlobalSlot.value) {
-      logsDeviceId.value = deviceId
+    const currentDeviceValid = Boolean(
+      sendForm.value.deviceId && devices.value.some((d) => d.id === sendForm.value.deviceId)
+    )
+    if (!currentDeviceValid || !hasUnsentComposeDraft()) {
+      sendForm.value.deviceId = deviceId
     }
+    if (globalDeviceScope.value !== 'all' && globalDeviceScope.value !== deviceId) {
+      globalDeviceScope.value = deviceId
+    }
+  }
+})
+
+watch(globalDeviceScope, (scope, prev) => {
+  if (scope === prev) return
+  const normalizedScope = scope && scope !== 'all' ? scope : 'all'
+  if (normalizedScope !== 'all' && selectedDeviceId.value !== normalizedScope) {
+    selectedDeviceId.value = normalizedScope
+  }
+  if (smsDeviceFilter.value !== normalizedScope) {
+    smsDeviceFilter.value = normalizedScope
+  }
+  if (smsLoadedScope.value !== null && smsLoadedScope.value !== normalizedScope) {
+    if (page.value === 'sms' && !showLoginModal.value) {
+      void searchSms(1, { useCommittedQuery: true }).catch(() => undefined)
+    } else {
+      sms.value = null
+      selectedSmsId.value = ''
+      loadedPages.value.delete('sms')
+      smsLoadedScope.value = null
+    }
+  }
+  if (dashboardLoadedScope.value !== null && dashboardLoadedScope.value !== normalizedScope) {
+    if (page.value === 'overview' && !showLoginModal.value) {
+      void loadOverview().catch(() => undefined)
+    } else {
+      dashboard.value = null
+      loadedPages.value.delete('overview')
+      dashboardLoadedScope.value = null
+    }
+  }
+})
+
+watch(smsDeviceFilter, (filterVal) => {
+  const targetScope = filterVal && filterVal !== 'all' ? filterVal : 'all'
+  if (globalDeviceScope.value !== targetScope) {
+    globalDeviceScope.value = targetScope
   }
 })
 
@@ -1159,6 +1342,11 @@ async function loadAll(options: { background?: boolean } = {}) {
   const targetPage = page.value
   try {
     await loadPageData(targetPage)
+    if (profiles.value.length > 0) {
+      profilesBootstrapped = true
+    } else {
+      void ensureProfilesLoaded()
+    }
     if (seq !== loadAllSeq) return
     const nextSet = new Set(loadedPages.value)
     nextSet.add(targetPage)
@@ -1193,12 +1381,13 @@ async function searchSms(pageNumber = 1, options: { useCommittedQuery?: boolean 
   smsSearchAbort = controller
 
   const targetPage = Math.max(1, pageNumber)
+  const queriedScope = smsDeviceFilter.value === 'all' ? 'all' : smsDeviceFilter.value
   smsPage.value = targetPage
   const params = new URLSearchParams({
     page: String(targetPage),
     pageSize: String(smsPageSize.value),
     q: smsCommittedQuery.value,
-    deviceId: smsDeviceFilter.value === 'all' ? '' : smsDeviceFilter.value,
+    deviceId: queriedScope === 'all' ? '' : queriedScope,
     category: smsCategoryFilter.value === 'all' ? '' : smsCategoryFilter.value
   })
   try {
@@ -1215,6 +1404,7 @@ async function searchSms(pageNumber = 1, options: { useCommittedQuery?: boolean 
     }
     smsPage.value = res.page || 1
     sms.value = res
+    smsLoadedScope.value = queriedScope
     if (!selectedSmsId.value || !sms.value.items.some((item) => item.id === selectedSmsId.value)) {
       selectedSmsId.value = sms.value.items[0]?.id || ''
     }
@@ -1260,6 +1450,7 @@ async function deleteSmsMessage(message: SMSMessage) {
 
 async function runGlobalSearch() {
   smsQuery.value = globalSearch.value.trim()
+  globalDeviceScope.value = 'all'
   smsDeviceFilter.value = 'all'
   smsCategoryFilter.value = 'all'
   smsPage.value = 1
@@ -1392,8 +1583,7 @@ async function runDiagnosticCommand(type: string, payload: Record<string, unknow
 function inspectCommandLogs(command: DeviceCommand) {
   const ctx = buildCommandContext(command)
   selectedDeviceId.value = command.deviceId
-  logsFollowGlobalSlot.value = true
-  logsDeviceId.value = command.deviceId
+  globalDeviceScope.value = command.deviceId
   logsFocusContext.value = ctx
   page.value = 'logs'
 }
@@ -1401,6 +1591,7 @@ function inspectCommandLogs(command: DeviceCommand) {
 function inspectCommandAudit(command: DeviceCommand) {
   const ctx = buildCommandContext(command)
   selectedDeviceId.value = command.deviceId
+  globalDeviceScope.value = command.deviceId
   auditQuery.value = command.id
   auditFocusContext.value = ctx
   page.value = 'audit'
@@ -1408,14 +1599,14 @@ function inspectCommandAudit(command: DeviceCommand) {
 
 function inspectLogsFromContext(ctx: TroubleshootingContext) {
   selectedDeviceId.value = ctx.deviceId
-  logsFollowGlobalSlot.value = true
-  logsDeviceId.value = ctx.deviceId
+  globalDeviceScope.value = ctx.deviceId
   logsFocusContext.value = ctx
   page.value = 'logs'
 }
 
 function inspectAuditFromContext(ctx: TroubleshootingContext) {
   selectedDeviceId.value = ctx.deviceId
+  globalDeviceScope.value = ctx.deviceId
   auditQuery.value = ctx.commandId
   auditFocusContext.value = ctx
   page.value = 'audit'
@@ -1423,14 +1614,12 @@ function inspectAuditFromContext(ctx: TroubleshootingContext) {
 
 function returnToDiagnosticCommand(ctx: TroubleshootingContext) {
   selectedDeviceId.value = ctx.deviceId
+  if (globalDeviceScope.value !== 'all') {
+    globalDeviceScope.value = ctx.deviceId
+  }
   toolDeviceId.value = ctx.deviceId
   activeToolCommandId.value = ctx.commandId
   page.value = 'tools'
-}
-
-function onLogsManualScopeChange(nextDeviceId: string) {
-  logsDeviceId.value = nextDeviceId
-  logsFollowGlobalSlot.value = Boolean(nextDeviceId && nextDeviceId === selectedDeviceId.value)
 }
 
 async function createProfileCommand(profile: EsimProfile, type: string) {
@@ -1484,17 +1673,31 @@ function selectSubscriptionDialogDevice(deviceId: string) {
 function openEsimSubscriptionDialog() {
   editingEsimSubscriptionId.value = ''
   subscriptionError.value = ''
-  const targetDevId = selectedDeviceId.value || preferredDefaultDevice()?.id || ''
-  subscriptionDialogDeviceId.value = targetDevId
-  const firstAvailable = profiles.value.find(
+  let targetDevId =
+    (globalDeviceScope.value !== 'all' ? globalDeviceScope.value : '') ||
+    selectedDeviceId.value ||
+    preferredDefaultDevice()?.id ||
+    ''
+  let firstAvailable = profiles.value.find(
     (p) => p.deviceId === targetDevId && !esimSubscriptions.value.some((sub) => sub.profileId === p.id)
   )
+  if (!firstAvailable && globalDeviceScope.value === 'all') {
+    const fallbackProfile =
+      profiles.value.find(
+        (p) => p.available !== false && !esimSubscriptions.value.some((sub) => sub.profileId === p.id)
+      ) || profiles.value.find((p) => !esimSubscriptions.value.some((sub) => sub.profileId === p.id))
+    if (fallbackProfile?.deviceId) {
+      targetDevId = fallbackProfile.deviceId
+      firstAvailable = fallbackProfile
+    }
+  }
+  subscriptionDialogDeviceId.value = targetDevId
   esimSubscriptionForm.value = {
     profileId: firstAvailable?.id || '',
     enabled: true,
     type: 'recharge',
     intervalDays: 30,
-    startAt: toLocalDateTimeInput(),
+    startAt: toServerDateTimeLocalInput(),
     rechargeAmount: '20 CNY',
     keepaliveNumber: '',
     keepaliveMessage: 'CXLL',
@@ -1519,7 +1722,7 @@ function editEsimSubscription(sub: EsimSubscription) {
     enabled: sub.enabled,
     type: sub.type,
     intervalDays: sub.intervalDays,
-    startAt: toLocalDateTimeInput(sub.startAt || sub.nextRunAt),
+    startAt: toServerDateTimeLocalInput(sub.startAt || sub.nextRunAt),
     rechargeAmount: sub.rechargeAmount || '20 CNY',
     keepaliveNumber: sub.keepaliveNumber || '',
     keepaliveMessage: sub.keepaliveMessage || 'CXLL',
@@ -1557,7 +1760,7 @@ function openSubscriptionForProfile(profile: EsimProfile) {
     enabled: true,
     type: useDataKeepalive ? 'data_keepalive' : 'sms_keepalive',
     intervalDays: isGiffgaff ? 165 : 90,
-    startAt: toLocalDateTimeInput(),
+    startAt: toServerDateTimeLocalInput(),
     rechargeAmount: '20 CNY',
     keepaliveNumber: useDataKeepalive ? '1.1.1.1' : '',
     keepaliveMessage: useDataKeepalive ? '60KB' : 'Keepalive ping',
@@ -1570,7 +1773,7 @@ function openSubscriptionForProfile(profile: EsimProfile) {
 async function saveEsimSubscription() {
   if (subscriptionSubmitting.value) return
   subscriptionError.value = ''
-  const parsedStart = new Date(esimSubscriptionForm.value.startAt)
+  const parsedStart = parseServerDateTimeLocalInput(esimSubscriptionForm.value.startAt)
   if (Number.isNaN(parsedStart.getTime())) {
     subscriptionError.value = '请填写有效的起算时间'
     return
@@ -1665,6 +1868,31 @@ async function deleteEsimSubscription(sub: EsimSubscription) {
   }
 }
 
+async function recheckAuthStatus() {
+  if (authChecking.value) return
+  authChecking.value = true
+  loginError.value = ''
+  try {
+    const status = await api.authStatus()
+    applyAuthStatus(status)
+    if (!status.authRequired || status.authenticated) {
+      showLoginModal.value = false
+      restartWs()
+      await loadAll({ background: false })
+      void bootstrapGlobalOverviewMeta()
+      await pollCallsQuietly()
+      if (pendingInitialCompose.value) {
+        pendingInitialCompose.value = false
+        openComposeDrawer()
+      }
+    }
+  } catch (err) {
+    loginError.value = err instanceof Error ? err.message : '检测服务状态失败'
+  } finally {
+    authChecking.value = false
+  }
+}
+
 async function submitAdminLogin() {
   if (loginBusy.value || !loginToken.value.trim()) return
   loginBusy.value = true
@@ -1673,8 +1901,10 @@ async function submitAdminLogin() {
     await api.login(loginToken.value.trim())
     loginToken.value = ''
     showLoginModal.value = false
+    void api.authStatus().then(applyAuthStatus).catch(() => undefined)
     restartWs()
     await loadAll({ background: false })
+    void bootstrapGlobalOverviewMeta()
     await pollCallsQuietly()
     if (pendingInitialCompose.value) {
       pendingInitialCompose.value = false
@@ -1725,11 +1955,14 @@ function onHashChange() {
 }
 
 function onVisibilityChange() {
-  if (!document.hidden && !showLoginModal.value) {
-    if (!wsConnected.value) {
-      connectWs()
+  if (!document.hidden) {
+    void api.authStatus().then(applyAuthStatus).catch(() => undefined)
+    if (!showLoginModal.value) {
+      if (!wsConnected.value) {
+        connectWs()
+      }
+      void loadAll({ background: true })
     }
-    void loadAll({ background: true })
   }
 }
 
@@ -1755,13 +1988,16 @@ onMounted(async () => {
 
   try {
     const status = await api.authStatus()
-    authRequired.value = status.authRequired
+    applyAuthStatus(status)
     if (status.authRequired && !status.authenticated) {
       loading.value = false
       showLoginModal.value = true
     } else {
       connectWs()
       void loadAll({ background: false })
+      if (page.value !== 'overview') {
+        void bootstrapGlobalOverviewMeta()
+      }
       void pollCallsQuietly()
       if (pendingInitialCompose.value) {
         pendingInitialCompose.value = false
@@ -1771,6 +2007,9 @@ onMounted(async () => {
   } catch {
     connectWs()
     void loadAll({ background: false })
+    if (page.value !== 'overview') {
+      void bootstrapGlobalOverviewMeta()
+    }
     void pollCallsQuietly()
     if (pendingInitialCompose.value) {
       pendingInitialCompose.value = false
@@ -1803,6 +2042,7 @@ onBeforeUnmount(() => {
   if (smsRefreshDebounce !== null) window.clearTimeout(smsRefreshDebounce)
   if (profileRefreshDebounce !== null) window.clearTimeout(profileRefreshDebounce)
   if (vowifiStateRefreshDebounce !== null) window.clearTimeout(vowifiStateRefreshDebounce)
+  if (globalMetaRefreshDebounce !== null) window.clearTimeout(globalMetaRefreshDebounce)
   if (smsSearchAbort) smsSearchAbort.abort()
 })
 </script>
@@ -1812,13 +2052,21 @@ onBeforeUnmount(() => {
     v-model:page="page"
     v-model:global-search="globalSearch"
     v-model:selected-device-id="selectedDeviceId"
+    v-model:device-scope="globalDeviceScope"
     :devices="devices"
+    :profiles="profiles"
+    :allow-all-scope="allowAllScopeOnPage"
+    :show-device-picker="showDevicePickerOnPage"
+    :locked="showLoginModal"
     :refreshing="refreshing"
     :active-call-count="activeCall ? 1 : 0"
-    :unread-failure-count="dashboard?.deliveryFailures || 0"
+    :unread-failure-count="globalDeliveryFailures"
     :ws-connected="wsConnected"
     :auth-required="authRequired"
     :full-bleed="page === 'sms'"
+    :clock-offset-ms="serverClockOffsetMs"
+    :server-timezone="serverTimezone"
+    :server-utc-offset="serverUtcOffset"
     @refresh="loadAll({ background: false })"
     @global-search="runGlobalSearch"
     @open-compose="openComposeDrawer()"
@@ -1830,10 +2078,10 @@ onBeforeUnmount(() => {
           切卡与下载
         </button>
         <button :class="['topbar-seg-tab', { active: page === 'esim-profiles' }]" type="button" @click="page = 'esim-profiles'">
-          号码台账 ({{ profiles.length }})
+          号码台账 ({{ scopedProfileTabCount }})
         </button>
         <button :class="['topbar-seg-tab', { active: page === 'esim-subscriptions' }]" type="button" @click="page = 'esim-subscriptions'">
-          保活月历 ({{ esimSubscriptions.length }})
+          保活月历 ({{ scopedSubscriptionTabCount }})
         </button>
       </div>
       <div v-else-if="activePrimaryWorkspace === 'tools'" class="topbar-seg" role="tablist" aria-label="诊断与审计视图切换">
@@ -1841,10 +2089,10 @@ onBeforeUnmount(() => {
           设备诊断
         </button>
         <button :class="['topbar-seg-tab', { active: page === 'logs' }]" type="button" @click="page = 'logs'">
-          运行日志 ({{ logs.length }})
+          运行日志 ({{ scopedLogsTabCount }})
         </button>
         <button :class="['topbar-seg-tab', { active: page === 'audit' }]" type="button" @click="page = 'audit'">
-          操作审计 ({{ audit.length }})
+          操作审计 ({{ scopedAuditTabCount }})
         </button>
       </div>
     </template>
@@ -1861,14 +2109,19 @@ onBeforeUnmount(() => {
       v-else-if="page === 'overview' && dashboard"
       :dashboard="dashboard"
       :devices="devices"
+      :profiles="profiles"
+      :scope-device-id="globalDeviceScope"
       @navigate="navigateTo"
       @open-compose="(devId) => openComposeDrawer(devId)"
       @open-sms-detail="openSmsDetailFromOverview"
+      @clear-scope="globalDeviceScope = 'all'"
     />
 
     <DevicesPage
       v-else-if="page === 'devices'"
       :devices="devices"
+      :profiles="profiles"
+      :scope-device-id="globalDeviceScope"
       :saving-id="deviceSavingId"
       :deleting-id="deviceDeletingId"
       :refresh-tick="globalRefreshTick"
@@ -1880,6 +2133,7 @@ onBeforeUnmount(() => {
       @open-dialer="(id: string) => navigateTo('dialer', id)"
       @open-send="(id: string) => openComposeDrawer(id)"
       @open-sms="openDeviceInbox"
+      @clear-scope="globalDeviceScope = 'all'"
     />
 
     <DialerPage
@@ -1888,6 +2142,7 @@ onBeforeUnmount(() => {
       v-model:dial-number="dialNumber"
       v-model:dial-channel="dialChannel"
       :devices="devices"
+      :profiles="profiles"
       :vowifi-configs="vowifiConfigs"
       :vowifi-states="vowifiStates"
       :calls="calls"
@@ -1926,10 +2181,12 @@ onBeforeUnmount(() => {
       v-model:selected-sms-id="selectedSmsId"
       :sms="sms"
       :devices="devices"
+      :profiles="profiles"
       :drafts="smsDrafts"
       :deleting-id="smsDeletingId"
       :last-deleted-sms="lastDeletedSms"
       :quick-sending="quickReplySubmitting"
+      :deep-link-seq="smsDeepLinkSeq"
       @search="searchSms"
       @page-size-change="changeSmsPageSize"
       @export-csv="exportCurrentSms"
@@ -1945,6 +2202,7 @@ onBeforeUnmount(() => {
       v-model:channels="channels"
       v-model:rules="rules"
       :devices="devices"
+      :profiles="profiles"
       :public-base-url="publicBaseURL"
       :refresh-tick="globalRefreshTick"
     />
@@ -1972,6 +2230,7 @@ onBeforeUnmount(() => {
 
     <EsimProfilesPage
       v-else-if="page === 'esim-profiles'"
+      v-model:device-id="globalDeviceScope"
       :profiles="profiles"
       :devices="devices"
       :subscriptions="esimSubscriptions"
@@ -1987,7 +2246,10 @@ onBeforeUnmount(() => {
 
     <EsimSubscriptionsPage
       v-else-if="page === 'esim-subscriptions'"
+      v-model:device-id="globalDeviceScope"
       :subscriptions="esimSubscriptions"
+      :devices="devices"
+      :profiles="profiles"
       :channels="channels"
       :toggling-id="togglingEsimSubscriptionId"
       :deleting-id="deletingEsimSubscriptionId"
@@ -2015,13 +2277,13 @@ onBeforeUnmount(() => {
 
     <LogsPage
       v-else-if="page === 'logs'"
-      v-model:device-id="logsDeviceId"
+      v-model:device-id="globalDeviceScope"
       :logs="logs"
       :devices="devices"
+      :profiles="profiles"
       :selected-device-id="selectedDeviceId"
       :focus-context="logsFocusContext"
       @clear="logs = []"
-      @scope-change="onLogsManualScopeChange"
       @clear-context="logsFocusContext = null"
       @return-to-command="returnToDiagnosticCommand"
       @inspect-audit="inspectAuditFromContext"
@@ -2030,9 +2292,11 @@ onBeforeUnmount(() => {
     <AuditPage
       v-else-if="page === 'audit'"
       v-model:query="auditQuery"
+      v-model:device-id="globalDeviceScope"
       :audit="audit"
       :commands="commands"
       :devices="devices"
+      :profiles="profiles"
       :focus-context="auditFocusContext"
       @clear-context="auditFocusContext = null"
       @return-to-command="returnToDiagnosticCommand"
@@ -2046,6 +2310,7 @@ onBeforeUnmount(() => {
       v-model:send-form="sendForm"
       :open="showComposeDrawer"
       :devices="devices"
+      :profiles="profiles"
       :commands="commands"
       :send-result="sendResult"
       :submitting="sendSubmitting"
@@ -2073,14 +2338,24 @@ onBeforeUnmount(() => {
 
     <!-- Admin Token Unlock Modal -->
     <div v-if="showLoginModal" class="modal-backdrop">
-      <form class="card form modal" style="max-width: 420px" @submit.prevent="submitAdminLogin">
+      <form class="card form modal" style="max-width: 440px" @submit.prevent="submitAdminLogin">
         <div class="card-head">
           <div>
-            <b>验证管理员访问令牌</b>
-            <small>服务端已启用 SMS_HUB_ADMIN_TOKEN 保护</small>
+            <b>{{ authTokenMissing ? '请先配置管理员访问令牌' : '验证管理员访问令牌' }}</b>
+            <small>
+              {{
+                authTokenMissing
+                  ? '非本机回环或 Docker 容器监听模式下必须设置 SMS_HUB_ADMIN_TOKEN'
+                  : '服务端已启用 SMS_HUB_ADMIN_TOKEN 保护'
+              }}
+            </small>
           </div>
         </div>
-        <div v-if="loginError" class="alert danger">{{ loginError }}</div>
+        <div v-if="authTokenMissing" class="alert warn-alert" style="margin-bottom: 0; line-height: 1.55">
+          请在 <code class="mono">server/.env</code> 或 <code class="mono">docker-compose.yml</code> 中设置强随机字符串
+          <code class="mono">SMS_HUB_ADMIN_TOKEN</code> 并重启服务，随后在下方输入该令牌解锁，或点击「重新检测」。
+        </div>
+        <div v-if="loginError" class="alert danger" style="margin-bottom: 0">{{ loginError }}</div>
         <label for="admin-token-input">管理员令牌 (Admin Token)</label>
         <input
           id="admin-token-input"
@@ -2093,7 +2368,16 @@ onBeforeUnmount(() => {
           required
         />
         <small>验证通过后将签发同源 HttpOnly 安全会话 Cookie。</small>
-        <div class="toolbar" style="justify-content: flex-end">
+        <div class="toolbar" style="justify-content: flex-end; gap: 8px">
+          <button
+            v-if="authTokenMissing"
+            class="btn"
+            type="button"
+            :disabled="authChecking || loginBusy"
+            @click="recheckAuthStatus"
+          >
+            {{ authChecking ? '检测中...' : '重新检测' }}
+          </button>
           <button class="btn primary" type="submit" :disabled="loginBusy || !loginToken.trim()">
             {{ loginBusy ? '验证中...' : '解锁控制台' }}
           </button>

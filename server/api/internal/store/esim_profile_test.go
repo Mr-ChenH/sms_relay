@@ -93,6 +93,64 @@ func TestUpdateEsimProfileMetadata(t *testing.T) {
 	}
 }
 
+func TestUpdateInactiveEsimProfileDoesNotCorruptActiveProfilePhone(t *testing.T) {
+	s := newEsimTaskTestStore(t)
+	s.devices = []model.Device{{
+		ID:          "dev-1",
+		DeviceID:    "terminal-1",
+		Name:        "Terminal 1",
+		ICCID:       "8901000000000000001F",
+		PhoneNumber: "+447700900001",
+	}}
+	s.esimProfiles = []model.EsimProfile{
+		{
+			ID:                  "profile-active",
+			DeviceID:            "dev-1",
+			ICCID:               "8901000000000000001",
+			State:               "enabled",
+			Available:           true,
+			DetectedPhoneNumber: "+447700900001",
+			PhoneNumberSource:   "cnum",
+		},
+		{
+			ID:        "profile-inactive",
+			DeviceID:  "dev-1",
+			ICCID:     "8901000000000000002",
+			State:     "disabled",
+			Available: true,
+		},
+	}
+
+	// Updating the inactive profile must NOT overwrite the active profile's detected phone or device.PhoneNumber.
+	updatedInactive, err := s.UpdateEsimProfile("profile-inactive", model.UpdateEsimProfileRequest{
+		Country:     "NZ",
+		PhoneNumber: "+64220000002",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updatedInactive.PhoneNumber != "+64220000002" {
+		t.Fatalf("inactive profile phone not saved: %+v", updatedInactive)
+	}
+	if s.devices[0].PhoneNumber != "+447700900001" {
+		t.Fatalf("device active PhoneNumber was corrupted by inactive profile edit: %q", s.devices[0].PhoneNumber)
+	}
+	if s.esimProfiles[0].DetectedPhoneNumber != "+447700900001" || s.esimProfiles[0].PhoneNumberConflict != "" {
+		t.Fatalf("active profile detected phone corrupted: %+v", s.esimProfiles[0])
+	}
+
+	// Updating the active profile SHOULD update device.PhoneNumber.
+	if _, err := s.UpdateEsimProfile("profile-active", model.UpdateEsimProfileRequest{
+		Country:     "UK",
+		PhoneNumber: "+447700900099",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if s.devices[0].PhoneNumber != "+447700900099" {
+		t.Fatalf("expected active profile edit to sync device.PhoneNumber, got %q", s.devices[0].PhoneNumber)
+	}
+}
+
 func TestDeleteEsimProfileRejectsAvailableAndDeletesMissingWithSubscription(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "esim-delete.db")
 	st, err := NewSQLiteStore(dbPath)

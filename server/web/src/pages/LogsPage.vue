@@ -3,24 +3,23 @@ import { computed, ref, watch } from 'vue'
 import { api } from '../api'
 import AppIcon from '../components/AppIcon.vue'
 import PaginationBar from '../components/PaginationBar.vue'
-import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
 import { confirmDialog } from '../composables/useConfirm'
 import { useToast } from '../composables/useToast'
-import type { Device, LogEntry, TroubleshootingContext } from '../types'
-import { copyText, formatDeviceSlotLabel, formatFullTime, shortDeviceName, shortSlotTitle, statusClass, toDeviceSelectOptions } from '../utils/ui'
+import type { Device, EsimProfile, LogEntry, TroubleshootingContext } from '../types'
+import { copyText, formatDeviceSlotLabel, formatFullTime, shortDeviceName, shortSlotTitle, statusClass } from '../utils/ui'
 
 const props = defineProps<{
   logs: LogEntry[]
   devices: Device[]
+  profiles?: EsimProfile[]
   selectedDeviceId: string
   focusContext?: TroubleshootingContext | null
 }>()
 
-const deviceId = defineModel<string>('deviceId', { required: true })
+const deviceId = defineModel<string>('deviceId', { default: 'all' })
 
 const emit = defineEmits<{
   clear: []
-  scopeChange: [deviceId: string]
   clearContext: []
   returnToCommand: [ctx: TroubleshootingContext]
   inspectAudit: [ctx: TroubleshootingContext]
@@ -38,18 +37,16 @@ const copiedId = ref('')
 const clearing = ref(false)
 const timeWindowOnly = ref(false)
 
-const logDeviceOptions = computed<UiSelectOption[]>(() => [
-  { value: '', label: '全部终端来源' },
-  ...toDeviceSelectOptions(props.devices)
-])
 const deviceById = computed(() => {
   const map = new Map<string, Device>()
   for (const dev of props.devices) map.set(dev.id, dev)
   return map
 })
 
+const isScoped = computed(() => Boolean(deviceId.value && deviceId.value !== 'all'))
+
 const activeScopeLabel = computed(() => {
-  if (!deviceId.value) return '全部终端'
+  if (!isScoped.value) return '全部终端'
   const dev = deviceById.value.get(deviceId.value)
   return formatDeviceSlotLabel(dev, deviceId.value, deviceId.value)
 })
@@ -71,7 +68,7 @@ const sourceLogs = computed(() => (paused.value ? snapshot.value : props.logs))
 const baseFilteredLogs = computed(() => {
   const keyword = query.value.trim().toLowerCase()
   return sourceLogs.value.filter((row) => {
-    const matchesDevice = !deviceId.value || row.deviceId === deviceId.value
+    const matchesDevice = !isScoped.value || row.deviceId === deviceId.value
     const matchesLevel = level.value === 'all' || normalizeLevel(row.level) === level.value
     const matchesQuery = !keyword || `${row.deviceName} ${row.deviceId} ${row.level} ${row.message}`.toLowerCase().includes(keyword)
     return matchesDevice && matchesLevel && matchesQuery
@@ -177,8 +174,7 @@ function statusLabel(status: string) {
 const formatLogTime = formatFullTime
 
 function onManualScopeSelect(nextId: string) {
-  deviceId.value = nextId
-  emit('scopeChange', nextId)
+  deviceId.value = nextId || 'all'
 }
 
 async function copyLog(row: LogEntry) {
@@ -230,7 +226,7 @@ function clearFilters() {
   query.value = ''
   level.value = 'all'
   timeWindowOnly.value = false
-  onManualScopeSelect('')
+  deviceId.value = 'all'
 }
 </script>
 
@@ -276,8 +272,8 @@ function clearFilters() {
     <div :class="['card logs-workspace', { 'top-gap': Boolean(focusContext) }]">
       <div class="logs-head-bar">
         <div class="toolbar" style="gap: 6px; min-width: 0">
-          <span :class="['status', deviceId ? 'info' : 'gray']">当前范围：{{ activeScopeLabel }}</span>
-          <button v-if="deviceId" class="link-btn" type="button" @click="onManualScopeSelect('')">看全部终端</button>
+          <span :class="['status', isScoped ? 'info' : 'gray']">当前范围：{{ activeScopeLabel }}</span>
+          <button v-if="isScoped" class="link-btn" type="button" @click="onManualScopeSelect('all')">看全部终端</button>
           <button v-else-if="selectedDeviceId" class="link-btn" type="button" @click="onManualScopeSelect(selectedDeviceId)">
             仅看 {{ selectedGlobalSlotLabel }}
           </button>
@@ -307,17 +303,7 @@ function clearFilters() {
           <button :class="['pill-btn', { active: level === 'warn' }]" type="button" @click="level = 'warn'">警告</button>
           <button :class="['pill-btn', { active: level === 'error' }]" type="button" @click="level = 'error'">错误</button>
         </div>
-        <UiSelect
-          :model-value="deviceId"
-          :options="logDeviceOptions"
-          size="sm"
-          align="right"
-          :min-menu-width="240"
-          aria-label="日志终端范围"
-          trigger-class="logs-scope-select"
-          @update:model-value="onManualScopeSelect(String($event))"
-        />
-        <button v-if="query || deviceId || level !== 'all' || timeWindowOnly" class="btn small" type="button" @click="clearFilters">重置</button>
+        <button v-if="query || isScoped || level !== 'all' || timeWindowOnly" class="btn small" type="button" @click="clearFilters">重置</button>
       </div>
 
       <div v-if="paused" class="logs-paused-note">已暂停实时滚动（快照 {{ snapshot.length }} 条），新日志仍在后台持续接收。</div>

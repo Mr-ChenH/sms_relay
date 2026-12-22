@@ -45,6 +45,7 @@ RUN set -eu; \
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libcurl4 tzdata \
+    && ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 smshub \
     && useradd --uid 10001 --gid smshub --groups dialout --create-home --home-dir /app smshub \

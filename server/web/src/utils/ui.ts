@@ -1,21 +1,22 @@
-import type { Device, EsimProfile, Page } from '../types'
+import { formatInServerTimezone } from '../composables/useServerClock'
+import type { AuditLog, Device, DeviceCommand, EsimProfile, Page } from '../types'
 
-const shortDateTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
+const shortDateTimeOptions: Intl.DateTimeFormatOptions = {
   month: '2-digit',
   day: '2-digit',
   hour: '2-digit',
   minute: '2-digit',
   hour12: false
-})
+}
 
-const hmsFormatter = new Intl.DateTimeFormat('zh-CN', {
+const hmsOptions: Intl.DateTimeFormatOptions = {
   hour: '2-digit',
   minute: '2-digit',
   second: '2-digit',
   hour12: false
-})
+}
 
-const fullDateTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
+const fullDateTimeOptions: Intl.DateTimeFormatOptions = {
   year: 'numeric',
   month: '2-digit',
   day: '2-digit',
@@ -23,43 +24,31 @@ const fullDateTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
   minute: '2-digit',
   second: '2-digit',
   hour12: false
-})
+}
 
-const monthDaySecFormatter = new Intl.DateTimeFormat('zh-CN', {
+const monthDaySecOptions: Intl.DateTimeFormatOptions = {
   month: '2-digit',
   day: '2-digit',
   hour: '2-digit',
   minute: '2-digit',
   second: '2-digit',
   hour12: false
-})
+}
 
 export function formatTime(value: string) {
-  if (!value) return '-'
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return value
-  return shortDateTimeFormatter.format(date)
+  return formatInServerTimezone(value, 'short', shortDateTimeOptions)
 }
 
 export function formatLogTime(value: string) {
-  if (!value) return '-'
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return value
-  return hmsFormatter.format(date)
+  return formatInServerTimezone(value, 'hms', hmsOptions)
 }
 
 export function formatFullTime(value: string) {
-  if (!value) return '-'
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return value
-  return fullDateTimeFormatter.format(date)
+  return formatInServerTimezone(value, 'full', fullDateTimeOptions)
 }
 
 export function formatShortSecTime(value: string) {
-  if (!value) return '-'
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return value
-  return monthDaySecFormatter.format(date)
+  return formatInServerTimezone(value, 'mdsec', monthDaySecOptions)
 }
 
 export function sortDevices(devices: Device[]): Device[] {
@@ -170,6 +159,56 @@ export function profileDisplayPhone(profile?: EsimProfile | null): string {
   return (profile.phoneNumber || '').trim() || trustedDetectedPhone(profile)
 }
 
+function normalizeIccidKey(iccid?: string): string {
+  return (iccid || '').trim().replace(/f+$/i, '').toLowerCase()
+}
+
+export function findActiveEsimProfile(device?: Device | null, profiles?: EsimProfile[]): EsimProfile | null {
+  if (!device || !profiles?.length) return null
+  const devIccid = normalizeIccidKey(device.iccid)
+  if (!devIccid) return null
+  const devProfiles = profiles.filter((p) => p.deviceId === device.id && p.available !== false)
+  if (!devProfiles.length) return null
+  return devProfiles.find((p) => normalizeIccidKey(p.iccid) === devIccid) ?? null
+}
+
+export function activeSimPhone(device?: Device | null, profiles?: EsimProfile[]): string {
+  if (!device) return ''
+  const direct = (device.phoneNumber || '').trim()
+  if (direct) return direct
+  return profileDisplayPhone(findActiveEsimProfile(device, profiles))
+}
+
+export function activeSimCarrierLabel(device?: Device | null, profiles?: EsimProfile[]): string {
+  if (!device) return ''
+  const activeProfile = findActiveEsimProfile(device, profiles)
+  const profileLabel = activeProfile
+    ? (activeProfile.nickname || activeProfile.profileName || activeProfile.provider || '').trim()
+    : ''
+  const operator = (device.operator || '').trim()
+  if (profileLabel && operator && !profileLabel.toLowerCase().includes(operator.toLowerCase()) && !operator.toLowerCase().includes(profileLabel.toLowerCase())) {
+    return `${profileLabel} (${operator})`
+  }
+  return profileLabel || operator
+}
+
+export function auditMatchesDeviceScope(
+  row: AuditLog,
+  scopeDeviceId: string,
+  devices?: Device[],
+  commands?: DeviceCommand[]
+): boolean {
+  if (!scopeDeviceId || scopeDeviceId === 'all') return true
+  if (row.commandId && commands?.length) {
+    const linked = commands.find((c) => c.id === row.commandId)
+    if (linked) return linked.deviceId === scopeDeviceId
+  }
+  const dev = devices?.find((d) => d.id === scopeDeviceId)
+  if (!dev) return (row.deviceName || '').trim() === scopeDeviceId
+  const raw = (row.deviceName || '').trim()
+  return raw === dev.name || raw === dev.deviceId || raw === dev.id || displayDeviceName(raw) === displayDeviceName(dev.name)
+}
+
 export interface DeviceSelectOptionItem {
   value: string
   label: string
@@ -178,20 +217,27 @@ export interface DeviceSelectOptionItem {
   dot: 'ok' | 'off'
 }
 
-export function toDeviceSelectOptions(devices: Device[]): DeviceSelectOptionItem[] {
+export function toDeviceSelectOptions(devices: Device[], profiles?: EsimProfile[]): DeviceSelectOptionItem[] {
   return sortDevices(devices).map((dev) => {
     const online = dev.status === 'online'
+    const model = extractModemModel(dev.hardwareModel)
+    const baseTitle = shortSlotTitle(dev)
+    const label = model && !baseTitle.toUpperCase().includes(model.toUpperCase()) ? `${baseTitle} · ${model}` : baseTitle
+    const carrier = activeSimCarrierLabel(dev, profiles)
+    const phone = activeSimPhone(dev, profiles)
     const port = dev.serialPort ? `${dev.serialPort}${dev.slot ? `#${dev.slot}` : ''}` : ''
-    const parts = [dev.phoneNumber || '', port].filter(Boolean)
-    const sub = parts.join(' · ') || dev.operator || dev.deviceId
+    const parts = [carrier, phone, port].filter(Boolean)
+    const sub = parts.join(' · ') || dev.deviceId
     const meta = online
       ? dev.cellularRssi && dev.cellularRssi < 0
         ? `${dev.cellularRssi}dBm`
-        : '在线'
+        : dev.vowifiStatus === 'registered'
+          ? 'VoWiFi'
+          : '在线'
       : '离线'
     return {
       value: dev.id,
-      label: shortSlotTitle(dev),
+      label,
       sub,
       meta,
       dot: online ? 'ok' : 'off'

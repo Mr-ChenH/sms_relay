@@ -3,20 +3,19 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '../api'
 import AppIcon from '../components/AppIcon.vue'
 import PaginationBar from '../components/PaginationBar.vue'
-import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
 import { useToast } from '../composables/useToast'
-import type { Device, SMSList, SMSMessage, SmsDraft } from '../types'
+import type { Device, EsimProfile, SMSList, SMSMessage, SmsDraft } from '../types'
 import { estimateSmsSegments } from '../utils/smsEncoding'
 import {
+  activeSimCarrierLabel,
+  activeSimPhone,
   copyText,
   extractVerificationCode,
   formatFullTime,
   formatTime,
   localizedDeliveryLabel,
   shortDeviceName,
-  sortDevices,
-  statusClass,
-  toDeviceSelectOptions
+  statusClass
 } from '../utils/ui'
 
 const query = defineModel<string>('query', { required: true })
@@ -27,10 +26,12 @@ const selectedSmsId = defineModel<string>('selectedSmsId', { required: true })
 const props = defineProps<{
   sms: SMSList
   devices: Device[]
+  profiles?: EsimProfile[]
   drafts: Record<string, SmsDraft>
   deletingId: string
   lastDeletedSms?: { id: string; seq: number }
   quickSending?: boolean
+  deepLinkSeq?: number
 }>()
 
 const emit = defineEmits<{
@@ -49,11 +50,6 @@ const viewMode = ref<'threads' | 'flat'>('threads')
 const copiedKey = ref('')
 const mobileReaderOpen = ref(false)
 
-const sortedDevices = computed(() => sortDevices(props.devices))
-const deviceFilterOptions = computed<UiSelectOption[]>(() => [
-  { value: 'all', label: `全部终端 (${sortedDevices.value.length})` },
-  ...toDeviceSelectOptions(props.devices)
-])
 const deviceById = computed(() => {
   const map = new Map<string, Device>()
   for (const dev of props.devices) {
@@ -61,6 +57,9 @@ const deviceById = computed(() => {
   }
   return map
 })
+const scopedDevice = computed(() =>
+  deviceFilter.value && deviceFilter.value !== 'all' ? deviceById.value.get(deviceFilter.value) ?? null : null
+)
 const hasActiveFilter = computed(() => Boolean(query.value.trim() || deviceFilter.value !== 'all' || categoryFilter.value !== 'all'))
 
 const fullThreadKey = ref('')
@@ -106,8 +105,15 @@ function slotDisplayLabel(item: SMSMessage): string {
   const dev = deviceById.value.get(item.deviceId)
   const name = shortDeviceName(dev?.name || item.deviceName, 14)
   const port = dev?.serialPort ? `${dev.serialPort}${dev.slot ? `#${dev.slot}` : ''}` : ''
-  const phone = item.recipient || dev?.phoneNumber || ''
+  const sameCard = Boolean(
+    item.iccid &&
+      dev?.iccid &&
+      item.iccid.replace(/f+$/i, '').toLowerCase() === dev.iccid.replace(/f+$/i, '').toLowerCase()
+  )
+  const phone = item.recipient || (sameCard ? activeSimPhone(dev, props.profiles) : '') || ''
+  const carrier = sameCard ? activeSimCarrierLabel(dev, props.profiles) : ''
   if (phone) return `${name} · ${phone}`
+  if (carrier) return `${name} · ${carrier}`
   if (port) return `${name} (${port})`
   return name
 }
@@ -433,6 +439,32 @@ const selectedSmsDevice = computed(() =>
   activeAnchorSms.value ? deviceById.value.get(activeAnchorSms.value.deviceId) ?? null : null
 )
 
+// Prevent mobile (<960px) dead-end trap when switching to an empty SIM inbox or deleting the last message
+watch(activeAnchorSms, (anchor) => {
+  if (!anchor) {
+    mobileReaderOpen.value = false
+  }
+})
+
+watch(deviceFilter, () => {
+  mobileReaderOpen.value = false
+})
+
+watch(
+  () => props.deepLinkSeq,
+  (seq) => {
+    if (seq && seq > 0 && activeAnchorSms.value) {
+      mobileReaderOpen.value = true
+    }
+  },
+  { immediate: true }
+)
+
+function clearDeviceScope() {
+  deviceFilter.value = 'all'
+  emit('search', 1)
+}
+
 function ensureDraft(key: string, anchor: SMSMessage | null): SmsDraft {
   if (!key) return { phone: '', body: '' }
   if (!props.drafts[key]) {
@@ -598,15 +630,13 @@ function submitQuickReply() {
           <button :class="['pill-btn', { active: categoryFilter === 'failed' }]" type="button" @click="selectCategory('failed')">推送异常</button>
         </div>
 
-        <UiSelect
-          v-if="sortedDevices.length > 1"
-          v-model="deviceFilter"
-          :options="deviceFilterOptions"
-          size="sm"
-          block
-          aria-label="按终端筛选短信"
-          @change="emit('search', 1)"
-        />
+        <div v-if="scopedDevice" class="inbox-scope-chip">
+          <span class="inbox-scope-chip-text">
+            当前仅看：<b>{{ shortDeviceName(scopedDevice.name, 15) }}</b>
+            <template v-if="activeSimCarrierLabel(scopedDevice, profiles)"> · {{ activeSimCarrierLabel(scopedDevice, profiles) }}</template>
+          </span>
+          <button class="link-btn" type="button" @click="clearDeviceScope">全部终端</button>
+        </div>
       </div>
 
       <!-- Mode A: Conversation Threads Strictly Grouped by (deviceId + sender) -->

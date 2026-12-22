@@ -533,6 +533,12 @@ func (s *SlotSession) IMSI() string {
 	return s.imsi
 }
 
+func (s *SlotSession) ICCID() string {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	return s.iccid
+}
+
 func (s *SlotSession) ModemModel() string {
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
@@ -1268,10 +1274,29 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 
 	cpinResp, cpinErr := s.wire.ExecAT(ctx, "AT+CPIN?", 2*time.Second)
 	cpinReady := cpinErr == nil && strings.Contains(strings.ToUpper(cpinResp), "READY")
+	cpinLower := strings.ToLower(cpinResp)
+	explicitCardNotInserted := cpinErr == nil && (strings.Contains(cpinLower, "sim not inserted") ||
+		strings.Contains(cpinLower, "sim not present") ||
+		strings.Contains(cpinLower, "+cme error: 10"))
+
 	simRemoved := cpinErr == nil && isSIMAbsentResponse(cpinResp) && !esimActive
+	if esimActive && explicitCardNotInserted {
+		// Distinguish an ejected removable eUICC card (9eSIM/ESTK/小白卡) from an inserted eUICC with all profiles disabled.
+		if probeErr := s.esimClient.Probe(ctx); probeErr != nil {
+			simRemoved = true
+			esimActive = false
+			s.stateMu.Lock()
+			s.esimSupported = false
+			s.esimState = model.CapabilityUnknown
+			s.eid = ""
+			s.esimInfo = esim.EUICCInfo{}
+			s.activeProfileHint = ""
+			s.stateMu.Unlock()
+		}
+	}
 	// On an eUICC, switching to an invalid/expired/uninitialized profile can leave AT+CPIN? non-READY
 	// while the modem still serves stale ICCID / AT+CNUM values from the previous profile.
-	esimSimUnavailable := esimActive && !cpinReady
+	esimSimUnavailable := esimActive && !cpinReady && !simRemoved
 
 	iccid := ""
 	imsi := ""
@@ -1280,9 +1305,30 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 	csca := ""
 	if !simRemoved && !esimSimUnavailable {
 		iccid, _, _ = s.queryICCIDLocked(ctx)
+		normICCID := strings.TrimRight(strings.TrimSpace(iccid), "Ff")
+		if esimActive && normICCID != "" && expectedEsimICCID != "" && !strings.EqualFold(normICCID, expectedEsimICCID) {
+			// Removable eUICC card may have been hot-swapped for a physical SIM / another eUICC, or profile switched externally.
+			syncErr := s.syncEsimProfilesLocked(ctx)
+			if syncErr == nil {
+				s.stateMu.RLock()
+				expectedEsimICCID = strings.TrimRight(strings.TrimSpace(s.iccid), "Ff")
+				esimActive = s.esimSupported
+				s.stateMu.RUnlock()
+			} else if errors.Is(syncErr, esim.ErrEUICCNotPresent) || errors.Is(syncErr, esim.ErrAPDUUnsupported) {
+				esimActive = false
+				expectedEsimICCID = ""
+				s.stateMu.Lock()
+				s.esimSupported = false
+				s.esimState = model.CapabilityUnsupported
+				s.eid = ""
+				s.esimInfo = esim.EUICCInfo{}
+				s.activeProfileHint = ""
+				s.stateMu.Unlock()
+				_, _ = s.store.ReplaceTerminalEsimProfiles(model.TerminalEsimProfilesRequest{DeviceID: s.deviceID})
+			}
+		}
 		// When eUICC already reported an authoritative active ICCID, only trust AT+CNUM/IMSI/COPS/CSCA
 		// if AT+MCCID confirms the modem SIM stack is actually reading that same profile.
-		normICCID := strings.TrimRight(strings.TrimSpace(iccid), "Ff")
 		esimICCIDMismatch := esimActive && expectedEsimICCID != "" && (normICCID == "" || !strings.EqualFold(normICCID, expectedEsimICCID))
 		if !esimICCIDMismatch {
 			if r, err := s.wire.ExecAT(ctx, "AT+CIMI", 2500*time.Millisecond); err == nil {
@@ -1311,6 +1357,7 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 	}
 
 	s.stateMu.Lock()
+	prevICCID := strings.TrimRight(strings.TrimSpace(s.iccid), "Ff")
 	if imei != "" {
 		s.imei = imei
 	}
@@ -1336,7 +1383,15 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 	}
 	s.csq = csq
 	s.rssi = rssi
+	nextICCID := strings.TrimRight(strings.TrimSpace(s.iccid), "Ff")
+	switchedHook := s.onProfileSwitched
+	devID := s.deviceID
+	rawNextICCID := s.iccid
 	s.stateMu.Unlock()
+
+	if switchedHook != nil && prevICCID != "" && !strings.EqualFold(prevICCID, nextICCID) {
+		switchedHook(devID, rawNextICCID)
+	}
 	return true
 }
 
@@ -1373,16 +1428,22 @@ func (s *SlotSession) syncEsimProfilesLocked(ctx context.Context) error {
 
 	profiles, err := s.esimClient.ListProfiles(ctx)
 	if err != nil {
+		markProfilesMissing := !simAbsent && errors.Is(err, esim.ErrEUICCNotPresent)
 		s.stateMu.Lock()
-		if s.esimState != model.CapabilitySupported {
+		if markProfilesMissing {
 			s.esimSupported = false
-			if !simAbsent && errors.Is(err, esim.ErrEUICCNotPresent) {
-				s.esimState = model.CapabilityUnsupported
-			} else {
-				s.esimState = model.CapabilityUnknown
-			}
+			s.esimState = model.CapabilityUnsupported
+			s.eid = ""
+			s.esimInfo = esim.EUICCInfo{}
+			s.activeProfileHint = ""
+		} else if s.esimState != model.CapabilitySupported {
+			s.esimSupported = false
+			s.esimState = model.CapabilityUnknown
 		}
 		s.stateMu.Unlock()
+		if markProfilesMissing {
+			_, _ = s.store.ReplaceTerminalEsimProfiles(model.TerminalEsimProfilesRequest{DeviceID: s.deviceID})
+		}
 		s.logWarn("esim profile sync failed: " + err.Error())
 		return err
 	}
@@ -1569,6 +1630,7 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 			if _, _, storeErr := s.store.StoreTerminalSMS(model.TerminalSMSRequest{
 				DeviceID:          s.deviceID,
 				TerminalMessageID: msgID,
+				ICCID:             s.ICCID(),
 				Sender:            decoded.Sender,
 				Body:              decoded.Body,
 				Timestamp:         decoded.Timestamp,
@@ -1735,6 +1797,7 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 		if _, _, storeErr := s.store.StoreTerminalSMS(model.TerminalSMSRequest{
 			DeviceID:          s.deviceID,
 			TerminalMessageID: msgID,
+			ICCID:             s.ICCID(),
 			Sender:            key.Sender,
 			Body:              fullBody,
 			Timestamp:         firstTS,
@@ -2271,9 +2334,10 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 		s.stateMu.RLock()
 		switchedHook := s.onProfileSwitched
 		newICCID := s.iccid
+		devID := s.deviceID
 		s.stateMu.RUnlock()
 		if switchedHook != nil {
-			go switchedHook(s.deviceID, newICCID)
+			switchedHook(devID, newICCID)
 		}
 		return true, "profile enabled and verified"
 
@@ -2291,6 +2355,15 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 		}
 		_ = s.syncEsimProfilesLocked(ctx)
 		s.refreshIdentityLocked(ctx)
+		s.pushHeartbeat()
+		s.stateMu.RLock()
+		switchedHook := s.onProfileSwitched
+		remICCID := s.iccid
+		devID := s.deviceID
+		s.stateMu.RUnlock()
+		if switchedHook != nil {
+			switchedHook(devID, remICCID)
+		}
 		return true, "profile disabled"
 
 	case "esim_delete_profile":
@@ -2302,6 +2375,15 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 			return false, "profile delete failed: " + err.Error()
 		}
 		_ = s.syncEsimProfilesLocked(ctx)
+		s.pushHeartbeat()
+		s.stateMu.RLock()
+		switchedHook := s.onProfileSwitched
+		remICCID := s.iccid
+		devID := s.deviceID
+		s.stateMu.RUnlock()
+		if switchedHook != nil && remICCID == "" {
+			switchedHook(devID, "")
+		}
 		return true, "profile deleted"
 
 	default:

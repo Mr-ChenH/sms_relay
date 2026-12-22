@@ -114,7 +114,7 @@ GitHub Actions 会在每次推送后自动构建并发布 `linux/amd64` 与 `lin
     #   - /dev:/dev
 ```
 
-> 容器入口脚本会自动探测映射串口的宿主机 GID 并赋予运行账户访问权限；数据持久化在 `./data:/data`。
+> 容器默认时区为 `Asia/Shanghai`（可通过环境变量 `TZ` / `SMS_HUB_TIMEZONE` 或 `server/.env` 修改，也可配置 `TZ=localtime` 并挂载宿主机 `/etc/localtime`）；入口脚本会自动同步容器内时区并探测映射串口的宿主机 GID 赋予运行账户访问权限，数据持久化在 `./data:/data`。
 
 3. 启动服务：
 
@@ -268,7 +268,7 @@ arduino-cli upload \
 | `SMS_HUB_SERIAL_GID` | 自动探测 | Docker 容器运行账户额外加入的宿主机串口组 GID |
 | `LPAC_PATH` | 自动探测 | `lpac` / `lpac.exe` 可执行文件路径 |
 | `LPAC_HTTP` | Linux 为 `curl`，Windows 为 `winhttp` | `lpac` HTTP 传输后端 |
-| `SMS_HUB_TIMEZONE` / `TZ` | `Asia/Shanghai` | 通知、统计与保号调度使用的 IANA 时区 |
+| `SMS_HUB_TIMEZONE` / `TZ` | `Asia/Shanghai` | 容器与服务端时区（支持标准 IANA 时区名如 `Asia/Shanghai`、`Pacific/Auckland`、`UTC`，或 `localtime` 跟随宿主机 `/etc/localtime`），用于通知、统计、保号调度及管理台顶栏实时时钟 |
 | `SMS_HUB_MCP_TOKEN` | 空 | 可选初始 MCP Bearer Token（也可在 Web「Hermes 联动」页直接热开启与生成） |
 | `SMS_HUB_MCP_ALLOW_WRITE` | `false` | 可选初始 MCP 写操作权限开关 |
 

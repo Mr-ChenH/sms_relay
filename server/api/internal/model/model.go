@@ -106,6 +106,7 @@ type SMSMessage struct {
 	TerminalMessageID string    `json:"terminalMessageId"`
 	DeviceID          string    `json:"deviceId"`
 	DeviceName        string    `json:"deviceName"`
+	ICCID             string    `json:"iccid,omitempty"`
 	Sender            string    `json:"sender"`
 	Recipient         string    `json:"recipient"`
 	Body              string    `json:"body"`
@@ -374,14 +375,18 @@ type AuditLog struct {
 }
 
 type Dashboard struct {
-	OnlineDevices     int                `json:"onlineDevices"`
-	TotalDevices      int                `json:"totalDevices"`
-	TodaySMS          int                `json:"todaySms"`
-	DeliveryFailures  int                `json:"deliveryFailures"`
-	RunningEsimTasks  int                `json:"runningEsimTasks"`
-	RecentSMS         []SMSMessage       `json:"recentSms"`
-	Alerts            []Alert            `json:"alerts"`
-	EsimSubscriptions []EsimSubscription `json:"esimSubscriptions"`
+	ServerTime             string             `json:"serverTime,omitempty"`
+	Timezone               string             `json:"timezone,omitempty"`
+	UTCOffset              string             `json:"utcOffset,omitempty"`
+	OnlineDevices          int                `json:"onlineDevices"`
+	TotalDevices           int                `json:"totalDevices"`
+	TodaySMS               int                `json:"todaySms"`
+	DeliveryFailures       int                `json:"deliveryFailures"`
+	GlobalDeliveryFailures int                `json:"globalDeliveryFailures"`
+	RunningEsimTasks       int                `json:"runningEsimTasks"`
+	RecentSMS              []SMSMessage       `json:"recentSms"`
+	Alerts                 []Alert            `json:"alerts"`
+	EsimSubscriptions      []EsimSubscription `json:"esimSubscriptions"`
 }
 
 type Alert struct {
@@ -481,6 +486,7 @@ type TerminalHeartbeatRequest struct {
 type TerminalSMSRequest struct {
 	DeviceID          string
 	TerminalMessageID string
+	ICCID             string
 	Sender            string
 	Recipient         string
 	Body              string

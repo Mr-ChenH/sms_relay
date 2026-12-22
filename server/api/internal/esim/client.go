@@ -90,6 +90,35 @@ func isExplicitATUnsupportedResponse(resp string) bool {
 	return hasBareError
 }
 
+// isISDRNotPresentResponse checks whether an AT+CCHO="<ISDR_AID>" failure response
+// definitively indicates the inserted SIM card lacks an eUICC ISD-R applet (e.g. a regular physical SIM).
+func isISDRNotPresentResponse(resp string) bool {
+	if isExplicitATUnsupportedResponse(resp) {
+		return true
+	}
+	for _, rawLine := range strings.Split(strings.ReplaceAll(resp, "\r", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if code, hasCode, text, isCME := parseCMEErrorDetail(line); isCME {
+			if hasCode {
+				// 3GPP TS 27.007 §8.45 / §9.2: 21 = invalid index, 22 = not found / 6A82, 50 = incorrect parameters
+				if code == 21 || code == 22 || code == 50 {
+					return true
+				}
+				continue
+			}
+			if strings.Contains(text, "NOT FOUND") ||
+				strings.Contains(text, "NO SUCH ELEMENT") ||
+				strings.Contains(text, "INCORRECT PARAMETERS") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ModemAT abstracts serialized AT command execution on a single modem slot.
 type ModemAT interface {
 	ExecAT(ctx context.Context, cmd string, timeout time.Duration) (string, error)
@@ -497,7 +526,7 @@ func (c *Client) openChannel(ctx context.Context, aid string) (int, error) {
 	if lastErr != nil {
 		return 0, fmt.Errorf("打开 eUICC 通道超时或通信异常: %w", lastErr)
 	}
-	if aid == ISDRAID && isExplicitATUnsupportedResponse(lastResp) {
+	if aid == ISDRAID && isISDRNotPresentResponse(lastResp) {
 		return 0, fmt.Errorf("%w: %s", ErrEUICCNotPresent, CompactAT(lastResp))
 	}
 	return 0, fmt.Errorf("打开 eUICC 通道失败: %s", CompactAT(lastResp))

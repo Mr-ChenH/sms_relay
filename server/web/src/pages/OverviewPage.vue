@@ -1,26 +1,47 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
+import { serverCalendarDayDiff, syncedNowMs } from '../composables/useServerClock'
 import { useToast } from '../composables/useToast'
-import type { Dashboard, Device, Page } from '../types'
-import { copyText, extractModemModel, extractVerificationCode, formatTime, localizedDeliveryLabel, shortDeviceName, sortDevices, statusClass } from '../utils/ui'
+import type { Dashboard, Device, EsimProfile, Page } from '../types'
+import {
+  activeSimCarrierLabel,
+  activeSimPhone,
+  copyText,
+  extractModemModel,
+  extractVerificationCode,
+  formatTime,
+  localizedDeliveryLabel,
+  shortDeviceName,
+  sortDevices,
+  statusClass
+} from '../utils/ui'
 
 const props = defineProps<{
   dashboard: Dashboard
   devices: Device[]
+  profiles?: EsimProfile[]
+  scopeDeviceId?: string
 }>()
 
 const emit = defineEmits<{
   navigate: [page: Page, deviceId?: string]
   openCompose: [deviceId?: string]
   openSmsDetail: [smsId: string]
+  clearScope: []
 }>()
 
 const { toastSuccess } = useToast()
 const copiedSmsId = ref('')
 
 const sortedDevices = computed(() => sortDevices(props.devices))
+const scopedDevice = computed(() =>
+  props.scopeDeviceId && props.scopeDeviceId !== 'all'
+    ? props.devices.find((d) => d.id === props.scopeDeviceId) ?? null
+    : null
+)
 const onlineDevices = computed(() => sortedDevices.value.filter((d) => d.status === 'online'))
+const visibleSlotDevices = computed(() => (scopedDevice.value ? [scopedDevice.value] : onlineDevices.value))
 
 const recentSmsRows = computed(() =>
   (props.dashboard.recentSms || []).slice(0, 8).map((item) => ({
@@ -31,9 +52,9 @@ const recentSmsRows = computed(() =>
   }))
 )
 
-// Only spotlight truly fresh verification codes (< 30 min old, and not anomalously future-dated) so stale or skewed OTPs never hijack the cockpit
+// Only spotlight truly fresh verification codes (< 30 min old, and not anomalously future-dated) using server-calibrated clock
 const freshOtp = computed(() => {
-  const nowMs = Date.now()
+  const nowMs = syncedNowMs()
   const cutoff = nowMs - 30 * 60_000
   const maxFuture = nowMs + 5 * 60_000
   return recentSmsRows.value.find((row) => {
@@ -49,16 +70,17 @@ const upcomingSubscriptions = computed(() =>
     .sort((a, b) => new Date(a.nextRunAt).getTime() - new Date(b.nextRunAt).getTime())
     .slice(0, 5)
     .map((sub) => {
-      const nextMs = new Date(sub.nextRunAt).getTime()
-      const daysLeft = Number.isNaN(nextMs) ? null : Math.ceil((nextMs - Date.now()) / 86_400_000)
+      const daysLeft = serverCalendarDayDiff(sub.nextRunAt)
       const interval = Math.max(1, sub.intervalDays || 30)
       const pct = daysLeft === null ? 50 : Math.min(100, Math.max(6, Math.round(((interval - Math.max(0, daysLeft)) / interval) * 100)))
       const urgency = daysLeft !== null && daysLeft <= 0 ? 'is-overdue' : (daysLeft !== null && daysLeft <= 7 ? 'is-soon' : '')
       const countdownText = daysLeft === null
         ? formatTime(sub.nextRunAt)
-        : daysLeft <= 0
-          ? '今日到期'
-          : `剩 ${daysLeft} 天`
+        : daysLeft < 0
+          ? `已逾期 ${Math.abs(daysLeft)} 天`
+          : daysLeft === 0
+            ? '今日到期'
+            : `剩 ${daysLeft} 天`
       return { sub, pct, urgency, countdownText }
     })
 )
@@ -130,17 +152,38 @@ async function copyCode(smsId: string, code: string) {
 
 <template>
   <section class="page overview-page">
+    <div v-if="scopedDevice" class="scope-focus-bar">
+      <div class="toolbar" style="min-width: 0">
+        <span :class="['quiet-dot', scopedDevice.status === 'online' ? 'ok' : '']"></span>
+        <span>当前仅显示终端：<b>{{ shortDeviceName(scopedDevice.name, 20) }}</b></span>
+        <span v-if="activeSimCarrierLabel(scopedDevice, profiles)" class="slot-tag">
+          {{ activeSimCarrierLabel(scopedDevice, profiles) }}
+        </span>
+        <span v-if="activeSimPhone(scopedDevice, profiles)" class="muted mono" style="font-size: 12px">
+          {{ activeSimPhone(scopedDevice, profiles) }}
+        </span>
+      </div>
+      <button class="btn small" type="button" @click="emit('clearScope')">查看全部终端 ({{ devices.length }})</button>
+    </div>
+
     <!-- Compact Single-Row Stat Strip (No bloated empty squares) -->
-    <div class="card bento-stat-strip">
-      <button class="bento-stat-cell" type="button" @click="emit('navigate', 'devices')">
-        <div>
+    <div :class="['card bento-stat-strip', { 'top-gap': Boolean(scopedDevice) }]">
+      <button class="bento-stat-cell" type="button" @click="emit('navigate', 'devices', scopedDevice?.id)">
+        <div v-if="scopedDevice">
+          <span class="bento-stat-label">当前终端状态</span>
+          <b class="bento-stat-val" style="font-size: 18px">
+            {{ scopedDevice.status === 'online' ? '在线' : '离线' }}
+            <span v-if="scopedDevice.vowifiStatus === 'registered'" class="bento-stat-sub">· VoWiFi</span>
+          </b>
+        </div>
+        <div v-else>
           <span class="bento-stat-label">在线模组</span>
           <b class="bento-stat-val">
             {{ dashboard.onlineDevices }}
             <span class="bento-stat-sub">/ {{ dashboard.totalDevices }}</span>
           </b>
         </div>
-        <span :class="['quiet-dot', onlineDevices.length > 0 ? 'ok' : '']"></span>
+        <span :class="['quiet-dot', (scopedDevice ? scopedDevice.status === 'online' : onlineDevices.length > 0) ? 'ok' : '']"></span>
       </button>
 
       <button class="bento-stat-cell" type="button" @click="emit('navigate', 'sms')">
@@ -194,24 +237,26 @@ async function copyCode(smsId: string, code: string) {
       <div class="bento-col-main">
         <section class="card">
           <div class="card-head">
-            <b>在线蜂窝插槽 ({{ onlineDevices.length }})</b>
-            <button class="link-btn" type="button" @click="emit('navigate', 'devices')">全部终端 →</button>
+            <b>{{ scopedDevice ? '当前聚焦插槽' : `在线蜂窝插槽 (${onlineDevices.length})` }}</b>
+            <button class="link-btn" type="button" @click="scopedDevice ? emit('clearScope') : emit('navigate', 'devices')">
+              {{ scopedDevice ? '显示全部终端 →' : '全部终端 →' }}
+            </button>
           </div>
 
-          <div v-if="onlineDevices.length > 0" class="modem-compact-list">
-            <div v-for="dev in onlineDevices" :key="dev.id" class="modem-compact-row">
+          <div v-if="visibleSlotDevices.length > 0" class="modem-compact-list">
+            <div v-for="dev in visibleSlotDevices" :key="dev.id" class="modem-compact-row">
               <div class="modem-compact-info">
-                <span class="quiet-dot ok"></span>
+                <span :class="['quiet-dot', dev.status === 'online' ? 'ok' : '']"></span>
                 <span v-if="extractModemModel(dev.hardwareModel)" class="slot-tag mono">{{ extractModemModel(dev.hardwareModel) }}</span>
                 <span class="slot-tag mono">{{ dev.serialPort || 'USB' }}{{ dev.slot ? `#${dev.slot}` : '' }}</span>
                 <span class="modem-compact-title">{{ shortDeviceName(dev.name, 18) }}</span>
-                <span class="modem-compact-meta mono">{{ dev.phoneNumber || '未设号码' }}</span>
-                <span class="modem-compact-meta">{{ dev.operator || '未知运营商' }}</span>
+                <span class="modem-compact-meta mono">{{ activeSimPhone(dev, profiles) || '未设号码' }}</span>
+                <span class="modem-compact-meta">{{ activeSimCarrierLabel(dev, profiles) || '未知运营商' }}</span>
                 <span class="slot-chip mono">
                   <span v-if="signalBars(dev.cellularRssi) > 0" :class="['signal-meter', signalTone(dev.cellularRssi)]" aria-hidden="true">
                     <i v-for="n in 4" :key="n" :class="{ lit: n <= signalBars(dev.cellularRssi) }"></i>
                   </span>
-                  {{ dev.cellularRssi && dev.cellularRssi < 0 ? `${dev.cellularRssi} dBm` : '无信号' }}
+                  {{ dev.status !== 'online' ? '已离线' : (dev.cellularRssi && dev.cellularRssi < 0 ? `${dev.cellularRssi} dBm` : (dev.vowifiStatus === 'registered' ? 'VoWiFi 在线' : '无信号')) }}
                 </span>
               </div>
               <div class="modem-compact-actions">

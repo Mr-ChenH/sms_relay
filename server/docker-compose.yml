@@ -5,7 +5,9 @@ services:
     image: ${SMS_HUB_IMAGE:-ghcr.io/mr-chenh/sms_relay:latest}
     restart: unless-stopped
     environment:
+      # 容器与服务端时区（支持标准 IANA 时区名，如 Asia/Shanghai、Asia/Tokyo、Pacific/Auckland、Europe/London、UTC）
       TZ: "${TZ:-Asia/Shanghai}"
+      SMS_HUB_TIMEZONE: "${SMS_HUB_TIMEZONE:-}"
       SMS_HUB_SERIAL_PORTS: "${SMS_HUB_SERIAL_PORTS:-auto}"
       SMS_HUB_BIND_ADDR: "${SMS_HUB_BIND_ADDR:-127.0.0.1}"
       SMS_HUB_PUBLIC_BASE_URL: "${SMS_HUB_PUBLIC_BASE_URL:-}"
@@ -29,3 +31,5 @@ services:
     #   - /dev:/dev
     volumes:
       - ./data:/data
+      # 可选：若希望直接跟随宿主机时区文件，可设置 TZ=localtime 并取消下方挂载注释：
+      # - /etc/localtime:/etc/localtime:ro

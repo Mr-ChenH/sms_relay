@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { computed, watch } from 'vue'
+import { useServerClock } from '../composables/useServerClock'
 import type { AppriseTarget, Device, EsimProfile, EsimSubscription } from '../types'
 import { profileDisplayPhone, sortDevices, toDeviceSelectOptions } from '../utils/ui'
 import AppIcon from './AppIcon.vue'
 import UiSelect, { type UiSelectOption } from './UiSelect.vue'
+
+const { serverTimezone, serverUtcOffset } = useServerClock()
 
 export interface SubscriptionFormState {
   profileId: string
@@ -96,7 +99,7 @@ watch(
     }
   }
 )
-const deviceSelectOptions = computed(() => toDeviceSelectOptions(props.devices))
+const deviceSelectOptions = computed(() => toDeviceSelectOptions(props.devices, props.profiles))
 const profileSelectOptions = computed<UiSelectOption[]>(() =>
   selectableProfiles.value.length === 0
     ? [{ value: '', label: '该终端无未配置保号的 Profile', disabled: true }]
@@ -196,7 +199,12 @@ const keepaliveDataOptions: UiSelectOption[] = [
             <input v-model.number="form.intervalDays" class="field" type="number" min="1" required />
           </div>
           <div class="form-section">
-            <label>起算时间</label>
+            <label>
+              起算时间
+              <small v-if="serverTimezone || serverUtcOffset" class="muted mono" style="font-weight: 500">
+                ({{ serverTimezone || serverUtcOffset }})
+              </small>
+            </label>
             <input v-model="form.startAt" class="field" type="datetime-local" required />
           </div>
         </div>

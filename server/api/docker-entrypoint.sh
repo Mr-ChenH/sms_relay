@@ -1,6 +1,27 @@
 #!/bin/sh
 set -eu
 
+tz_raw="${SMS_HUB_TIMEZONE:-${TZ:-}}"
+tz_name="${tz_raw#:}"
+case "$tz_name" in
+    localtime|local|/etc/localtime)
+        unset TZ
+        if [ "$(id -u)" -eq 0 ]; then
+            rm -f /etc/timezone 2>/dev/null || true
+        fi
+        ;;
+    ''|/*|*..*) ;;
+    *)
+        if [ -f "/usr/share/zoneinfo/$tz_name" ]; then
+            export TZ="$tz_name"
+            if [ "$(id -u)" -eq 0 ]; then
+                ln -snf "/usr/share/zoneinfo/$tz_name" /etc/localtime 2>/dev/null || true
+                printf '%s\n' "$tz_name" > /etc/timezone 2>/dev/null || true
+            fi
+        fi
+        ;;
+esac
+
 if [ "$(id -u)" -eq 0 ]; then
     db_path="${SMS_HUB_DB_PATH:-/data/smshub.db}"
     db_dir="$(dirname "$db_path")"

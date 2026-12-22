@@ -4,17 +4,19 @@ import AppIcon from '../components/AppIcon.vue'
 import PaginationBar from '../components/PaginationBar.vue'
 import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
 import { useToast } from '../composables/useToast'
-import type { AuditLog, Device, DeviceCommand, TroubleshootingContext } from '../types'
-import { copyText, displayDeviceName, formatDeviceSlotLabel, formatFullTime, sanitizeCsvCell, shortDeviceName, statusClass } from '../utils/ui'
+import type { AuditLog, Device, DeviceCommand, EsimProfile, TroubleshootingContext } from '../types'
+import { auditMatchesDeviceScope, copyText, displayDeviceName, formatDeviceSlotLabel, formatFullTime, sanitizeCsvCell, shortDeviceName, shortSlotTitle, statusClass } from '../utils/ui'
 
 const props = defineProps<{
   audit: AuditLog[]
   commands?: DeviceCommand[]
   devices?: Device[]
+  profiles?: EsimProfile[]
   focusContext?: TroubleshootingContext | null
 }>()
 
 const query = defineModel<string>('query', { required: true })
+const deviceFilter = defineModel<string>('deviceId', { default: 'all' })
 
 const emit = defineEmits<{
   clearContext: []
@@ -24,7 +26,6 @@ const emit = defineEmits<{
 
 const { toastSuccess } = useToast()
 
-const deviceFilter = ref('all')
 const result = ref('all')
 const actionGroup = ref('all')
 const selectedId = ref('')
@@ -38,19 +39,17 @@ function selectAuditRow(row: AuditLog) {
   mobileDetailOpen.value = true
 }
 
-const deviceNames = computed(() =>
-  Array.from(
-    new Set(
-      props.audit
-        .map((row) => (row.deviceName || '').trim())
-        .filter((n) => n && n !== '-' && !/^dev-\d+$/i.test(n))
-    )
-  ).sort((a, b) => a.localeCompare(b, 'zh-CN'))
-)
+const deviceById = computed(() => {
+  const map = new Map<string, Device>()
+  for (const dev of props.devices || []) map.set(dev.id, dev)
+  return map
+})
 
-const activeScopeLabel = computed(() =>
-  deviceFilter.value === 'all' ? '全部终端' : shortDeviceName(deviceFilter.value, 22)
-)
+const activeScopeLabel = computed(() => {
+  if (!deviceFilter.value || deviceFilter.value === 'all') return '全部终端'
+  const dev = deviceById.value.get(deviceFilter.value)
+  return dev ? shortSlotTitle(dev) : shortDeviceName(deviceFilter.value, 22)
+})
 
 const actionGroupOptions: UiSelectOption[] = [
   { value: 'all', label: '全部模块' },
@@ -60,11 +59,6 @@ const actionGroupOptions: UiSelectOption[] = [
   { value: 'device', label: '终端与通信' },
   { value: 'system', label: '系统运维' }
 ]
-
-const deviceFilterOptions = computed<UiSelectOption[]>(() => [
-  { value: 'all', label: '全部终端' },
-  ...deviceNames.value.map((name) => ({ value: name, label: shortDeviceName(name, 20) }))
-])
 
 const resultFilterOptions: UiSelectOption[] = [
   { value: 'all', label: '全部状态' },
@@ -83,19 +77,22 @@ function cleanParameterSummary(raw?: string): string {
   return cleaned || '无附加参数'
 }
 
+const scopedAudit = computed(() =>
+  props.audit.filter((row) => auditMatchesDeviceScope(row, deviceFilter.value, props.devices, props.commands))
+)
+
 // P1: Include commandId & audit id in search so jumping from a diagnostic command locates the exact audit row
 const filteredAudit = computed(() => {
   const keyword = query.value.trim().toLowerCase()
-  return props.audit.filter((row) => {
+  return scopedAudit.value.filter((row) => {
     const matchesQuery =
       !keyword ||
       `${row.id} ${row.commandId || ''} ${row.actor} ${row.deviceName} ${row.action} ${actionLabel(row.action)} ${row.parameterSummary} ${row.result}`
         .toLowerCase()
         .includes(keyword)
-    const matchesDevice = deviceFilter.value === 'all' || row.deviceName === deviceFilter.value
     const matchesResult = result.value === 'all' || resultGroup(row.result) === result.value
     const matchesGroup = actionGroup.value === 'all' || classifyAction(row.action) === actionGroup.value
-    return matchesQuery && matchesDevice && matchesResult && matchesGroup
+    return matchesQuery && matchesResult && matchesGroup
   })
 })
 
@@ -112,8 +109,8 @@ const selectedLinkedCommand = computed<DeviceCommand | null>(() => {
   return props.commands.find((cmd) => cmd.id === selectedAudit.value?.commandId) || null
 })
 const selectedCommandResult = computed(() => selectedLinkedCommand.value?.result || '')
-const pendingCount = computed(() => props.audit.filter((row) => ['pending', 'running', 'claimed'].includes(row.result)).length)
-const failureCount = computed(() => props.audit.filter((row) => ['failed', 'error', 'timed_out'].includes(row.result)).length)
+const pendingCount = computed(() => scopedAudit.value.filter((row) => ['pending', 'running', 'claimed'].includes(row.result)).length)
+const failureCount = computed(() => scopedAudit.value.filter((row) => ['failed', 'error', 'timed_out'].includes(row.result)).length)
 
 watch([query, deviceFilter, result, actionGroup, pageSize], () => {
   page.value = 1
@@ -337,14 +334,14 @@ function exportAudit() {
     <div :class="['card audit-filter-bar', { 'top-gap': Boolean(focusContext) }]">
       <input v-model="query" class="field audit-search" placeholder="搜索命令 ID、动作、终端、参数或结果..." />
       <UiSelect v-model="actionGroup" :options="actionGroupOptions" size="sm" aria-label="按模块筛选审计" />
-      <UiSelect v-model="deviceFilter" :options="deviceFilterOptions" size="sm" :min-menu-width="190" aria-label="按终端筛选审计" />
       <UiSelect v-model="result" :options="resultFilterOptions" size="sm" aria-label="按状态筛选审计" />
       <button v-if="query || deviceFilter !== 'all' || result !== 'all' || actionGroup !== 'all'" class="btn small" type="button" @click="clearFilters">
         重置
       </button>
       <div class="toolbar audit-bar-right">
         <span :class="['status', deviceFilter !== 'all' ? 'info' : 'gray']">{{ activeScopeLabel }}</span>
-        <span class="logs-stat-text">命中 {{ filteredAudit.length }}/{{ audit.length }}</span>
+        <button v-if="deviceFilter !== 'all'" class="link-btn" type="button" @click="deviceFilter = 'all'">看全部</button>
+        <span class="logs-stat-text">命中 {{ filteredAudit.length }}/{{ scopedAudit.length }}</span>
         <span v-if="failureCount > 0" class="status danger">{{ failureCount }} 异常</span>
         <button class="btn small" type="button" :disabled="filteredAudit.length === 0" @click="exportAudit">
           <AppIcon name="download" :size="13" />

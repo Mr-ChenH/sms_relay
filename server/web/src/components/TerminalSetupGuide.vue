@@ -163,7 +163,7 @@ watch(
             v-for="st in b.slotStates"
             :key="st.deviceId"
             class="toolbar"
-            style="gap: 6px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 8px"
+            style="gap: 6px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 8px"
           >
             <span class="mono" style="font-size: 12px">{{ isDirectBridge(b) ? 'USB 直连' : `插槽 ${st.slot}` }}</span>
             <span v-if="b.identityProvisional" class="status warn" title="尚未读到唯一 IMEI 或物理序列号，已暂停复用历史设备记录">

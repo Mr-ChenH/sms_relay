@@ -3,6 +3,9 @@ export type Page = 'overview' | 'devices' | 'dialer' | 'sms' | 'send' | 'routes'
 export interface PublicConfig {
   apiBaseUrl: string
   serialPorts?: string
+  serverTime?: string
+  timezone?: string
+  utcOffset?: string
 }
 
 export interface BridgeSlotStatus {
@@ -95,6 +98,7 @@ export interface SMSMessage {
   id: string
   deviceId: string
   deviceName: string
+  iccid?: string
   sender: string
   recipient: string
   body: string
@@ -130,10 +134,14 @@ export interface TroubleshootingContext {
 }
 
 export interface Dashboard {
+  serverTime?: string
+  timezone?: string
+  utcOffset?: string
   onlineDevices: number
   totalDevices: number
   todaySms: number
   deliveryFailures: number
+  globalDeliveryFailures?: number
   runningEsimTasks: number
   recentSms: SMSMessage[]
   alerts: Array<{ time: string; title: string; message: string }>
@@ -536,6 +544,10 @@ export interface BackupSummary {
 export interface AuthStatus {
   authRequired: boolean
   authenticated: boolean
+  tokenMissing?: boolean
+  serverTime?: string
+  timezone?: string
+  utcOffset?: string
 }
 
 export interface WsEventEnvelope<T = unknown> {

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { getServerDateParts, syncedNowMs, useServerClock } from '../composables/useServerClock'
 import type { EsimSubscription } from '../types'
 import { formatTime } from '../utils/ui'
 
@@ -17,15 +18,25 @@ interface CalendarEventItem {
 }
 
 const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日']
+const { serverTimezone } = useServerClock()
 
-const now = new Date()
-const viewYear = ref(now.getFullYear())
-const viewMonth = ref(now.getMonth()) // 0..11
+const initParts = getServerDateParts(syncedNowMs())
+const viewYear = ref(initParts.yearNum)
+const viewMonth = ref(initParts.monthIndex) // 0..11
+const userNavigatedMonth = ref(false)
 const viewMode = ref<'grid' | 'agenda'>(
   typeof window !== 'undefined' && window.innerWidth < 768 ? 'agenda' : 'grid'
 )
 const selectedEvent = ref<CalendarEventItem | null>(null)
 const selectedDayEvents = ref<{ dateKey: string; events: CalendarEventItem[] } | null>(null)
+
+watch(serverTimezone, () => {
+  if (!userNavigatedMonth.value) {
+    const cur = getServerDateParts(syncedNowMs())
+    viewYear.value = cur.yearNum
+    viewMonth.value = cur.monthIndex
+  }
+})
 
 function toDateKey(date: Date): string {
   const y = date.getFullYear()
@@ -34,7 +45,7 @@ function toDateKey(date: Date): string {
   return `${y}-${m}-${d}`
 }
 
-const todayKey = computed(() => toDateKey(new Date()))
+const todayKey = computed(() => getServerDateParts(syncedNowMs()).dateKey)
 const headingLabel = computed(() => `${viewYear.value} 年 ${String(viewMonth.value + 1).padStart(2, '0')} 月`)
 
 const gridDays = computed(() => {
@@ -76,10 +87,11 @@ const eventsByDate = computed(() => {
   for (const sub of props.subscriptions) {
     if (!sub.enabled) continue
     // Anchor projected occurrences on nextRunAt (matching backend initialSubscriptionRun) rather than past startAt
-    const rawAnchor = new Date(sub.nextRunAt || sub.startAt)
-    if (Number.isNaN(rawAnchor.getTime())) continue
+    const rawAnchorMs = Date.parse(sub.nextRunAt || sub.startAt)
+    if (Number.isNaN(rawAnchorMs)) continue
     const interval = Math.max(1, Math.floor(sub.intervalDays || 30))
-    const cursor = new Date(rawAnchor.getFullYear(), rawAnchor.getMonth(), rawAnchor.getDate())
+    const anchorParts = getServerDateParts(rawAnchorMs)
+    const cursor = new Date(anchorParts.yearNum, anchorParts.monthIndex, anchorParts.dayNum)
 
     if (cursor < rangeStart) {
       const diffDays = Math.floor((rangeStart.getTime() - cursor.getTime()) / 86_400_000)
@@ -124,6 +136,7 @@ const monthAgendaEvents = computed<CalendarEventItem[]>(() => {
 })
 
 function prevMonth() {
+  userNavigatedMonth.value = true
   if (viewMonth.value === 0) {
     viewYear.value -= 1
     viewMonth.value = 11
@@ -133,6 +146,7 @@ function prevMonth() {
 }
 
 function nextMonth() {
+  userNavigatedMonth.value = true
   if (viewMonth.value === 11) {
     viewYear.value += 1
     viewMonth.value = 0
@@ -142,9 +156,10 @@ function nextMonth() {
 }
 
 function goToday() {
-  const cur = new Date()
-  viewYear.value = cur.getFullYear()
-  viewMonth.value = cur.getMonth()
+  userNavigatedMonth.value = false
+  const cur = getServerDateParts(syncedNowMs())
+  viewYear.value = cur.yearNum
+  viewMonth.value = cur.monthIndex
 }
 </script>
 

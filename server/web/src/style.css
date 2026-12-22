@@ -301,6 +301,68 @@ code {
 .nav-badge.is-ok { background: var(--ok-soft); color: var(--ok); }
 .nav-badge.is-warn { background: var(--warn-soft); color: var(--warn); }
 
+.drawer-clock-box {
+  display: none;
+  padding: 12px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-subtle);
+}
+.drawer-clock-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.drawer-clock-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.drawer-clock-offset {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text-secondary);
+}
+.drawer-refresh-btn {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text-secondary);
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+.drawer-refresh-btn:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+.drawer-refresh-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.drawer-clock-time {
+  display: block;
+  font-size: 13px;
+  font-weight: 680;
+  color: var(--text);
+}
+.drawer-clock-tz {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .drawer-device-box { display: none; padding: 12px 14px; border-top: 1px solid var(--line); }
 .drawer-device-box label { display: block; color: var(--muted); font-size: 11.5px; margin-bottom: 6px; }
 .drawer-device-select { font-size: 12.5px; }
@@ -463,13 +525,52 @@ code {
   height: 34px;
 }
 
+.tabular-nums { font-variant-numeric: tabular-nums; }
+
 .topbar-mobile-title { display: none; font-size: 14.5px; font-weight: 700; color: var(--text); white-space: nowrap; }
 .topbar-right { margin-left: auto; display: flex; align-items: center; gap: 7px; flex: 0 0 auto; }
+
+.topbar-clock {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel-subtle);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.topbar-clock:hover {
+  background: var(--panel-hover);
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+.topbar-clock-icon {
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+.topbar-clock-time {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+.topbar-clock-tz {
+  font-size: 11px;
+  color: var(--muted);
+  padding-left: 6px;
+  border-left: 1px solid var(--line);
+}
 .ui-select-trigger.topbar-device-picker {
   position: relative;
   height: 32px;
   min-height: 32px;
-  max-width: 268px;
+  max-width: 300px;
   width: auto;
   display: inline-flex;
   align-items: center;
@@ -481,6 +582,36 @@ code {
   overflow: hidden;
   cursor: pointer;
   transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+}
+.topbar-picker-sim {
+  color: var(--muted);
+  font-weight: 500;
+  margin-left: 3px;
+}
+
+.scope-focus-bar {
+  padding: 9px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.incall-slot-mismatch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: var(--warn-soft);
+  color: var(--text);
+  font-size: 12px;
 }
 .ui-select-trigger.topbar-device-picker:hover:not(:disabled) { border-color: var(--line-strong); background: var(--panel-hover); }
 .ui-select-trigger.topbar-device-picker.is-open { border-color: var(--brand); background: var(--panel); box-shadow: 0 0 0 3px var(--brand-soft); }
@@ -556,6 +687,28 @@ code {
 .inbox-toolbar-card .inbox-device-select { max-width: 210px; flex: 0 1 210px; min-height: 34px; height: 34px; }
 .inbox-toolbar-card .inbox-input-wrap { position: relative; flex: 1 1 220px; min-width: 160px; max-width: 320px; }
 .inbox-toolbar-card .inbox-search-input { padding-left: 33px; min-height: 34px; height: 34px; }
+.inbox-scope-chip {
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--brand-border);
+  background: var(--brand-soft);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.inbox-scope-chip-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.inbox-scope-chip-text b {
+  color: var(--text);
+  font-weight: 680;
+}
 
 .page, .card { min-width: 0; }
 .v2-compact-bar {
@@ -2522,6 +2675,17 @@ td small { display: block; margin-top: 3px; }
 /* ==========================================================================
    Unified 3-Tier Responsive Breakpoints (Desktop / Tablet / Mobile)
    ========================================================================== */
+@media (max-width: 1420px) {
+  .topbar-clock-tz,
+  .topbar-picker-telemetry,
+  .topbar-cmd-kbd {
+    display: none !important;
+  }
+  .ui-select-trigger.topbar-device-picker {
+    max-width: 230px;
+  }
+}
+
 @media (max-width: 1199px) {
   .sms-app-frame { grid-template-columns: minmax(290px, 330px) minmax(0, 1fr); }
   .bento-main-grid,
@@ -2585,7 +2749,7 @@ td small { display: block; margin-top: 3px; }
 }
 
 @media (max-width: 767px) {
-  .drawer-device-box { display: block; }
+  .drawer-clock-box, .drawer-device-box { display: block; }
   .main, .app.is-sidebar-collapsed .main { padding-bottom: calc(58px + env(safe-area-inset-bottom, 0px)); }
   .content.is-fullbleed { height: calc(100vh - var(--topbar-h) - 58px - env(safe-area-inset-bottom, 0px)); }
   .topbar { padding: 0 10px; gap: 6px; }
@@ -2599,8 +2763,10 @@ td small { display: block; margin-top: 3px; }
   .topbar-compose-btn { padding: 0 9px; min-width: 32px; min-height: 32px; }
 
   .content { padding: 12px 12px 24px; }
-  .mobile-subnav-bar .topbar-seg { width: 100%; display: flex; }
+  .mobile-subnav-bar .topbar-seg { width: max-content; min-width: 100%; display: flex; }
   .mobile-subnav-bar .topbar-seg-tab { flex: 1 0 auto; text-align: center; }
+  .bridge-topo-strip, .esim-live-task-grid { grid-template-columns: 1fr; padding-left: 12px; padding-right: 12px; }
+  .calendar-panel-head, .calendar-legend { flex-wrap: wrap; }
   .modem-compact-actions { width: 100%; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .modem-compact-actions .btn { width: 100%; padding: 0 6px; }
 

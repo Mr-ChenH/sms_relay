@@ -1,23 +1,42 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { getServerDateParts, useServerClock } from '../composables/useServerClock'
 import { useTheme } from '../composables/useTheme'
-import type { Device, Page } from '../types'
-import { mobileBottomNavItems, navItems, primaryNavPage, shortDeviceName, sortDevices, toDeviceSelectOptions } from '../utils/ui'
+import type { Device, EsimProfile, Page } from '../types'
+import {
+  activeSimCarrierLabel,
+  activeSimPhone,
+  mobileBottomNavItems,
+  navItems,
+  primaryNavPage,
+  shortDeviceName,
+  sortDevices,
+  toDeviceSelectOptions,
+  type DeviceSelectOptionItem
+} from '../utils/ui'
 import AppIcon from './AppIcon.vue'
 import UiSelect from './UiSelect.vue'
 
 const page = defineModel<Page>('page', { required: true })
 const globalSearch = defineModel<string>('globalSearch', { required: true })
 const selectedDeviceId = defineModel<string>('selectedDeviceId', { required: true })
+const deviceScope = defineModel<string>('deviceScope', { default: 'all' })
 
 const props = defineProps<{
   devices: Device[]
+  profiles?: EsimProfile[]
+  allowAllScope?: boolean
+  showDevicePicker?: boolean
+  locked?: boolean
   refreshing?: boolean
   activeCallCount?: number
   unreadFailureCount?: number
   wsConnected?: boolean
   authRequired?: boolean
   fullBleed?: boolean
+  clockOffsetMs?: number
+  serverTimezone?: string
+  serverUtcOffset?: string
 }>()
 
 const emit = defineEmits<{
@@ -28,27 +47,153 @@ const emit = defineEmits<{
 }>()
 
 const { theme, toggleTheme } = useTheme()
+const {
+  serverClockOffsetMs,
+  serverTimezone: sharedServerTimezone,
+  serverUtcOffset: sharedServerUtcOffset,
+  browserTimezone
+} = useServerClock()
 
 const mobileDrawerOpen = ref(false)
 const sidebarCollapsed = ref(
   typeof window !== 'undefined' && window.localStorage.getItem('smshub.sidebar') === 'collapsed'
 )
+const clockExpanded = ref(
+  typeof window !== 'undefined' && window.localStorage.getItem('smshub.clockExpanded') === '1'
+)
+const nowMs = ref(Date.now())
+let clockTimer: number | null = null
+
+function scheduleNextClockTick() {
+  if (typeof window === 'undefined') return
+  if (clockTimer !== null) {
+    window.clearTimeout(clockTimer)
+    clockTimer = null
+  }
+  nowMs.value = Date.now()
+  const delay = 1000 - (nowMs.value % 1000) + 6
+  clockTimer = window.setTimeout(scheduleNextClockTick, delay)
+}
+
+function onClockVisibilityChange() {
+  if (typeof document !== 'undefined' && !document.hidden) {
+    scheduleNextClockTick()
+  }
+}
+
+function toggleClockExpanded() {
+  clockExpanded.value = !clockExpanded.value
+  if (typeof window !== 'undefined') {
+    window.localStorage.setItem('smshub.clockExpanded', clockExpanded.value ? '1' : '0')
+  }
+}
+
+const liveClock = computed(() => {
+  const effectiveOffset = props.clockOffsetMs ?? serverClockOffsetMs.value
+  const effectiveTz = (props.serverTimezone ?? sharedServerTimezone.value).trim()
+  const effectiveUtc = (props.serverUtcOffset ?? sharedServerUtcOffset.value).trim()
+  const syncedMs = nowMs.value + effectiveOffset
+  const p = getServerDateParts(syncedMs)
+
+  const hms = `${p.hour}:${p.minute}:${p.second}`
+  const compact = `${p.month}-${p.day} ${hms}`
+  const full = `${p.year}-${p.month}-${p.day} ${p.weekday} ${hms}`
+  const tzName = (effectiveTz || browserTimezone || '本地时区').trim()
+  const utcTag = effectiveUtc
+  const tzDisplay = clockExpanded.value && utcTag && tzName !== utcTag ? `${tzName} (${utcTag})` : tzName
+  const tooltip = effectiveTz
+    ? `服务端实时时间：${full} · 时区 ${tzName}${utcTag && tzName !== utcTag ? ` (${utcTag})` : ''}（点击切换完整/精简显示）`
+    : `当前实时时间：${full} · 时区 ${tzName}（点击切换完整/精简显示）`
+
+  return { hms, compact, full, tzName, utcTag, tzDisplay, tooltip }
+})
 const searchDialogRef = ref<HTMLDialogElement | null>(null)
 const searchInputRef = ref<HTMLInputElement | null>(null)
 let previousFocusEl: HTMLElement | null = null
 
 const sortedDevices = computed(() => sortDevices(props.devices))
-const deviceSelectOptions = computed(() => toDeviceSelectOptions(props.devices))
-const activePrimaryPage = computed(() => primaryNavPage(page.value))
 const onlineCount = computed(() => props.devices.filter((d) => d.status === 'online').length)
 const vowifiReadyCount = computed(() => props.devices.filter((d) => d.vowifiStatus === 'registered').length)
-const selectedDevice = computed(() => props.devices.find((d) => d.id === selectedDeviceId.value) ?? null)
+const concreteDeviceOptions = computed(() => toDeviceSelectOptions(props.devices, props.profiles))
+const pickerOptions = computed<DeviceSelectOptionItem[]>(() => {
+  if (!props.allowAllScope || props.devices.length <= 1) {
+    return concreteDeviceOptions.value
+  }
+  return [
+    {
+      value: 'all',
+      label: `全部终端 / SIM 卡 (${props.devices.length})`,
+      sub: `在线 ${onlineCount.value} · 离线 ${Math.max(0, props.devices.length - onlineCount.value)}`,
+      meta: '全局视图',
+      dot: onlineCount.value > 0 ? 'ok' : 'off'
+    },
+    ...concreteDeviceOptions.value
+  ]
+})
+
+const devicePickerVisible = computed(() => props.showDevicePicker !== false && sortedDevices.value.length > 0)
+
+const pickerValue = computed<string>({
+  get: () => {
+    if (props.allowAllScope && props.devices.length > 1) {
+      return deviceScope.value || 'all'
+    }
+    return selectedDeviceId.value
+  },
+  set: (val: string) => {
+    if (val === 'all') {
+      deviceScope.value = 'all'
+      return
+    }
+    selectedDeviceId.value = val
+    if (props.allowAllScope || deviceScope.value !== 'all') {
+      deviceScope.value = val
+    }
+  }
+})
+
+const isAllScopeActive = computed(() => Boolean(props.allowAllScope && props.devices.length > 1 && pickerValue.value === 'all'))
+const activePrimaryPage = computed(() => primaryNavPage(page.value))
+const selectedDevice = computed(() => {
+  if (isAllScopeActive.value) return null
+  const targetId = pickerValue.value && pickerValue.value !== 'all' ? pickerValue.value : selectedDeviceId.value
+  return props.devices.find((d) => d.id === targetId) ?? null
+})
+const selectedDeviceSimTag = computed(() => {
+  const dev = selectedDevice.value
+  if (!dev) return ''
+  const carrier = activeSimCarrierLabel(dev, props.profiles)
+  const devTitle = shortDeviceName(dev.name, 14)
+  if (carrier && !devTitle.toLowerCase().includes(carrier.toLowerCase())) {
+    return carrier.length <= 12 ? carrier : `${carrier.slice(0, 11)}…`
+  }
+  const phone = activeSimPhone(dev, props.profiles)
+  if (phone) {
+    return phone.length <= 12 ? phone : `…${phone.slice(-6)}`
+  }
+  return ''
+})
 const currentNav = computed(() => navItems.find((item) => item.page === activePrimaryPage.value))
 
 watch(page, () => {
   mobileDrawerOpen.value = false
   closeSearchDialog(false)
 })
+
+watch(
+  () => props.locked,
+  (isLocked) => {
+    if (isLocked) {
+      mobileDrawerOpen.value = false
+      closeSearchDialog(false)
+    }
+  }
+)
+
+function triggerDrawerRefresh() {
+  emit('refresh')
+  mobileDrawerOpen.value = false
+}
 
 function toggleSidebarCollapse() {
   sidebarCollapsed.value = !sidebarCollapsed.value
@@ -58,6 +203,7 @@ function toggleSidebarCollapse() {
 }
 
 function openSearchDialog(toggle = false) {
+  if (props.locked) return
   const dlg = searchDialogRef.value
   if (!dlg) return
   if (dlg.open) {
@@ -157,14 +303,26 @@ function navBadge(target: Page): { text: string; tone: 'ok' | 'warn' | 'neutral'
 }
 
 function onGlobalKeyDown(ev: KeyboardEvent) {
+  if (props.locked) return
   if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
     ev.preventDefault()
     openSearchDialog(false)
   }
 }
 
-onMounted(() => window.addEventListener('keydown', onGlobalKeyDown))
-onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeyDown))
+onMounted(() => {
+  window.addEventListener('keydown', onGlobalKeyDown)
+  document.addEventListener('visibilitychange', onClockVisibilityChange)
+  scheduleNextClockTick()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeyDown)
+  document.removeEventListener('visibilitychange', onClockVisibilityChange)
+  if (clockTimer !== null) {
+    window.clearTimeout(clockTimer)
+    clockTimer = null
+  }
+})
 </script>
 
 <template>
@@ -172,7 +330,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeyDown))
     <div v-if="mobileDrawerOpen" class="mobile-nav-backdrop" @click="mobileDrawerOpen = false"></div>
 
     <!-- Clean Linear/Tailscale Sidebar -->
-    <aside :class="['sidebar', { 'is-open': mobileDrawerOpen, 'is-collapsed': sidebarCollapsed }]">
+    <aside
+      :class="['sidebar', { 'is-open': mobileDrawerOpen, 'is-collapsed': sidebarCollapsed }]"
+      :inert="locked || undefined"
+    >
       <div class="brand-row">
         <div
           class="brand"
@@ -239,16 +400,37 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeyDown))
         </button>
       </nav>
 
-      <!-- Mobile-only terminal switcher inside drawer -->
-      <div v-if="sortedDevices.length > 0" class="drawer-device-box">
-        <label>当前操作终端</label>
+      <!-- Mobile-only live server clock & terminal switcher inside drawer -->
+      <div class="drawer-clock-box">
+        <div class="drawer-clock-head">
+          <AppIcon name="clock" :size="13" />
+          <span>实时时间</span>
+          <span class="drawer-clock-actions">
+            <span v-if="liveClock.utcTag" class="drawer-clock-offset mono">{{ liveClock.utcTag }}</span>
+            <button
+              class="drawer-refresh-btn"
+              type="button"
+              :disabled="refreshing"
+              @click="triggerDrawerRefresh"
+            >
+              <AppIcon name="refresh" :size="11" :class="{ 'is-spinning': refreshing }" />
+              <span>{{ refreshing ? '同步中' : '刷新' }}</span>
+            </button>
+          </span>
+        </div>
+        <b class="mono tabular-nums drawer-clock-time">{{ liveClock.full }}</b>
+        <small class="mono drawer-clock-tz">{{ liveClock.tzName }}</small>
+      </div>
+
+      <div v-if="devicePickerVisible" class="drawer-device-box">
+        <label>{{ allowAllScope && sortedDevices.length > 1 ? '当前视图终端 / SIM 范围' : '当前操作终端 / SIM' }}</label>
         <UiSelect
-          v-model="selectedDeviceId"
-          :options="deviceSelectOptions"
+          v-model="pickerValue"
+          :options="pickerOptions"
           size="sm"
           block
-          menu-header="切换默认操作终端"
-          aria-label="切换全局默认操作终端"
+          :menu-header="allowAllScope && sortedDevices.length > 1 ? '切换页面显示范围或指定 SIM 卡' : '切换当前操作 SIM 终端'"
+          aria-label="切换全局终端或 SIM 卡范围"
         />
       </div>
 
@@ -256,14 +438,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeyDown))
         <span :class="['sidebar-dot', onlineCount > 0 ? 'is-online' : 'is-offline']"></span>
         <div class="sidebar-footer-copy">
           <b>{{ onlineCount > 0 ? `${onlineCount} 路模组在线` : '离线待机' }}</b>
-          <small>{{ wsConnected ? '实时同步中' : '轮询同步中' }}</small>
+          <small>
+            {{ wsConnected ? '实时同步' : '轮询同步' }} · <span class="mono tabular-nums">{{ liveClock.hms }}</span>
+          </small>
         </div>
       </div>
     </aside>
 
     <div class="main">
       <!-- Lean Single-Row 52px Header (Integrated Sub-Nav + Live Telemetry Picker) -->
-      <header class="topbar">
+      <header class="topbar" :inert="locked || undefined">
         <button class="icon-btn mobile-menu-btn" type="button" aria-label="打开菜单" @click="mobileDrawerOpen = true">
           <AppIcon name="menu" :size="18" />
         </button>
@@ -278,30 +462,53 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeyDown))
         <b class="topbar-mobile-title">{{ currentNav?.shortLabel || 'SMS Hub' }}</b>
 
         <div class="topbar-right">
+          <button
+            class="topbar-clock hide-xs"
+            type="button"
+            :title="liveClock.tooltip"
+            :aria-label="liveClock.tooltip"
+            @click="toggleClockExpanded"
+          >
+            <AppIcon name="clock" :size="13" class="topbar-clock-icon" />
+            <span class="mono tabular-nums topbar-clock-time">
+              {{ clockExpanded ? liveClock.full : liveClock.compact }}
+            </span>
+            <span v-if="liveClock.tzDisplay" class="mono topbar-clock-tz hide-tablet">
+              {{ liveClock.tzDisplay }}
+            </span>
+          </button>
+
           <UiSelect
-            v-if="sortedDevices.length > 0"
-            v-model="selectedDeviceId"
-            :options="deviceSelectOptions"
+            v-if="devicePickerVisible"
+            v-model="pickerValue"
+            :options="pickerOptions"
             align="right"
-            :min-menu-width="290"
-            menu-header="切换全局默认操作终端"
-            aria-label="切换全局默认操作终端"
+            :min-menu-width="310"
+            :menu-header="allowAllScope && sortedDevices.length > 1 ? '切换显示范围（支持查看全部或聚焦单张 SIM 卡）' : '切换当前操作 SIM 终端'"
+            aria-label="切换全局终端或 SIM 卡"
             trigger-class="topbar-device-picker"
           >
             <template #trigger="{ open: pickerOpen }">
-              <span :class="['picker-status-dot', selectedDevice?.status === 'online' ? 'is-online' : 'is-offline']"></span>
-              <span class="topbar-picker-value">
-                {{ selectedDevice ? shortDeviceName(selectedDevice.name, 14) : '选择终端' }}
-              </span>
-              <span
-                v-if="selectedDevice?.status === 'online' && signalBars(selectedDevice.cellularRssi) > 0"
-                class="topbar-picker-telemetry hide-tablet"
-              >
-                <span :class="['signal-meter', signalTone(selectedDevice.cellularRssi)]" aria-hidden="true">
-                  <i v-for="n in 4" :key="n" :class="{ lit: n <= signalBars(selectedDevice.cellularRssi) }"></i>
+              <template v-if="isAllScopeActive">
+                <span :class="['picker-status-dot', onlineCount > 0 ? 'is-online' : 'is-offline']"></span>
+                <span class="topbar-picker-value">全部终端 ({{ onlineCount }}/{{ sortedDevices.length }})</span>
+              </template>
+              <template v-else>
+                <span :class="['picker-status-dot', selectedDevice?.status === 'online' ? 'is-online' : 'is-offline']"></span>
+                <span class="topbar-picker-value">
+                  {{ selectedDevice ? shortDeviceName(selectedDevice.name, 13) : '选择终端' }}
+                  <span v-if="selectedDeviceSimTag" class="topbar-picker-sim hide-xs">· {{ selectedDeviceSimTag }}</span>
                 </span>
-                <span class="mono">{{ selectedDevice.cellularRssi }}dBm</span>
-              </span>
+                <span
+                  v-if="selectedDevice?.status === 'online' && signalBars(selectedDevice.cellularRssi) > 0"
+                  class="topbar-picker-telemetry hide-tablet"
+                >
+                  <span :class="['signal-meter', signalTone(selectedDevice.cellularRssi)]" aria-hidden="true">
+                    <i v-for="n in 4" :key="n" :class="{ lit: n <= signalBars(selectedDevice.cellularRssi) }"></i>
+                  </span>
+                  <span class="mono">{{ selectedDevice.cellularRssi }}dBm</span>
+                </span>
+              </template>
               <AppIcon name="chevron-down" :size="13" :class="['topbar-picker-chevron', { 'is-open': pickerOpen }]" />
             </template>
           </UiSelect>
@@ -361,7 +568,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeyDown))
       </header>
 
       <!-- Mobile/Tablet Sub-Nav Ribbon (only shown when desktop topbar hides subnav) -->
-      <div v-if="$slots.subnav" class="mobile-subnav-bar">
+      <div v-if="$slots.subnav" class="mobile-subnav-bar" :inert="locked || undefined">
         <slot name="subnav" />
       </div>
 
@@ -395,7 +602,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeyDown))
     </div>
 
     <!-- Mobile Bottom Tab Bar (<768px) -->
-    <nav class="mobile-tabbar" aria-label="底部快捷导航">
+    <nav class="mobile-tabbar" aria-label="底部快捷导航" :inert="locked || undefined">
       <button
         v-for="item in mobileBottomNavItems"
         :key="item.page"

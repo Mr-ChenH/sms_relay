@@ -2,11 +2,13 @@
 import { computed, ref } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import TerminalSetupGuide from '../components/TerminalSetupGuide.vue'
-import type { Device } from '../types'
-import { displayDeviceName, extractModemModel, formatTime, sortDevices, statusClass } from '../utils/ui'
+import type { Device, EsimProfile } from '../types'
+import { activeSimCarrierLabel, activeSimPhone, displayDeviceName, extractModemModel, formatTime, shortDeviceName, sortDevices, statusClass } from '../utils/ui'
 
 const props = defineProps<{
   devices: Device[]
+  profiles?: EsimProfile[]
+  scopeDeviceId?: string
   savingId: string
   deletingId?: string
   refreshTick?: number
@@ -21,6 +23,7 @@ const emit = defineEmits<{
   rename: [device: Device, name: string]
   deleteDevice: [device: Device]
   refresh: []
+  clearScope: []
 }>()
 
 const filter = ref<'all' | 'online' | 'offline'>('all')
@@ -28,17 +31,23 @@ const editingId = ref('')
 const nameDraft = ref('')
 
 const sortedDevices = computed(() => sortDevices(props.devices))
+const scopedDevice = computed(() =>
+  props.scopeDeviceId && props.scopeDeviceId !== 'all'
+    ? sortedDevices.value.find((d) => d.id === props.scopeDeviceId) ?? null
+    : null
+)
 const onlineDevices = computed(() => sortedDevices.value.filter((d) => d.status === 'online'))
 const offlineDevices = computed(() => sortedDevices.value.filter((d) => d.status !== 'online'))
 const onlineCount = computed(() => onlineDevices.value.length)
 const offlineCount = computed(() => offlineDevices.value.length)
 const primaryDevices = computed(() => {
+  if (scopedDevice.value) return [scopedDevice.value]
   if (filter.value === 'online') return onlineDevices.value
   if (filter.value === 'offline') return offlineDevices.value
   return onlineDevices.value.length > 0 ? onlineDevices.value : sortedDevices.value
 })
 const archivedOfflineDevices = computed(() =>
-  filter.value === 'all' && onlineDevices.value.length > 0 ? offlineDevices.value : []
+  !scopedDevice.value && filter.value === 'all' && onlineDevices.value.length > 0 ? offlineDevices.value : []
 )
 
 function startRename(device: Device) {
@@ -78,7 +87,18 @@ function signalTone(rssi?: number): string {
   <section class="page devices-page">
     <TerminalSetupGuide :refresh-tick="refreshTick" @rescan="emit('refresh')" />
 
-    <div class="devices-filter-strip top-gap">
+    <div v-if="scopedDevice" class="scope-focus-bar top-gap">
+      <div class="toolbar" style="min-width: 0">
+        <span :class="['quiet-dot', scopedDevice.status === 'online' ? 'ok' : '']"></span>
+        <span>当前仅显示终端：<b>{{ shortDeviceName(scopedDevice.name, 20) }}</b></span>
+        <span v-if="activeSimCarrierLabel(scopedDevice, profiles)" class="slot-tag">
+          {{ activeSimCarrierLabel(scopedDevice, profiles) }}
+        </span>
+      </div>
+      <button class="btn small" type="button" @click="emit('clearScope')">查看全部终端 ({{ devices.length }})</button>
+    </div>
+
+    <div v-else class="devices-filter-strip top-gap">
       <div class="filter-pills">
         <button :class="['pill-btn', { active: filter === 'all' }]" type="button" @click="filter = 'all'">
           全部记录 ({{ devices.length }})
@@ -144,12 +164,12 @@ function signalTone(rssi?: number): string {
         <dl class="slot-card-grid">
           <div>
             <dt>本机号码</dt>
-            <dd class="mono">{{ device.phoneNumber || '未设置号码' }}</dd>
+            <dd class="mono">{{ activeSimPhone(device, profiles) || '未设置号码' }}</dd>
           </div>
           <div>
             <dt>运营商与信号</dt>
             <dd>
-              {{ device.operator || '未知运营商' }}
+              {{ activeSimCarrierLabel(device, profiles) || '未知运营商' }}
               <span class="muted">
                 ·
                 <span v-if="signalBars(device.cellularRssi) > 0" :class="['signal-meter', signalTone(device.cellularRssi)]" aria-hidden="true">

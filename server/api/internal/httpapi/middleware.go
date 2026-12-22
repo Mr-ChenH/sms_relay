@@ -181,12 +181,16 @@ func (s *Server) isAuthenticated(r *http.Request) bool {
 }
 
 func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
+	serverTime, tzName, utcOffset := model.CurrentClockInfo(time.Now())
 	writeJSON(w, http.StatusOK, model.APIResponse{
 		Success: true,
-		Data: map[string]bool{
+		Data: map[string]any{
 			"authRequired":  s.requireAdminToken,
 			"authenticated": s.isAuthenticated(r),
 			"tokenMissing":  s.requireAdminToken && s.adminToken == "",
+			"serverTime":    serverTime,
+			"timezone":      tzName,
+			"utcOffset":     utcOffset,
 		},
 	})
 }

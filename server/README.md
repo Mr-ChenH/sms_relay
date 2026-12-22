@@ -14,7 +14,7 @@ server/
 
 ## Run With Docker Compose (Linux)
 
-Uncomment `devices:` in `docker-compose.yml` (or `docker-compose.build.yml`) to pass your ESP32-C3 USB CDC device(s) into the container (for example `/dev/ttyACM0:/dev/ttyACM0`). The container entrypoint automatically grants serial device group permissions before dropping privileges to UID `10001`.
+Uncomment `devices:` in `docker-compose.yml` (or `docker-compose.build.yml`) to pass your ESP32-C3 USB CDC device(s) into the container (for example `/dev/ttyACM0:/dev/ttyACM0`). The container defaults to `TZ=Asia/Shanghai` (copy `.env.example` to `.env` or set `TZ` / `SMS_HUB_TIMEZONE` to change IANA timezone, or mount `/etc/localtime:/etc/localtime:ro` with `TZ=localtime`), and the entrypoint automatically syncs `/etc/localtime` and grants serial device group permissions before dropping privileges to UID `10001`.
 
 ```bash
 cd server

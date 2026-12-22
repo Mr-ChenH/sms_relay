@@ -307,14 +307,39 @@ func (s *Store) appendCommandLocked(cmd model.DeviceCommand) {
 }
 
 func (s *Store) Dashboard() model.Dashboard {
+	return s.DashboardForDevice("")
+}
+
+func (s *Store) DashboardForDevice(scopeDeviceID string) model.Dashboard {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	rawScope := strings.TrimSpace(scopeDeviceID)
+	if strings.EqualFold(rawScope, "all") {
+		rawScope = ""
+	}
+	resolvedScopeID := ""
+	scopeUnknown := false
+	if rawScope != "" {
+		if dev, ok := s.findDeviceLocked(rawScope); ok {
+			resolvedScopeID = dev.ID
+		} else {
+			scopeUnknown = true
+		}
+	}
+	matchesScope := func(deviceID string) bool {
+		if scopeUnknown {
+			return false
+		}
+		return resolvedScopeID == "" || deviceID == resolvedScopeID
+	}
 
 	now := time.Now()
 	s.refreshDeviceStatusesLocked(now)
 	online := 0
 	todaySMS := 0
 	deliveryFailures := 0
+	globalDeliveryFailures := 0
 	runningEsimTasks := 0
 	today := now.Format("2006-01-02")
 	for _, d := range s.devices {
@@ -322,24 +347,40 @@ func (s *Store) Dashboard() model.Dashboard {
 			online++
 		}
 	}
+	recentSMS := make([]model.SMSMessage, 0, 8)
 	for _, item := range s.sms {
+		isFailure := item.DeliveryStatus == "failed" || item.DeliveryStatus == "retrying"
+		if isFailure {
+			globalDeliveryFailures++
+		}
+		if !matchesScope(item.DeviceID) {
+			continue
+		}
+		if len(recentSMS) < 8 {
+			recentSMS = append(recentSMS, item)
+		}
 		if item.Timestamp.In(time.Local).Format("2006-01-02") == today {
 			todaySMS++
 		}
-		if item.DeliveryStatus == "failed" || item.DeliveryStatus == "retrying" {
+		if isFailure {
 			deliveryFailures++
 		}
 	}
 	for _, task := range s.esimTasks {
+		if !matchesScope(task.DeviceID) {
+			continue
+		}
 		if task.Status == "running" || task.Status == "pending" {
 			runningEsimTasks++
 		}
 	}
-	recentSMS := append([]model.SMSMessage{}, s.sms[:min(6, len(s.sms))]...)
 	s.populateSMSRecipientsLocked(recentSMS)
 
 	alerts := make([]model.Alert, 0, 6)
 	for _, d := range s.devices {
+		if !matchesScope(d.ID) {
+			continue
+		}
 		if deviceStatusAt(d, now) == "offline" {
 			seen := "从未上线"
 			alertTime := ""
@@ -355,6 +396,9 @@ func (s *Store) Dashboard() model.Dashboard {
 		}
 	}
 	for _, cmd := range s.commands {
+		if !matchesScope(cmd.DeviceID) {
+			continue
+		}
 		if (cmd.Status == "failed" || cmd.Status == "submitted_unconfirmed") && len(alerts) < 6 {
 			devName := cmd.DeviceID
 			if dev, ok := s.findDeviceLocked(cmd.DeviceID); ok {
@@ -372,6 +416,9 @@ func (s *Store) Dashboard() model.Dashboard {
 		}
 	}
 	for _, p := range s.esimProfiles {
+		if !matchesScope(p.DeviceID) {
+			continue
+		}
 		if p.PhoneNumberConflict != "" && len(alerts) < 6 {
 			alertTime := ""
 			if !p.LastSeenAt.IsZero() {
@@ -385,15 +432,27 @@ func (s *Store) Dashboard() model.Dashboard {
 		}
 	}
 
+	scopedSubs := make([]model.EsimSubscription, 0, len(s.esimSubscriptions))
+	for _, sub := range s.esimSubscriptions {
+		if matchesScope(sub.DeviceID) {
+			scopedSubs = append(scopedSubs, sub)
+		}
+	}
+
+	serverTime, tzName, utcOffset := model.CurrentClockInfo(now)
 	return model.Dashboard{
-		OnlineDevices:     online,
-		TotalDevices:      len(s.devices),
-		TodaySMS:          todaySMS,
-		DeliveryFailures:  deliveryFailures,
-		RunningEsimTasks:  runningEsimTasks,
-		RecentSMS:         recentSMS,
-		Alerts:            alerts,
-		EsimSubscriptions: append([]model.EsimSubscription{}, s.esimSubscriptions...),
+		ServerTime:             serverTime,
+		Timezone:               tzName,
+		UTCOffset:              utcOffset,
+		OnlineDevices:          online,
+		TotalDevices:           len(s.devices),
+		TodaySMS:               todaySMS,
+		DeliveryFailures:       deliveryFailures,
+		GlobalDeliveryFailures: globalDeliveryFailures,
+		RunningEsimTasks:       runningEsimTasks,
+		RecentSMS:              recentSMS,
+		Alerts:                 alerts,
+		EsimSubscriptions:      scopedSubs,
 	}
 }
 
@@ -514,12 +573,19 @@ func (s *Store) SMSFilteredWithSender(query, deviceID, category, sender string, 
 
 	q := strings.ToLower(strings.TrimSpace(query))
 	devFilter := strings.TrimSpace(deviceID)
+	if strings.EqualFold(devFilter, "all") {
+		devFilter = ""
+	} else if devFilter != "" {
+		if dev, ok := s.findDeviceLocked(devFilter); ok {
+			devFilter = dev.ID
+		}
+	}
 	catFilter := strings.TrimSpace(category)
 	senderFilter := strings.TrimSpace(sender)
 	if q != "" || devFilter != "" || catFilter != "" || senderFilter != "" {
 		filtered := make([]model.SMSMessage, 0, len(items))
 		for _, item := range items {
-			if devFilter != "" && devFilter != "all" && item.DeviceID != devFilter {
+			if devFilter != "" && item.DeviceID != devFilter {
 				continue
 			}
 			if senderFilter != "" && !strings.EqualFold(strings.TrimSpace(item.Sender), senderFilter) {
@@ -631,12 +697,54 @@ func (s *Store) UpdateSMSDeliveryStatus(id, status, summary string) (model.SMSMe
 	return model.SMSMessage{}, false
 }
 
+func (s *Store) trustedProfilePhoneByICCIDLocked(deviceID, iccid string) string {
+	norm := normalizeICCID(iccid)
+	if norm == "" {
+		return ""
+	}
+	for _, p := range s.esimProfiles {
+		if (deviceID == "" || p.DeviceID == deviceID) && normalizeICCID(p.ICCID) == norm {
+			if manual := strings.TrimSpace(p.PhoneNumber); manual != "" {
+				return manual
+			}
+			if p.PhoneNumberConflict == "" && p.PhoneNumberSource != "stale_modem_cache" {
+				if det := strings.TrimSpace(p.DetectedPhoneNumber); det != "" {
+					return det
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Store) deviceHasEsimProfilesLocked(deviceID string) bool {
+	for _, p := range s.esimProfiles {
+		if p.DeviceID == deviceID {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) populateSMSRecipientsLocked(items []model.SMSMessage) {
 	for i := range items {
 		if items[i].Recipient != "" {
 			continue
 		}
-		if device, ok := s.findDeviceLocked(items[i].DeviceID); ok {
+		msgICCID := normalizeICCID(items[i].ICCID)
+		if msgICCID != "" {
+			if byProfile := s.trustedProfilePhoneByICCIDLocked(items[i].DeviceID, msgICCID); byProfile != "" {
+				items[i].Recipient = byProfile
+				continue
+			}
+			if device, ok := s.findDeviceLocked(items[i].DeviceID); ok && normalizeICCID(device.ICCID) == msgICCID {
+				items[i].Recipient = device.PhoneNumber
+			}
+			continue
+		}
+		// Legacy SMS without recorded ICCID: only backfill from device.PhoneNumber on non-eSIM single-card slots
+		// so switching eSIM profiles never retroactively stamps a new profile's number onto older messages.
+		if device, ok := s.findDeviceLocked(items[i].DeviceID); ok && !s.deviceHasEsimProfilesLocked(device.ID) {
 			items[i].Recipient = device.PhoneNumber
 		}
 	}
@@ -1173,14 +1281,30 @@ func (s *Store) UpdateEsimProfile(id string, req model.UpdateEsimProfileRequest)
 		profile.Country = strings.TrimSpace(req.Country)
 		profile.PhoneNumber = strings.TrimSpace(req.PhoneNumber)
 		profile.SMSC = cleanedSMSC
-		profile.PhoneNumberSource = "manual"
+		if profile.PhoneNumber != "" {
+			profile.PhoneNumberSource = "manual"
+			profile.PhoneNumberConflict = ""
+		} else if profile.PhoneNumberSource == "manual" {
+			profile.PhoneNumberSource = ""
+		}
 		if device, found := s.findDeviceLocked(profile.DeviceID); found {
-			s.updateDetectedProfilePhoneLocked(device, profile.DetectedPhoneNumber)
-			s.applyProfilePhoneNumberLocked(&device)
-			s.upsertDeviceLocked(device)
-			s.dbUpsertDeviceLocked(device)
+			// Only update the live device record when editing the currently active SIM/eSIM profile on that slot;
+			// editing an inactive profile must never touch or corrupt the active profile's detected phone or device fields.
+			if normalizeICCID(profile.ICCID) != "" && normalizeICCID(profile.ICCID) == normalizeICCID(device.ICCID) {
+				devChanged := s.applyProfilePhoneNumberLocked(&device)
+				if cleanedSMSC != "" && device.SMSC != cleanedSMSC {
+					device.SMSC = cleanedSMSC
+					devChanged = true
+				}
+				if devChanged {
+					s.upsertDeviceLocked(device)
+					s.dbUpsertDeviceLocked(device)
+					s.emitEventLocked("device.updated", device)
+				}
+			}
 		}
 		s.dbUpsertEsimProfileLocked(*profile)
+		s.emitEventLocked("esim.profiles_updated", map[string]string{"deviceId": profile.DeviceID, "profileId": profile.ID})
 		for j := range s.esimSubscriptions {
 			if s.esimSubscriptions[j].ProfileID == profile.ID {
 				s.esimSubscriptions[j].Country = profile.Country
@@ -1777,6 +1901,29 @@ func (s *Store) StartKeepaliveRun(sub model.EsimSubscription) (model.EsimKeepali
 	return run, nil
 }
 
+func (s *Store) HasActiveKeepaliveRun(deviceID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	targetID := strings.TrimSpace(deviceID)
+	if dev, ok := s.findDeviceLocked(targetID); ok {
+		targetID = dev.ID
+	}
+	now := time.Now()
+	for _, run := range s.keepaliveRuns {
+		if run.DeviceID != targetID {
+			continue
+		}
+		if run.Stage == "completed" || run.Stage == "failed" {
+			continue
+		}
+		if !run.CreatedAt.IsZero() && now.Sub(run.CreatedAt) > keepaliveOverallTimeout {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func (s *Store) AdvanceKeepaliveRuns() []model.EsimKeepaliveRun {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2022,10 +2169,10 @@ func initialSubscriptionRun(start time.Time, intervalDays int, now time.Time) ti
 }
 
 func nextSubscriptionRun(current time.Time, intervalDays int, now time.Time) time.Time {
-	interval := time.Duration(clampPositive(intervalDays, 30)) * 24 * time.Hour
-	next := current.Add(interval)
+	days := clampPositive(intervalDays, 30)
+	next := current.In(time.Local).AddDate(0, 0, days)
 	for !next.After(now) {
-		next = next.Add(interval)
+		next = next.AddDate(0, 0, days)
 	}
 	return next
 }
@@ -2443,21 +2590,34 @@ func (s *Store) Heartbeat(req model.TerminalHeartbeatRequest) (model.Device, err
 			device.PhoneNumber = firstNonEmpty(strings.TrimSpace(req.PhoneNumber), device.PhoneNumber)
 		}
 	}
-	device.EID = firstNonEmpty(req.EID, device.EID)
-	device.EsimProfileVersion = firstNonEmpty(req.EsimProfileVersion, device.EsimProfileVersion)
-	device.EsimSVN = firstNonEmpty(req.EsimSVN, device.EsimSVN)
-	device.EsimFirmwareVersion = firstNonEmpty(req.EsimFirmwareVersion, device.EsimFirmwareVersion)
-	device.EsimGlobalPlatformVersion = firstNonEmpty(req.EsimGlobalPlatformVersion, device.EsimGlobalPlatformVersion)
-	device.EsimCategory = firstNonEmpty(req.EsimCategory, device.EsimCategory)
-	device.EsimSASAccreditationNumber = firstNonEmpty(req.EsimSASAccreditationNumber, device.EsimSASAccreditationNumber)
-	if req.EsimInstalledApplications > 0 {
-		device.EsimInstalledApplications = req.EsimInstalledApplications
-	}
-	if req.EsimFreeNVMemory > 0 {
-		device.EsimFreeNVMemory = req.EsimFreeNVMemory
-	}
-	if req.EsimFreeVolatileMemory > 0 {
-		device.EsimFreeVolatileMemory = req.EsimFreeVolatileMemory
+	if req.Capabilities != nil && req.Capabilities.ESIMState == model.CapabilityUnsupported && strings.TrimSpace(req.EID) == "" {
+		device.EID = ""
+		device.EsimProfileVersion = ""
+		device.EsimSVN = ""
+		device.EsimFirmwareVersion = ""
+		device.EsimGlobalPlatformVersion = ""
+		device.EsimCategory = ""
+		device.EsimSASAccreditationNumber = ""
+		device.EsimInstalledApplications = 0
+		device.EsimFreeNVMemory = 0
+		device.EsimFreeVolatileMemory = 0
+	} else {
+		device.EID = firstNonEmpty(req.EID, device.EID)
+		device.EsimProfileVersion = firstNonEmpty(req.EsimProfileVersion, device.EsimProfileVersion)
+		device.EsimSVN = firstNonEmpty(req.EsimSVN, device.EsimSVN)
+		device.EsimFirmwareVersion = firstNonEmpty(req.EsimFirmwareVersion, device.EsimFirmwareVersion)
+		device.EsimGlobalPlatformVersion = firstNonEmpty(req.EsimGlobalPlatformVersion, device.EsimGlobalPlatformVersion)
+		device.EsimCategory = firstNonEmpty(req.EsimCategory, device.EsimCategory)
+		device.EsimSASAccreditationNumber = firstNonEmpty(req.EsimSASAccreditationNumber, device.EsimSASAccreditationNumber)
+		if req.EsimInstalledApplications > 0 {
+			device.EsimInstalledApplications = req.EsimInstalledApplications
+		}
+		if req.EsimFreeNVMemory > 0 {
+			device.EsimFreeNVMemory = req.EsimFreeNVMemory
+		}
+		if req.EsimFreeVolatileMemory > 0 {
+			device.EsimFreeVolatileMemory = req.EsimFreeVolatileMemory
+		}
 	}
 	device.CellularRSSI = req.CellularRSSI
 	device.CellularCSQ = req.CellularCSQ
@@ -2471,12 +2631,22 @@ func (s *Store) Heartbeat(req model.TerminalHeartbeatRequest) (model.Device, err
 		s.appendDeviceStatusLogLocked(device, "online", now)
 	}
 	profileStateChanged := s.updateEnabledProfileLocked(device)
+	if req.ClearSIMIdentity {
+		for idx := range s.esimProfiles {
+			p := &s.esimProfiles[idx]
+			if p.DeviceID == device.ID && p.Available && p.State == "enabled" {
+				p.State = "disabled"
+				profileStateChanged = true
+			}
+		}
+	}
 	if profilePhoneChanged || profileStateChanged {
 		for _, p := range s.esimProfiles {
 			if p.DeviceID == device.ID {
 				s.dbUpsertEsimProfileLocked(p)
 			}
 		}
+		s.emitEventLocked("esim.profiles_updated", map[string]string{"deviceId": device.ID})
 	}
 	reconciled := s.reconcileProfileCommandsLocked(device, now)
 	retried := s.retryStaleCommandsLocked(device, now)
@@ -2588,14 +2758,21 @@ func (s *Store) StoreTerminalSMS(req model.TerminalSMSRequest) (model.SMSMessage
 	}
 	now := time.Now()
 	timestamp, _ := pdu.NormalizeSCTSTimestamp(req.Timestamp, now, time.Local)
+	iccid := firstNonEmpty(strings.TrimSpace(req.ICCID), strings.TrimSpace(device.ICCID))
+	recipient := firstNonEmpty(
+		strings.TrimSpace(req.Recipient),
+		s.trustedProfilePhoneByICCIDLocked(device.ID, iccid),
+		device.PhoneNumber,
+	)
 	candidateNextID := s.nextID + 1
 	message := model.SMSMessage{
 		ID:                fmt.Sprintf("sms-%d", candidateNextID),
 		TerminalMessageID: req.TerminalMessageID,
 		DeviceID:          device.ID,
 		DeviceName:        device.Name,
+		ICCID:             iccid,
 		Sender:            req.Sender,
-		Recipient:         firstNonEmpty(strings.TrimSpace(req.Recipient), device.PhoneNumber),
+		Recipient:         recipient,
 		Body:              req.Body,
 		Timestamp:         timestamp,
 		Tag:               classifySMS(req.Sender, req.Body),

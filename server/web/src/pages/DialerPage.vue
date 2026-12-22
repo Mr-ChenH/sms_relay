@@ -8,12 +8,13 @@ import type {
   CallTranslationConfig,
   CallTranslationTestResult,
   Device,
+  EsimProfile,
   USSDResponse,
   VoWiFiConfig,
   VoWiFiStateSnapshot
 } from '../types'
 import type { AudioBridgeStatus } from '../utils/callAudio'
-import { copyText, formatTime, shortDeviceName, statusClass } from '../utils/ui'
+import { activeSimCarrierLabel, activeSimPhone, copyText, formatTime, shortDeviceName, statusClass } from '../utils/ui'
 
 const selectedDeviceId = defineModel<string>('selectedDeviceId', { required: true })
 const dialNumber = defineModel<string>('dialNumber', { required: true })
@@ -51,6 +52,7 @@ const targetLanguageOptions: UiSelectOption[] = [
 
 const props = defineProps<{
   devices: Device[]
+  profiles?: EsimProfile[]
   vowifiConfigs: VoWiFiConfig[]
   vowifiStates: VoWiFiStateSnapshot[]
   calls: CallRecord[]
@@ -160,6 +162,10 @@ watch(
 const liveConsoleCall = computed<CallRecord | null>(() => {
   if (props.activeCall && props.activeCall.channel === 'vowifi') {
     return props.activeCall
+  }
+  const curId = currentDevice.value?.id
+  if (curId) {
+    return props.calls.find((c) => c.deviceId === curId && (c.transcript?.length || 0) > 0) ?? null
   }
   return props.calls.find((c) => (c.transcript?.length || 0) > 0) ?? null
 })
@@ -633,7 +639,10 @@ function submitUssd() {
         <div class="toolbar">
           <span :class="['quiet-dot', currentDevice.status === 'online' ? 'ok' : '']"></span>
           <b>{{ shortDeviceName(currentDevice.name, 18) }}</b>
-          <span class="muted mono" style="font-size: 12px">{{ currentDevice.phoneNumber || currentDevice.operator || '' }}</span>
+          <span v-if="activeSimCarrierLabel(currentDevice, profiles)" class="slot-tag">
+            {{ activeSimCarrierLabel(currentDevice, profiles) }}
+          </span>
+          <span class="muted mono" style="font-size: 12px">{{ activeSimPhone(currentDevice, profiles) || '' }}</span>
           <span :class="['status', statusClass(currentState?.status || 'idle')]">
             VoWiFi · {{ vowifiStatusLabel(currentState?.status) }}
           </span>
@@ -697,7 +706,7 @@ function submitUssd() {
           翻译设置
         </button>
         <button :class="['subnav-tab', { active: mobileView === 'history' }]" type="button" @click="selectMobileTab('history')">
-          记录 ({{ calls.length }})
+          记录 ({{ filteredCalls.length }})
         </button>
       </div>
 
@@ -723,6 +732,11 @@ function submitUssd() {
                   <span class="status warn">{{ activeCall.direction === 'incoming' ? '↙ 来电' : '↗ 呼出' }}</span>
                 </div>
                 <b class="mono incall-timer">{{ callStateLabel(activeCall) }}</b>
+              </div>
+
+              <div v-if="activeCall.deviceId && currentDevice && activeCall.deviceId !== currentDevice.id" class="incall-slot-mismatch">
+                <span>当前通话位于：<b>{{ shortDeviceName(activeCall.deviceName, 16) }}</b></span>
+                <button class="link-btn" type="button" @click="selectedDeviceId = activeCall.deviceId">切回通话卡</button>
               </div>
 
               <div class="incall-number-row">
@@ -878,7 +892,7 @@ function submitUssd() {
                 实时字幕{{ liveConsoleCall?.transcript?.length ? ` (${liveConsoleCall.transcript.length})` : '' }}
               </button>
               <button :class="['subnav-pill', { active: rightTab === 'history' }]" type="button" @click="rightTab = 'history'">
-                通话记录 ({{ calls.length }})
+                通话记录 ({{ filteredCalls.length }})
               </button>
               <button :class="['subnav-pill', { active: rightTab === 'vowifi' }]" type="button" @click="rightTab = 'vowifi'">
                 Wi-Fi Calling

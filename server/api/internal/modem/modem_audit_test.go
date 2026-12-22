@@ -616,3 +616,83 @@ func TestSendSMSDoesNotFallbackSMSCAfterPartialSegmentSuccess(t *testing.T) {
 		t.Fatalf("expected exactly 2 CMGS attempts (no backup SMSC re-send from part 1), got %d (cscaWrites=%v)", cmgsAttempts, cscaWrites)
 	}
 }
+
+func TestSwapRemovableEuiccToPhysicalSIMAcceptsNewICCIDAndClearsEsimSupport(t *testing.T) {
+	st := &stubStoreBackend{}
+	var mu sync.Mutex
+	isEuiccInserted := true
+	activeICCID := "8944110000000000001"
+	var switchedEvents []string
+
+	sess, cleanup := startTestBridgeSession(t, st, func(cmd string, _ bool, _ string) (string, bool) {
+		mu.Lock()
+		euicc := isEuiccInserted
+		iccid := activeICCID
+		mu.Unlock()
+
+		switch {
+		case cmd == "AT+CPIN?":
+			return "\r\n+CPIN: READY\r\nOK\r\n", false
+		case cmd == "AT+ICCID" || cmd == "AT+CCID" || cmd == "AT+QCCID" || cmd == "AT+MCCID":
+			return fmt.Sprintf("\r\n+ICCID: %s\r\nOK\r\n", iccid), false
+		case strings.HasPrefix(cmd, "AT+CCHO="):
+			if cmd == "AT+CCHO=?" {
+				return "\r\nOK\r\n", false
+			}
+			if euicc {
+				return "\r\n+CCHO: 1\r\nOK\r\n", false
+			}
+			// Regular physical SIM does not have an ISD-R applet -> 3GPP TS 27.007 +CME ERROR: 22 (not found)
+			return "\r\n+CME ERROR: 22\r\n", false
+		case strings.HasPrefix(cmd, "AT+CCHC="):
+			return "\r\nOK\r\n", false
+		default:
+			return "\r\nOK\r\n", false
+		}
+	})
+	defer cleanup()
+
+	sess.onProfileSwitched = func(_ string, newICCID string) {
+		mu.Lock()
+		switchedEvents = append(switchedEvents, newICCID)
+		mu.Unlock()
+	}
+
+	// Simulate initial removable eUICC ("小白卡") active with Profile 1.
+	sess.stateMu.Lock()
+	sess.esimSupported = true
+	sess.esimState = model.CapabilitySupported
+	sess.eid = "89086030000000000000000000000001"
+	sess.iccid = "8944110000000000001"
+	sess.stateMu.Unlock()
+
+	// User swaps out removable eUICC for a regular physical SIM card.
+	mu.Lock()
+	isEuiccInserted = false
+	activeICCID = "8986009999999999999"
+	mu.Unlock()
+
+	if !sess.refreshIdentityLocked(context.Background()) {
+		t.Fatalf("refreshIdentityLocked returned false")
+	}
+
+	sess.stateMu.RLock()
+	stillEsim := sess.esimSupported
+	eidAfter := sess.eid
+	sess.stateMu.RUnlock()
+	if stillEsim {
+		t.Fatalf("expected esimSupported to downgrade to false after swapping removable eUICC for physical SIM")
+	}
+	if eidAfter != "" {
+		t.Fatalf("expected eUICC EID cleared after swapping for physical SIM, got eid=%q", eidAfter)
+	}
+	if got := sess.ICCID(); got != "8986009999999999999" {
+		t.Fatalf("expected physical SIM ICCID to be accepted, got %q", got)
+	}
+	mu.Lock()
+	evCopy := append([]string(nil), switchedEvents...)
+	mu.Unlock()
+	if len(evCopy) == 0 || evCopy[len(evCopy)-1] != "8986009999999999999" {
+		t.Fatalf("expected synchronous onProfileSwitched notification for physical SIM ICCID, got %v", evCopy)
+	}
+}

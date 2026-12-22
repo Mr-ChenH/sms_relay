@@ -41,6 +41,7 @@ type StoreBackend interface {
 	DeleteCallRecord(id string) error
 	CallTranslationConfig() model.CallTranslationConfig
 	EmitTransientEvent(eventType string, payload interface{})
+	HasActiveKeepaliveRun(deviceID string) bool
 	StoreTerminalSMS(req model.TerminalSMSRequest) (model.SMSMessage, bool, error)
 	StoreTerminalLogs(req model.TerminalLogRequest) error
 }
@@ -57,6 +58,7 @@ type deviceRunner struct {
 	connectMu   sync.Mutex
 	deviceRecID string
 	terminalID  string
+	authICCID   string
 	cfg         model.VoWiFiConfig
 	state       model.VoWiFiStateSnapshot
 	client      *ims.Client
@@ -153,6 +155,7 @@ func (m *Manager) emitState(snap model.VoWiFiStateSnapshot) {
 }
 
 func NewManager(store StoreBackend, modems ModemProvider) *Manager {
+	log.Printf("vowifi engine initialized (pure-Go IKEv2/IPSec + SIP/RTP AMR-WB/AMR/PCMU)")
 	m := &Manager{
 		store:       store,
 		modems:      modems,
@@ -193,14 +196,55 @@ func (m *Manager) Start(ctx context.Context) {
 	}()
 }
 
+func normalizeVoWiFiICCID(raw string) string {
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "Ff"))
+}
+
 func (m *Manager) reconcileEnabledConfigs() {
 	now := time.Now()
+
+	// Tear down any active host-network IPSec/SIP tunnel whose underlying physical modem/SIM went offline,
+	// was ejected, or switched to a different ICCID.
+	m.mu.RLock()
+	activeRunners := make([]*deviceRunner, 0, len(m.runners))
+	for _, r := range m.runners {
+		activeRunners = append(activeRunners, r)
+	}
+	m.mu.RUnlock()
+	for _, r := range activeRunners {
+		r.mu.Lock()
+		isLive := r.running || r.state.Active || r.client != nil
+		devRecID := r.deviceRecID
+		authICCID := normalizeVoWiFiICCID(r.authICCID)
+		r.mu.Unlock()
+		if !isLive {
+			continue
+		}
+		dev, ok := m.store.FindDevice(devRecID)
+		if !ok || dev.Status != "online" {
+			m.stopRunner(r, "offline", "")
+			continue
+		}
+		curICCID := normalizeVoWiFiICCID(dev.ICCID)
+		if curICCID == "" {
+			m.stopRunner(r, "idle", "当前插槽无已启用的 SIM / eSIM")
+			continue
+		}
+		if authICCID != "" && curICCID != authICCID {
+			m.stopRunner(r, "idle", "SIM / eSIM ICCID 已变更，旧隧道已释放")
+			continue
+		}
+	}
+
 	for _, cfg := range m.store.VoWiFiConfigs() {
 		if !cfg.Enabled {
 			continue
 		}
 		dev, ok := m.store.FindDevice(cfg.DeviceID)
-		if !ok || dev.Status != "online" {
+		if !ok || dev.Status != "online" || normalizeVoWiFiICCID(dev.ICCID) == "" {
+			continue
+		}
+		if m.store.HasActiveKeepaliveRun(dev.ID) {
 			continue
 		}
 		if m.modems == nil {
@@ -405,6 +449,11 @@ func (m *Manager) connectInternal(_ context.Context, deviceID string, resetBacko
 	// Stop any stale client and SIM logical channel first
 	m.stopRunner(r, "connecting", "")
 
+	simICCID := firstNonEmpty(session.ICCID(), dev.ICCID)
+	if normalizeVoWiFiICCID(simICCID) == "" {
+		return model.VoWiFiStateSnapshot{}, errors.New("当前插槽未检测到已启用的 SIM / eSIM Profile，无法连接 Wi-Fi Calling")
+	}
+
 	imei := resolveDeviceIMEI(cfg.IMEI, session.IMEI(), dev.IMEI, dev.DeviceID)
 	simTx := session.NewSIMAPDUTransmitter()
 	simReader, err := usim.NewReader(simTx)
@@ -436,6 +485,8 @@ func (m *Manager) connectInternal(_ context.Context, deviceID string, resetBacko
 	r.simTx = simTx
 	r.cancelFn = cancel
 	r.running = true
+	r.authICCID = simICCID
+	r.state.ICCID = simICCID
 	r.state.Enabled = true
 	r.state.Status = "connecting"
 	r.state.IMEI = imei
@@ -489,6 +540,7 @@ func (m *Manager) stopRunner(r *deviceRunner, status, errMsg string) model.VoWiF
 	r.simTx = nil
 	r.cancelFn = nil
 	r.ussdSession = nil
+	r.authICCID = ""
 	r.running = false
 	if status == "idle" || status == "closed" {
 		r.failCount = 0
@@ -612,7 +664,7 @@ func (m *Manager) runDeviceClient(ctx context.Context, r *deviceRunner, dev mode
 				if !ok {
 					return
 				}
-				m.handleIncomingIMSSMS(dev, inSMS)
+				m.handleIncomingIMSSMS(r, dev, inSMS)
 			case inCall, ok := <-voiceEv.Incoming:
 				if !ok {
 					return
@@ -756,7 +808,7 @@ func (m *Manager) refreshProgressInfo(r *deviceRunner, dev model.Device, client 
 	m.emitState(snap)
 }
 
-func (m *Manager) handleIncomingIMSSMS(dev model.Device, msg ims.SMS) {
+func (m *Manager) handleIncomingIMSSMS(r *deviceRunner, dev model.Device, msg ims.SMS) {
 	ts := msg.ReceivedAt
 	if ts.IsZero() {
 		ts = time.Now()
@@ -764,9 +816,22 @@ func (m *Manager) handleIncomingIMSSMS(dev model.Device, msg ims.SMS) {
 	sum := sha1.Sum([]byte(fmt.Sprintf("%s|%s|%s|%d", msg.CallID, msg.From, msg.Text, ts.UnixNano())))
 	msgID := fmt.Sprintf("%s-vowifi-%s", dev.DeviceID, hex.EncodeToString(sum[:6]))
 	sender := firstNonEmpty(msg.From, msg.FromURI, "未知号码")
+	var authICCID string
+	if r != nil {
+		r.mu.Lock()
+		authICCID = r.authICCID
+		r.mu.Unlock()
+	}
+	curICCID := firstNonEmpty(authICCID, dev.ICCID)
+	if curICCID == "" {
+		if latestDev, ok := m.store.FindDevice(dev.ID); ok && latestDev.ICCID != "" {
+			curICCID = latestDev.ICCID
+		}
+	}
 	_, _, err := m.store.StoreTerminalSMS(model.TerminalSMSRequest{
 		DeviceID:          dev.DeviceID,
 		TerminalMessageID: msgID,
+		ICCID:             curICCID,
 		Sender:            sender,
 		Recipient:         msg.To,
 		Body:              msg.Text,
@@ -996,14 +1061,36 @@ func (m *Manager) handleProfileSwitched(terminalDeviceID, newICCID string) {
 		return
 	}
 	cfg, hasCfg := m.store.FindVoWiFiConfig(dev.ID)
-	if !hasCfg || !cfg.Enabled {
+	// Always tear down any active VoWiFi tunnel bound to the previous SIM/eSIM synchronously BEFORE returning
+	// so subsequent outbound SMS / keepalive runs never transmit over the old profile's IPSec/SIP tunnel.
+	m.mu.RLock()
+	existingRunner := m.runners[dev.ID]
+	m.mu.RUnlock()
+	if existingRunner != nil {
+		m.stopRunner(existingRunner, "idle", "")
+	}
+	if !hasCfg || !cfg.Enabled || normalizeVoWiFiICCID(newICCID) == "" {
 		return
 	}
-	m.logDevice(dev.DeviceID, "info", fmt.Sprintf("检测到 eSIM 切换至 %s，自动重连 Wi-Fi Calling", newICCID))
-	_, _ = m.Connect(m.root, dev.ID)
+	if m.store.HasActiveKeepaliveRun(dev.ID) {
+		m.logDevice(dev.DeviceID, "info", fmt.Sprintf("保活任务临时切卡至 %s，暂停自动重连 Wi-Fi Calling 待保活完成后恢复", newICCID))
+		return
+	}
+	m.logDevice(dev.DeviceID, "info", fmt.Sprintf("检测到 SIM/eSIM 切换至 %s，自动重连 Wi-Fi Calling", newICCID))
+	go func(devID string) {
+		_, _ = m.Connect(m.root, devID)
+	}(dev.ID)
 }
 
 func (m *Manager) registeredClientForDevice(devRecID string) *ims.Client {
+	dev, ok := m.store.FindDevice(devRecID)
+	if !ok || dev.Status != "online" {
+		return nil
+	}
+	curICCID := normalizeVoWiFiICCID(dev.ICCID)
+	if curICCID == "" {
+		return nil
+	}
 	m.mu.RLock()
 	r := m.runners[devRecID]
 	m.mu.RUnlock()
@@ -1012,6 +1099,10 @@ func (m *Manager) registeredClientForDevice(devRecID string) *ims.Client {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	authICCID := normalizeVoWiFiICCID(r.authICCID)
+	if authICCID == "" || authICCID != curICCID {
+		return nil
+	}
 	if r.client != nil && r.state.Active {
 		return r.client
 	}
@@ -2174,5 +2265,4 @@ func maskMiddle(s string) string {
 func init() {
 	// Ensure DefaultCarrierProfiles is pre-validated on package load.
 	_ = DefaultCarrierProfiles()
-	log.Printf("vowifi engine initialized (pure-Go IKEv2/IPSec + SIP/RTP AMR-WB/AMR/PCMU)")
 }

@@ -155,6 +155,12 @@ withDefaults(
       <line x1="3" y1="10" x2="21" y2="10" />
     </template>
 
+    <!-- clock -->
+    <template v-else-if="name === 'clock'">
+      <circle cx="12" cy="12" r="9.5" />
+      <polyline points="12 7 12 12 15.5 14" />
+    </template>
+
     <!-- shield -->
     <template v-else-if="name === 'shield'">
       <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />

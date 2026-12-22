@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
-import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
 import type { Device, EsimProfile, EsimSubscription } from '../types'
-import { formatTime, shortDeviceName, sortDevices, statusClass, toDeviceSelectOptions, trustedDetectedPhone } from '../utils/ui'
+import { activeSimCarrierLabel, formatTime, shortDeviceName, statusClass, trustedDetectedPhone } from '../utils/ui'
 
 const props = defineProps<{
   profiles: EsimProfile[]
@@ -23,17 +22,15 @@ const emit = defineEmits<{
 
 type QuickFilter = 'all' | 'enabled' | 'incomplete' | 'subscribed' | 'missing'
 
+const deviceId = defineModel<string>('deviceId', { default: 'all' })
+
 const query = ref(props.initialQuery || '')
 const quickFilter = ref<QuickFilter>('all')
-const deviceId = ref('all')
 const editingId = ref('')
 const drafts = reactive<Record<string, { country: string; phoneNumber: string; smsc: string }>>({})
-
-const sortedDevices = computed(() => sortDevices(props.devices))
-const deviceFilterOptions = computed<UiSelectOption[]>(() => [
-  { value: 'all', label: '全部所属终端' },
-  ...toDeviceSelectOptions(props.devices)
-])
+const scopedDevice = computed(() =>
+  deviceId.value && deviceId.value !== 'all' ? props.devices.find((d) => d.id === deviceId.value) ?? null : null
+)
 
 watch(
   () => props.initialQuery,
@@ -58,10 +55,13 @@ watch(
   { immediate: true }
 )
 
-const missingCount = computed(() => props.profiles.filter((profile) => !profile.available).length)
-const incompleteCount = computed(() => props.profiles.filter((profile) => !profile.country || !profile.phoneNumber).length)
-const enabledCount = computed(() => props.profiles.filter((profile) => profile.available && profile.state === 'enabled').length)
-const subscribedCount = computed(() => props.profiles.filter((profile) => Boolean(subscriptionFor(profile))).length)
+const scopedProfiles = computed(() =>
+  deviceId.value === 'all' ? props.profiles : props.profiles.filter((profile) => profile.deviceId === deviceId.value)
+)
+const missingCount = computed(() => scopedProfiles.value.filter((profile) => !profile.available).length)
+const incompleteCount = computed(() => scopedProfiles.value.filter((profile) => !profile.country || !profile.phoneNumber).length)
+const enabledCount = computed(() => scopedProfiles.value.filter((profile) => profile.available && profile.state === 'enabled').length)
+const subscribedCount = computed(() => scopedProfiles.value.filter((profile) => Boolean(subscriptionFor(profile))).length)
 
 const rows = computed(() =>
   props.profiles
@@ -189,7 +189,7 @@ function profileLabel(profile: EsimProfile) {
     <div class="card inbox-toolbar-card">
       <div class="filter-pills">
         <button :class="['pill-btn', { active: quickFilter === 'all' }]" type="button" @click="quickFilter = 'all'">
-          全部 ({{ profiles.length }})
+          全部 ({{ scopedProfiles.length }})
         </button>
         <button :class="['pill-btn', { active: quickFilter === 'enabled' }]" type="button" @click="quickFilter = 'enabled'">
           当前启用 ({{ enabledCount }})
@@ -206,14 +206,13 @@ function profileLabel(profile: EsimProfile) {
       </div>
 
       <div class="inbox-search-row">
-        <UiSelect
-          v-model="deviceId"
-          :options="deviceFilterOptions"
-          size="sm"
-          :min-menu-width="220"
-          aria-label="按所属终端筛选 Profile"
-          trigger-class="inbox-device-select"
-        />
+        <div v-if="scopedDevice" class="inbox-scope-chip" style="flex: 0 0 auto">
+          <span class="inbox-scope-chip-text">
+            当前终端：<b>{{ shortDeviceName(scopedDevice.name, 16) }}</b>
+            <template v-if="activeSimCarrierLabel(scopedDevice, profiles)"> · {{ activeSimCarrierLabel(scopedDevice, profiles) }}</template>
+          </span>
+          <button class="link-btn" type="button" @click="deviceId = 'all'">查看全部 ({{ profiles.length }})</button>
+        </div>
 
         <input
           v-model="query"

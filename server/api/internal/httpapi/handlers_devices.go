@@ -6,17 +6,28 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"sms-forwarding/server/api/internal/model"
 	"sms-forwarding/server/api/internal/store"
 )
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: map[string]string{"status": "ok"}})
+	serverTime, tzName, utcOffset := model.CurrentClockInfo(time.Now())
+	writeJSON(w, http.StatusOK, model.APIResponse{
+		Success: true,
+		Data: map[string]string{
+			"status":     "ok",
+			"serverTime": serverTime,
+			"timezone":   tzName,
+			"utcOffset":  utcOffset,
+		},
+	})
 }
 
-func (s *Server) dashboard(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: s.store.Dashboard()})
+func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
+	deviceID := strings.TrimSpace(r.URL.Query().Get("deviceId"))
+	writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: s.store.DashboardForDevice(deviceID)})
 }
 
 func (s *Server) publicConfig(w http.ResponseWriter, r *http.Request) {
@@ -24,9 +35,13 @@ func (s *Server) publicConfig(w http.ResponseWriter, r *http.Request) {
 	if baseURL == "" {
 		baseURL = s.inferredBaseURL(r)
 	}
+	serverTime, tzName, utcOffset := model.CurrentClockInfo(time.Now())
 	writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: map[string]string{
 		"apiBaseUrl":  baseURL,
 		"serialPorts": s.serialPortsSpec,
+		"serverTime":  serverTime,
+		"timezone":    tzName,
+		"utcOffset":   utcOffset,
 	}})
 }
 

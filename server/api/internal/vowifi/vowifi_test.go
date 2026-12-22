@@ -14,7 +14,10 @@ import (
 	"testing"
 	"time"
 
+	ims "github.com/damonto/ims-go"
 	imsvoice "github.com/damonto/ims-go/ims/voice"
+
+	"sms-forwarding/server/api/internal/model"
 )
 
 type fakeRTPEndpoint struct {
@@ -285,5 +288,166 @@ func TestSOCKS5UDPAssociateLoopback(t *testing.T) {
 	}
 	if from.String() != targetAddr.String() {
 		t.Fatalf("expected source addr %s, got %s", targetAddr, from)
+	}
+}
+
+type stubVoWiFiStore struct {
+	mu           sync.Mutex
+	dev          model.Device
+	cfg          model.VoWiFiConfig
+	hasCfg       bool
+	keepaliveRun bool
+	lastStatus   string
+}
+
+func (s *stubVoWiFiStore) Devices() []model.Device {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return []model.Device{s.dev}
+}
+
+func (s *stubVoWiFiStore) FindDevice(id string) (model.Device, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id == s.dev.ID || id == s.dev.DeviceID {
+		return s.dev, true
+	}
+	return model.Device{}, false
+}
+
+func (s *stubVoWiFiStore) VoWiFiConfigs() []model.VoWiFiConfig {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasCfg {
+		return nil
+	}
+	return []model.VoWiFiConfig{s.cfg}
+}
+
+func (s *stubVoWiFiStore) FindVoWiFiConfig(deviceID string) (model.VoWiFiConfig, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hasCfg && s.cfg.DeviceID == deviceID {
+		return s.cfg, true
+	}
+	return model.VoWiFiConfig{}, false
+}
+
+func (s *stubVoWiFiStore) UpsertVoWiFiConfig(req model.VoWiFiConfig) (model.VoWiFiConfig, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg = req
+	s.hasCfg = true
+	return req, nil
+}
+
+func (s *stubVoWiFiStore) UpdateDeviceVoWiFiRuntime(_ string, status, _ string) {
+	s.mu.Lock()
+	s.lastStatus = status
+	s.mu.Unlock()
+}
+
+func (s *stubVoWiFiStore) CallRecords(string) []model.CallRecord { return nil }
+func (s *stubVoWiFiStore) NextCallID() string                    { return "call-1" }
+func (s *stubVoWiFiStore) SaveCallRecord(rec model.CallRecord) model.CallRecord {
+	return rec
+}
+func (s *stubVoWiFiStore) AppendCallTranscript(string, model.CallTranscriptSegment) (model.CallRecord, bool) {
+	return model.CallRecord{}, false
+}
+func (s *stubVoWiFiStore) DeleteCallRecord(string) error { return nil }
+func (s *stubVoWiFiStore) CallTranslationConfig() model.CallTranslationConfig {
+	return model.CallTranslationConfig{}
+}
+func (s *stubVoWiFiStore) EmitTransientEvent(string, interface{}) {}
+func (s *stubVoWiFiStore) HasActiveKeepaliveRun(string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.keepaliveRun
+}
+func (s *stubVoWiFiStore) StoreTerminalSMS(req model.TerminalSMSRequest) (model.SMSMessage, bool, error) {
+	return model.SMSMessage{DeviceID: req.DeviceID, ICCID: req.ICCID}, true, nil
+}
+func (s *stubVoWiFiStore) StoreTerminalLogs(model.TerminalLogRequest) error { return nil }
+
+func TestRegisteredClientAndReconcileEnforceDeviceOnlineAndICCIDMatch(t *testing.T) {
+	st := &stubVoWiFiStore{
+		dev: model.Device{
+			ID:       "dev-100",
+			DeviceID: "c3-test-slot1",
+			Status:   "online",
+			ICCID:    "8901000000000000001F",
+		},
+		cfg:    model.VoWiFiConfig{DeviceID: "dev-100", Enabled: true},
+		hasCfg: true,
+	}
+	mgr := NewManager(st, nil)
+	dummyClient := &ims.Client{}
+	canceled := false
+	runner := &deviceRunner{
+		deviceRecID: "dev-100",
+		terminalID:  "c3-test-slot1",
+		authICCID:   "8901000000000000001",
+		client:      dummyClient,
+		running:     true,
+		cancelFn:    func() { canceled = true },
+		state: model.VoWiFiStateSnapshot{
+			DeviceID: "dev-100",
+			Status:   "registered",
+			Active:   true,
+		},
+	}
+	mgr.runners["dev-100"] = runner
+
+	// Normalized trailing-'F' ICCID matches while online.
+	if got := mgr.registeredClientForDevice("dev-100"); got != dummyClient {
+		t.Fatalf("expected active registered client while online with matching ICCID, got %v", got)
+	}
+
+	// Switching device ICCID immediately disqualifies the old IMS client from being used for SMS/Voice.
+	st.mu.Lock()
+	st.dev.ICCID = "8901000000000000002"
+	st.keepaliveRun = true
+	st.mu.Unlock()
+	if got := mgr.registeredClientForDevice("dev-100"); got != nil {
+		t.Fatalf("expected nil client when device ICCID switched to another profile, got %v", got)
+	}
+
+	// Clear uninitialized zero-struct ims.Client pointer before invoking stopRunner lifecycle teardown.
+	runner.mu.Lock()
+	runner.client = nil
+	runner.mu.Unlock()
+
+	// handleProfileSwitched synchronously tears down the old runner and suppresses reconnect during active keepalive.
+	mgr.handleProfileSwitched("c3-test-slot1", "8901000000000000002")
+	runner.mu.Lock()
+	stillActive := runner.state.Active || runner.running || runner.client != nil || runner.authICCID != ""
+	runner.mu.Unlock()
+	if !canceled || stillActive {
+		t.Fatalf("expected handleProfileSwitched to tear down runner synchronously: canceled=%v stillActive=%v", canceled, stillActive)
+	}
+
+	// Re-arm runner and simulate physical modem going offline: reconcileEnabledConfigs must tear down the tunnel.
+	canceledOff := false
+	runner.mu.Lock()
+	runner.running = true
+	runner.authICCID = "8901000000000000002"
+	runner.cancelFn = func() { canceledOff = true }
+	runner.state.Active = true
+	runner.state.Status = "registered"
+	runner.mu.Unlock()
+
+	st.mu.Lock()
+	st.dev.Status = "offline"
+	st.keepaliveRun = false
+	st.mu.Unlock()
+
+	mgr.reconcileEnabledConfigs()
+	runner.mu.Lock()
+	afterOffActive := runner.state.Active || runner.running || runner.client != nil
+	afterOffStatus := runner.state.Status
+	runner.mu.Unlock()
+	if !canceledOff || afterOffActive || afterOffStatus != "offline" {
+		t.Fatalf("expected offline device to stop VoWiFi tunnel: canceled=%v active=%v status=%q", canceledOff, afterOffActive, afterOffStatus)
 	}
 }

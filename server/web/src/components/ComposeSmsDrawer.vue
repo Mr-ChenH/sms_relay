@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted } from 'vue'
-import type { CommandResult, Device, DeviceCommand, Page } from '../types'
+import type { CommandResult, Device, DeviceCommand, EsimProfile, Page } from '../types'
 import { estimateSmsSegments } from '../utils/smsEncoding'
-import { formatTime, sortDevices, statusClass, toDeviceSelectOptions } from '../utils/ui'
+import { activeSimPhone, formatTime, sortDevices, statusClass, toDeviceSelectOptions } from '../utils/ui'
 import AppIcon from './AppIcon.vue'
 import UiSelect from './UiSelect.vue'
 
 const props = defineProps<{
   open: boolean
   devices: Device[]
+  profiles?: EsimProfile[]
   commands: DeviceCommand[]
   sendResult: CommandResult | null
   submitting?: boolean
@@ -23,7 +24,7 @@ const emit = defineEmits<{
 }>()
 
 const sortedDevices = computed(() => sortDevices(props.devices))
-const deviceOptions = computed(() => toDeviceSelectOptions(props.devices))
+const deviceOptions = computed(() => toDeviceSelectOptions(props.devices, props.profiles))
 const selectedDevice = computed(() => props.devices.find((device) => device.id === sendForm.value.deviceId))
 const cellularSmsNotReady = computed(() =>
   Boolean(selectedDevice.value?.status === 'online' && selectedDevice.value?.capabilities && !selectedDevice.value.capabilities.smsSend)
@@ -118,7 +119,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown))
               </div>
             </div>
             <div class="compose-slot-meta mono">
-              <span>本机 {{ selectedDevice.phoneNumber || '未设号码' }}</span>
+              <span>本机 {{ activeSimPhone(selectedDevice, props.profiles) || '未设号码' }}</span>
               <span>SMSC {{ selectedDevice.smsc || '自动按 IMSI 兜底' }}</span>
             </div>
             <div v-if="cellularSmsNotReady" class="compose-slot-meta" style="color: var(--warn-text, #b45309); margin-top: 6px;">

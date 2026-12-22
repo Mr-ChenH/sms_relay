@@ -15,12 +15,14 @@ import type {
   MCPSettings,
   NotifyFieldSpec,
   NotifyProviderSpec,
-  RoutingRule
+  RoutingRule,
+  EsimProfile
 } from '../types'
-import { copyText, displayDeviceName, shortDeviceName, statusClass } from '../utils/ui'
+import { activeSimPhone, copyText, displayDeviceName, shortDeviceName, statusClass } from '../utils/ui'
 
 const props = defineProps<{
   devices: Device[]
+  profiles?: EsimProfile[]
   publicBaseUrl: string
   refreshTick?: number
 }>()
@@ -1410,7 +1412,7 @@ async function deleteRoutingRule(rule: RoutingRule) {
                   <AppIcon v-if="routingRuleForm.deviceIds.includes(device.id)" name="check" :size="12" />
                 </span>
                 <span class="check-chip-label">{{ displayDeviceName(device.name) }}</span>
-                <small class="mono">{{ device.phoneNumber || '号码未设' }}</small>
+                <small class="mono">{{ activeSimPhone(device, profiles) || '号码未设' }}</small>
               </button>
             </div>
           </div>
