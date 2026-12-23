@@ -45,8 +45,9 @@ type concatKey struct {
 	Sender            string
 	Ref               int
 	Total             int
-	ClusterAnchorUnix int64 // earliest segment Unix timestamp in a ±30m proximity cluster
-	FirstIndex        int   // smallest modem ME index in this cluster, separating same-second same-Ref messages
+	ClusterAnchorUnix int64  // earliest segment Unix timestamp in a ±30m proximity cluster
+	FirstStorage      string // storage of anchor segment ("ME", "SM", or "")
+	FirstIndex        int    // smallest modem index in FirstStorage within this cluster
 }
 
 // cmgsRejectedError marks an explicit, whitelisted SMSC/network rejection (+CMS ERROR),
@@ -85,6 +86,8 @@ type SlotSession struct {
 
 	active                atomic.Bool
 	concatSeq             atomic.Uint32
+	forceDualSMSScan      atomic.Bool
+	smsScanSeq            atomic.Uint32
 	concatFirstSeen       map[concatKey]time.Time
 	ambiguousConcatLogged map[string]struct{}
 	smsWakeCh             chan struct{}
@@ -120,6 +123,7 @@ type SlotSession struct {
 	smsSendReady      bool
 	smsRecvReady      bool
 	smsStorage        string
+	smsStorages       []string
 	smsReadyNote      string
 	onIdentityPromote func(ss *SlotSession, oldDeviceID, imei string) (string, bool)
 	onCellularCall    func(CellularCallEvent)
@@ -140,6 +144,7 @@ type wireEngine struct {
 
 func isAsyncURCLine(trimmed string) bool {
 	return strings.HasPrefix(trimmed, "+CMTI:") ||
+		trimmed == "SMS DONE" ||
 		strings.HasPrefix(trimmed, "+CUSD:") ||
 		strings.HasPrefix(trimmed, "+CLIP:") ||
 		trimmed == "RING" ||
@@ -406,6 +411,7 @@ func NewSlotSession(bridge *serialmux.Bridge, slot *serialmux.SlotPort, slotInde
 		queuedIDs:             make(map[string]struct{}),
 		csq:                   99,
 	}
+	s.forceDualSMSScan.Store(true)
 	s.wire = newWireEngine(slot, s.handleURCLine)
 	s.esimClient = esim.NewClient(s.wire)
 	s.esimClient.SetReservedChannelCheck(s.isReservedSIMChannel)
@@ -815,6 +821,22 @@ func (s *SlotSession) handleURCLine(line string) {
 	trimmed := strings.TrimSpace(line)
 	switch {
 	case strings.HasPrefix(trimmed, "+CMTI:"):
+		if st := parseCMTIStorage(trimmed); st != "" {
+			s.stateMu.RLock()
+			pref := s.smsStorage
+			s.stateMu.RUnlock()
+			if pref == "" || !strings.EqualFold(st, pref) {
+				s.forceDualSMSScan.Store(true)
+			}
+		}
+		select {
+		case s.smsWakeCh <- struct{}{}:
+		default:
+		}
+	case trimmed == "SMS DONE":
+		// Qualcomm MDM9x07 modems (e.g. CLM920_NC3) emit "SMS DONE" once SIM EF_SMS finishes loading
+		// and reset AT+CPMS to ("ME","ME","SM"); trigger immediate dual-storage drain & CPMS re-alignment.
+		s.forceDualSMSScan.Store(true)
 		select {
 		case s.smsWakeCh <- struct{}{}:
 		default:
@@ -1180,8 +1202,10 @@ func (s *SlotSession) configureSMSModeLocked(ctx context.Context) (bool, bool) {
 	}
 
 	candidates := []string{"ME", "SM", "MT"}
+	var physStorages []string
 	if probeResp, ok, _ := s.execATOKLocked(ctx, "AT+CPMS=?", 1500*time.Millisecond); ok {
 		candidates = parseSupportedCPMSStorages(probeResp)
+		physStorages = extractPhysicalCPMSStorages(probeResp)
 	}
 
 	activeStorage := ""
@@ -1212,17 +1236,25 @@ func (s *SlotSession) configureSMSModeLocked(ctx context.Context) (bool, bool) {
 	readyNote := strings.Join(notes, "；")
 	smsSendReady := cmgfOK
 	smsRecvReady := cmgfOK && activeStorage != ""
+	s.forceDualSMSScan.Store(true)
 
 	s.stateMu.Lock()
 	prevNote := s.smsReadyNote
 	s.smsSendReady = smsSendReady
 	s.smsRecvReady = smsRecvReady
 	s.smsStorage = activeStorage
+	if len(physStorages) > 0 {
+		s.smsStorages = physStorages
+	}
 	s.smsReadyNote = readyNote
 	s.stateMu.Unlock()
 
-	if readyNote != "" && readyNote != prevNote && !s.IsIdentityProvisional() {
-		s.logWarn("短信收发初始化存在异常: " + readyNote)
+	if !s.IsIdentityProvisional() {
+		if readyNote != "" && readyNote != prevNote {
+			s.logWarn("短信收发初始化存在异常: " + readyNote)
+		} else if readyNote == "" && prevNote != "" && smsRecvReady {
+			s.logInfo("短信收发初始化已恢复就绪 (存储分区: " + activeStorage + ")")
+		}
 	}
 	return smsSendReady, smsRecvReady
 }
@@ -1389,6 +1421,15 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 	rawNextICCID := s.iccid
 	s.stateMu.Unlock()
 
+	if nextICCID != "" && !strings.EqualFold(prevICCID, nextICCID) {
+		s.forceDualSMSScan.Store(true)
+		if prevICCID != "" {
+			select {
+			case s.smsWakeCh <- struct{}{}:
+			default:
+			}
+		}
+	}
 	if switchedHook != nil && prevICCID != "" && !strings.EqualFold(prevICCID, nextICCID) {
 		switchedHook(devID, rawNextICCID)
 	}
@@ -1570,6 +1611,13 @@ func (s *SlotSession) pushHeartbeat() {
 }
 
 func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
+	s.stateMu.RLock()
+	needSMSReinit := (!s.smsRecvReady || s.smsStorage == "") && s.imeiProbed && !s.simAbsent
+	s.stateMu.RUnlock()
+	if needSMSReinit {
+		s.configureSMSModeLocked(ctx)
+	}
+
 	if _, ok, _ := s.execATOKLocked(ctx, "AT+CMGF=0", 1500*time.Millisecond); !ok {
 		s.stateMu.Lock()
 		s.smsSendReady = false
@@ -1580,20 +1628,192 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 		s.stateMu.Unlock()
 		return
 	}
-	resp, err := s.wire.ExecAT(ctx, "AT+CMGL=4", 15*time.Second)
-	if err != nil {
-		return
+
+	cpmsResp, cpmsQueryOK, _ := s.execATOKLocked(ctx, "AT+CPMS?", 1500*time.Millisecond)
+	var cpmsStatus cpmsReadStatus
+	if cpmsQueryOK {
+		cpmsStatus = parseCPMSReadStatus(cpmsResp)
 	}
-	entries := parseCMGL(resp)
+
+	s.stateMu.RLock()
+	configuredStorage := strings.ToUpper(strings.TrimSpace(s.smsStorage))
+	supportedStorages := append([]string(nil), s.smsStorages...)
+	s.stateMu.RUnlock()
+
+	preferred := configuredStorage
+	if preferred == "" && cpmsStatus.HasLine && cpmsStatus.Mem1.Storage != "" {
+		preferred = cpmsStatus.Mem1.Storage
+	}
+
+	altStorage := ""
+	switch preferred {
+	case "ME":
+		altStorage = "SM"
+	case "SM":
+		altStorage = "ME"
+	}
+
+	isStorageSupported := func(st string) bool {
+		if st == "" {
+			return false
+		}
+		if strings.EqualFold(cpmsStatus.Mem1.Storage, st) ||
+			strings.EqualFold(cpmsStatus.Mem2.Storage, st) ||
+			strings.EqualFold(cpmsStatus.Mem3.Storage, st) {
+			return true
+		}
+		if len(supportedStorages) > 0 {
+			for _, sup := range supportedStorages {
+				if strings.EqualFold(sup, st) {
+					return true
+				}
+			}
+			return false
+		}
+		return cpmsStatus.HasLine
+	}
+
+	cpmsDrifted := false
+	altHasUsedInCPMS := false
+	if cpmsStatus.HasLine && preferred != "" {
+		for _, slot := range []cpmsSlotInfo{cpmsStatus.Mem1, cpmsStatus.Mem2, cpmsStatus.Mem3} {
+			if slot.Storage != "" && !strings.EqualFold(slot.Storage, preferred) {
+				cpmsDrifted = true
+			}
+			if altStorage != "" && strings.EqualFold(slot.Storage, altStorage) && slot.Used > 0 {
+				altHasUsedInCPMS = true
+			}
+		}
+	}
+
+	forceDual := s.forceDualSMSScan.Swap(false)
+	scanSeq := s.smsScanSeq.Add(1)
+	hasPendingMultipart := len(s.concatFirstSeen) > 0 || len(s.ambiguousConcatLogged) > 0
+	inspectAlt := cpmsStatus.HasLine && altStorage != "" && isStorageSupported(altStorage) &&
+		(forceDual || cpmsDrifted || altHasUsedInCPMS || hasPendingMultipart || scanSeq%4 == 0)
+
+	currentMem1 := ""
+	if cpmsStatus.HasLine && cpmsStatus.Mem1.Storage != "" {
+		currentMem1 = cpmsStatus.Mem1.Storage
+	}
+	needFullRestore := cpmsDrifted
+
+	selectReadStorage := func(target string) (used int, total int, ok bool) {
+		if target == "" || !cpmsStatus.HasLine {
+			return -1, -1, true
+		}
+		if strings.EqualFold(currentMem1, target) {
+			if strings.EqualFold(cpmsStatus.Mem1.Storage, target) {
+				return cpmsStatus.Mem1.Used, cpmsStatus.Mem1.Total, true
+			}
+			return -1, -1, true
+		}
+		wResp, wOK, _ := s.execATOKLocked(ctx, fmt.Sprintf(`AT+CPMS="%s"`, target), 2*time.Second)
+		if !wOK {
+			wResp, wOK, _ = s.execATOKLocked(ctx, fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, target, target, target), 2*time.Second)
+			if wOK {
+				needFullRestore = true
+			}
+		}
+		if !wOK {
+			return -1, -1, false
+		}
+		if u1, t1, hasLine := parseCPMSWriteCounts(wResp); hasLine {
+			currentMem1 = target
+			return u1, t1, true
+		}
+		rbResp, rbOK, _ := s.execATOKLocked(ctx, "AT+CPMS?", 1500*time.Millisecond)
+		if rbOK {
+			if rb := parseCPMSReadStatus(rbResp); rb.HasLine && strings.EqualFold(rb.Mem1.Storage, target) {
+				currentMem1 = target
+				return rb.Mem1.Used, rb.Mem1.Total, true
+			}
+		}
+		return -1, -1, false
+	}
+
+	defer func() {
+		if !cpmsStatus.HasLine || preferred == "" {
+			return
+		}
+		if needFullRestore || !strings.EqualFold(currentMem1, preferred) {
+			cmd := fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, preferred, preferred, preferred)
+			if _, ok, _ := s.execATOKLocked(ctx, cmd, 2*time.Second); ok {
+				currentMem1 = preferred
+			} else if !strings.EqualFold(currentMem1, preferred) {
+				if _, ok1, _ := s.execATOKLocked(ctx, fmt.Sprintf(`AT+CPMS="%s"`, preferred), 2*time.Second); ok1 {
+					currentMem1 = preferred
+				}
+			}
+		}
+		if cpmsDrifted {
+			// Re-apply +CNMI URC forwarding when firmware events (such as CLM920 "SMS DONE") reset CPMS to ("ME","ME","SM").
+			if _, ok, _ := s.execATOKLocked(ctx, "AT+CNMI=2,1,0,0,0", 1500*time.Millisecond); !ok {
+				_, _, _ = s.execATOKLocked(ctx, "AT+CNMI=2,1", 1500*time.Millisecond)
+			}
+		}
+	}()
+
+	type taggedCMGLEntry struct {
+		Storage string
+		cmglEntry
+	}
+	var entries []taggedCMGLEntry
+
+	primaryTarget := ""
+	if cpmsStatus.HasLine {
+		primaryTarget = preferred
+	}
+	if _, _, ok := selectReadStorage(primaryTarget); ok {
+		resp, err := s.wire.ExecAT(ctx, "AT+CMGL=4", 15*time.Second)
+		if err != nil {
+			return
+		}
+		for _, e := range parseCMGL(resp) {
+			entries = append(entries, taggedCMGLEntry{Storage: primaryTarget, cmglEntry: e})
+		}
+	}
+
+	if inspectAlt {
+		if u1, t1, ok := selectReadStorage(altStorage); ok {
+			needAltCMGL := forceDual || cpmsDrifted || altHasUsedInCPMS || hasPendingMultipart || !(u1 == 0 && t1 > 0)
+			if needAltCMGL {
+				if altResp, err := s.wire.ExecAT(ctx, "AT+CMGL=4", 15*time.Second); err == nil {
+					for _, e := range parseCMGL(altResp) {
+						entries = append(entries, taggedCMGLEntry{Storage: altStorage, cmglEntry: e})
+					}
+				}
+			}
+		}
+	}
+
 	if len(entries) == 0 {
 		clear(s.concatFirstSeen)
 		clear(s.ambiguousConcatLogged)
 		return
 	}
 
+	deleteStoredSMS := func(storage string, index int) {
+		if storage != "" && cpmsStatus.HasLine {
+			if _, _, ok := selectReadStorage(storage); !ok {
+				s.logWarn(fmt.Sprintf("切换短信存储分区 %s 失败，跳过删除 index=%d 以免误删其他分区短信", storage, index))
+				return
+			}
+		}
+		_, _ = s.wire.ExecAT(ctx, fmt.Sprintf("AT+CMGD=%d", index), 5*time.Second)
+	}
+
+	formatLoc := func(storage string, index int) string {
+		if storage == "" {
+			return fmt.Sprintf("index=%d", index)
+		}
+		return fmt.Sprintf("storage=%s index=%d", storage, index)
+	}
+
 	type partRecord struct {
-		index int
-		msg   pdu.DeliveredSMS
+		storage string
+		index   int
+		msg     pdu.DeliveredSMS
 	}
 	type concatBaseKey struct {
 		Sender string
@@ -1610,15 +1830,15 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 		}
 		decoded, decErr := pdu.DecodeDeliver(entry.PDU)
 		if decErr != nil {
-			s.logWarn(fmt.Sprintf("PDU 解码失败 index=%d: %v", entry.Index, decErr))
+			s.logWarn(fmt.Sprintf("PDU 解码失败 %s: %v", formatLoc(entry.Storage, entry.Index), decErr))
 			continue
 		}
 		rawTS := decoded.Timestamp
 		if normTS, adjusted := pdu.NormalizeSCTSTimestamp(rawTS, now, time.Local); adjusted {
 			decoded.Timestamp = normTS
 			if !rawTS.IsZero() {
-				s.logInfo(fmt.Sprintf("SMS SCTS 时间异常已校正 index=%d: raw=%s -> %s",
-					entry.Index, rawTS.Format(time.RFC3339), normTS.Format(time.RFC3339)))
+				s.logInfo(fmt.Sprintf("SMS SCTS 时间异常已校正 %s: raw=%s -> %s",
+					formatLoc(entry.Storage, entry.Index), rawTS.Format(time.RFC3339), normTS.Format(time.RFC3339)))
 			}
 		} else {
 			decoded.Timestamp = normTS
@@ -1636,15 +1856,15 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 				Timestamp:         decoded.Timestamp,
 				ConcatInfo:        "1/1",
 			}); storeErr == nil {
-				_, _ = s.wire.ExecAT(ctx, fmt.Sprintf("AT+CMGD=%d", entry.Index), 5*time.Second)
+				deleteStoredSMS(entry.Storage, entry.Index)
 			} else {
-				s.logWarn(fmt.Sprintf("短信持久化失败 index=%d，保留模组原件待重试: %v", entry.Index, storeErr))
+				s.logWarn(fmt.Sprintf("短信持久化失败 %s，保留模组原件待重试: %v", formatLoc(entry.Storage, entry.Index), storeErr))
 			}
 			continue
 		}
 
 		base := concatBaseKey{Sender: decoded.Sender, Ref: decoded.Concat.Ref, Total: decoded.Concat.Total}
-		byBase[base] = append(byBase[base], partRecord{index: entry.Index, msg: decoded})
+		byBase[base] = append(byBase[base], partRecord{storage: entry.Storage, index: entry.Index, msg: decoded})
 	}
 
 	// Partition segments of the same (Sender, Ref, Total) into time-connected windows separated by
@@ -1666,6 +1886,9 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 		sort.SliceStable(recs, func(i, j int) bool {
 			if !recs[i].msg.Timestamp.Equal(recs[j].msg.Timestamp) {
 				return recs[i].msg.Timestamp.Before(recs[j].msg.Timestamp)
+			}
+			if recs[i].storage != recs[j].storage {
+				return recs[i].storage < recs[j].storage
 			}
 			return recs[i].index < recs[j].index
 		})
@@ -1696,7 +1919,11 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 			if hasDuplicatePart {
 				segTokens := make([]string, 0, len(win))
 				for _, rec := range win {
-					segTokens = append(segTokens, fmt.Sprintf("idx=%d(part=%d/%d)", rec.index, rec.msg.Concat.Part, rec.msg.Concat.Total))
+					if rec.storage != "" {
+						segTokens = append(segTokens, fmt.Sprintf("%s:idx=%d(part=%d/%d)", rec.storage, rec.index, rec.msg.Concat.Part, rec.msg.Concat.Total))
+					} else {
+						segTokens = append(segTokens, fmt.Sprintf("idx=%d(part=%d/%d)", rec.index, rec.msg.Concat.Part, rec.msg.Concat.Total))
+					}
 				}
 				sig := fmt.Sprintf("%s|%d|%d|%s", base.Sender, base.Ref, base.Total, strings.Join(segTokens, ","))
 				activeAmbiguous[sig] = struct{}{}
@@ -1712,9 +1939,11 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 			if !win[0].msg.Timestamp.IsZero() {
 				anchorUnix = win[0].msg.Timestamp.UTC().Unix()
 			}
+			firstStorage := win[0].storage
 			firstIndex := win[0].index
 			for _, r := range win[1:] {
-				if r.index < firstIndex {
+				if r.storage < firstStorage || (r.storage == firstStorage && r.index < firstIndex) {
+					firstStorage = r.storage
 					firstIndex = r.index
 				}
 			}
@@ -1723,6 +1952,7 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 				Ref:               base.Ref,
 				Total:             base.Total,
 				ClusterAnchorUnix: anchorUnix,
+				FirstStorage:      firstStorage,
 				FirstIndex:        firstIndex,
 			}
 			activeKeys[key] = struct{}{}
@@ -1763,12 +1993,12 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 		// SCTS hours or days in the past while their segments stream over the air seconds apart.
 		expiredOrphan := len(parts) < key.Total && now.Sub(firstSeen) >= orphanSegmentMaxAge
 		if len(parts) < key.Total && !expiredOrphan {
-			// Leave incomplete multipart segments in modem ME storage briefly until remaining parts arrive
+			// Leave incomplete multipart segments in modem storage briefly until remaining parts arrive
 			continue
 		}
 
 		ordered := make([]pdu.DeliveredSMS, 0, key.Total)
-		usedIndexes := make([]int, 0, len(parts))
+		usedRecords := make([]partRecord, 0, len(parts))
 		var hashInput strings.Builder
 		var firstTS time.Time
 		for partNum := 1; partNum <= key.Total; partNum++ {
@@ -1783,7 +2013,7 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 				firstTS = rec.msg.Timestamp
 			}
 			ordered = append(ordered, rec.msg)
-			usedIndexes = append(usedIndexes, rec.index)
+			usedRecords = append(usedRecords, rec)
 			hashInput.WriteString(rec.msg.Body)
 		}
 		fullBody := pdu.StitchMultipartBodies(ordered)
@@ -1803,8 +2033,8 @@ func (s *SlotSession) scanStoredSMSLocked(ctx context.Context) {
 			Timestamp:         firstTS,
 			ConcatInfo:        concatLabel,
 		}); storeErr == nil {
-			for _, idx := range usedIndexes {
-				_, _ = s.wire.ExecAT(ctx, fmt.Sprintf("AT+CMGD=%d", idx), 5*time.Second)
+			for _, rec := range usedRecords {
+				deleteStoredSMS(rec.storage, rec.index)
 			}
 			delete(s.concatFirstSeen, key)
 		} else {
@@ -2167,6 +2397,7 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 		return ok1 && ok2, strings.TrimSpace(r1) + "\n" + strings.TrimSpace(r2)
 
 	case "query_status":
+		s.forceDualSMSScan.Store(true)
 		s.refreshIdentityLocked(ctx)
 		_ = s.syncEsimProfilesLocked(ctx)
 		s.scanStoredSMSLocked(ctx)

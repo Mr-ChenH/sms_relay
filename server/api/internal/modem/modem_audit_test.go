@@ -696,3 +696,373 @@ func TestSwapRemovableEuiccToPhysicalSIMAcceptsNewICCIDAndClearsEsimSupport(t *t
 		t.Fatalf("expected synchronous onProfileSwitched notification for physical SIM ICCID, got %v", evCopy)
 	}
 }
+
+func TestScanStoredSMSDrainsSMStorageAndRealignsDriftedCPMS(t *testing.T) {
+	st := &stubStoreBackend{}
+	scts := []byte{0x62, 0x21, 0x32, 0x01, 0x51, 0x00, 0x23}
+
+	mkDeliver := func(body string, ref byte) string {
+		segs, err := pdu.EncodeSubmit("+8613800138000", body, "", ref)
+		if err != nil || len(segs) != 1 {
+			t.Fatalf("EncodeSubmit(%q) failed: len=%d err=%v", body, len(segs), err)
+		}
+		return buildDeliverPDU(t, segs[0].PDUHex, "+8610010", scts)
+	}
+
+	meMsg0 := mkDeliver("ME partition message #0", 0x11)
+	smMsg0 := mkDeliver("SM partition message #0", 0x12)
+	smMsg1 := mkDeliver("SM partition message #1", 0x13)
+
+	var mu sync.Mutex
+	// Simulate CLM920_NC3 state right after "SMS DONE" URC reset mem3 back to "SM":
+	// both "ME" and "SM" hold a message at index 0 (plus index 1 in "SM") to verify zero cross-partition collision.
+	mem1, mem2, mem3 := "ME", "ME", "SM"
+	meStore := map[int]string{0: meMsg0}
+	smStore := map[int]string{0: smMsg0, 1: smMsg1}
+	cnmiReapplied := 0
+	var deleteHistory []string
+
+	storeFor := func(name string) (map[int]string, int) {
+		if name == "SM" {
+			return smStore, 50
+		}
+		return meStore, 255
+	}
+
+	sess, cleanup := startTestBridgeSession(t, st, func(cmd string, _ bool, _ string) (string, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		switch {
+		case cmd == "AT+CMGF=0":
+			return "\r\nOK\r\n", false
+		case cmd == "AT+CPMS=?":
+			return "\r\n+CPMS: (\"ME\",\"MT\",\"SM\"),(\"ME\",\"MT\",\"SM\"),(\"ME\",\"MT\",\"SM\")\r\nOK\r\n", false
+		case cmd == "AT+CPMS?":
+			s1, t1 := storeFor(mem1)
+			s2, t2 := storeFor(mem2)
+			s3, t3 := storeFor(mem3)
+			return fmt.Sprintf("\r\n+CPMS: %q,%d,%d,%q,%d,%d,%q,%d,%d\r\nOK\r\n",
+				mem1, len(s1), t1, mem2, len(s2), t2, mem3, len(s3), t3), false
+		case strings.HasPrefix(cmd, "AT+CPMS="):
+			rawArgs := strings.Split(strings.TrimPrefix(cmd, "AT+CPMS="), ",")
+			if len(rawArgs) >= 1 {
+				if v := strings.Trim(strings.TrimSpace(rawArgs[0]), `"`); v != "" {
+					mem1 = v
+				}
+			}
+			if len(rawArgs) >= 2 {
+				if v := strings.Trim(strings.TrimSpace(rawArgs[1]), `"`); v != "" {
+					mem2 = v
+				}
+			}
+			if len(rawArgs) >= 3 {
+				if v := strings.Trim(strings.TrimSpace(rawArgs[2]), `"`); v != "" {
+					mem3 = v
+				}
+			}
+			s1, t1 := storeFor(mem1)
+			s2, t2 := storeFor(mem2)
+			s3, t3 := storeFor(mem3)
+			return fmt.Sprintf("\r\n+CPMS: %d,%d,%d,%d,%d,%d\r\nOK\r\n",
+				len(s1), t1, len(s2), t2, len(s3), t3), false
+		case cmd == "AT+CMGL=4":
+			curStore, _ := storeFor(mem1)
+			var sb strings.Builder
+			sb.WriteString("\r\n")
+			for _, idx := range []int{0, 1, 2} {
+				if pduHex, ok := curStore[idx]; ok {
+					sb.WriteString(fmt.Sprintf("+CMGL: %d,0,,%d\r\n%s\r\n", idx, len(pduHex)/2-1, pduHex))
+				}
+			}
+			sb.WriteString("OK\r\n")
+			return sb.String(), false
+		case strings.HasPrefix(cmd, "AT+CMGD="):
+			var idx int
+			_, _ = fmt.Sscanf(cmd, "AT+CMGD=%d", &idx)
+			curStore, _ := storeFor(mem1)
+			delete(curStore, idx)
+			deleteHistory = append(deleteHistory, fmt.Sprintf("%s:%d", mem1, idx))
+			return "\r\nOK\r\n", false
+		case strings.HasPrefix(cmd, "AT+CNMI="):
+			cnmiReapplied++
+			return "\r\nOK\r\n", false
+		default:
+			return "\r\nOK\r\n", false
+		}
+	})
+	defer cleanup()
+
+	sess.stateMu.Lock()
+	sess.imeiProbed = true
+	sess.smsSendReady = true
+	sess.smsRecvReady = true
+	sess.smsStorage = "ME"
+	sess.smsStorages = []string{"ME", "SM"}
+	sess.stateMu.Unlock()
+	sess.forceDualSMSScan.Store(false)
+
+	// Simulate CLM920_NC3 emitting asynchronous "SMS DONE" URC after SIM initialization.
+	sess.handleURCLine("SMS DONE")
+	if !sess.forceDualSMSScan.Load() {
+		t.Fatal("expected SMS DONE URC to arm forceDualSMSScan")
+	}
+	select {
+	case <-sess.smsWakeCh:
+	default:
+		t.Fatal("expected SMS DONE URC to wake smsWakeCh")
+	}
+
+	sess.scanStoredSMSLocked(context.Background())
+
+	st.mu.Lock()
+	got := append([]model.TerminalSMSRequest(nil), st.storedSMS...)
+	st.mu.Unlock()
+	if len(got) != 3 {
+		t.Fatalf("expected all 3 SMS across ME and SM to be ingested, got %d: %+v", len(got), got)
+	}
+	bodies := map[string]bool{}
+	for _, m := range got {
+		bodies[m.Body] = true
+	}
+	for _, want := range []string{"ME partition message #0", "SM partition message #0", "SM partition message #1"} {
+		if !bodies[want] {
+			t.Fatalf("missing expected SMS body %q in ingested set %+v", want, got)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(meStore) != 0 || len(smStore) != 0 {
+		t.Fatalf("expected both ME and SM stores drained cleanly, left me=%v sm=%v (deletes=%v)", meStore, smStore, deleteHistory)
+	}
+	if mem1 != "ME" || mem2 != "ME" || mem3 != "ME" {
+		t.Fatalf("expected drifted CPMS to self-heal back to ME/ME/ME, got %s/%s/%s", mem1, mem2, mem3)
+	}
+	if cnmiReapplied == 0 {
+		t.Fatal("expected AT+CNMI to be re-applied after CPMS drift")
+	}
+}
+
+func TestScanStoredSMSStitchesMultipartAcrossSMAndME(t *testing.T) {
+	st := &stubStoreBackend{}
+	fullBody := strings.Repeat("Cross-partition multipart SMS verification! ", 5)
+	segs, err := pdu.EncodeSubmit("+8613800138000", fullBody, "", 0x44)
+	if err != nil || len(segs) != 2 {
+		t.Fatalf("EncodeSubmit expected 2 segments, got len=%d err=%v", len(segs), err)
+	}
+	scts := []byte{0x62, 0x21, 0x32, 0x01, 0x52, 0x00, 0x23}
+	part1SM := buildDeliverPDU(t, segs[0].PDUHex, "+8610010", scts)
+	part2ME := buildDeliverPDU(t, segs[1].PDUHex, "+8610010", scts)
+
+	var mu sync.Mutex
+	mem1, mem2, mem3 := "ME", "ME", "ME"
+	// Stage 1: Part 1/2 landed in SM at index 0 before CPMS realignment; Part 2/2 has not arrived yet.
+	meStore := map[int]string{}
+	smStore := map[int]string{0: part1SM}
+	var deleteHistory []string
+
+	storeFor := func(name string) (map[int]string, int) {
+		if name == "SM" {
+			return smStore, 50
+		}
+		return meStore, 255
+	}
+
+	sess, cleanup := startTestBridgeSession(t, st, func(cmd string, _ bool, _ string) (string, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case cmd == "AT+CPMS?":
+			s1, t1 := storeFor(mem1)
+			s2, t2 := storeFor(mem2)
+			s3, t3 := storeFor(mem3)
+			return fmt.Sprintf("\r\n+CPMS: %q,%d,%d,%q,%d,%d,%q,%d,%d\r\nOK\r\n",
+				mem1, len(s1), t1, mem2, len(s2), t2, mem3, len(s3), t3), false
+		case strings.HasPrefix(cmd, "AT+CPMS="):
+			rawArgs := strings.Split(strings.TrimPrefix(cmd, "AT+CPMS="), ",")
+			if len(rawArgs) >= 1 {
+				mem1 = strings.Trim(strings.TrimSpace(rawArgs[0]), `"`)
+			}
+			if len(rawArgs) >= 2 {
+				mem2 = strings.Trim(strings.TrimSpace(rawArgs[1]), `"`)
+			}
+			if len(rawArgs) >= 3 {
+				mem3 = strings.Trim(strings.TrimSpace(rawArgs[2]), `"`)
+			}
+			s1, t1 := storeFor(mem1)
+			s2, t2 := storeFor(mem2)
+			s3, t3 := storeFor(mem3)
+			return fmt.Sprintf("\r\n+CPMS: %d,%d,%d,%d,%d,%d\r\nOK\r\n",
+				len(s1), t1, len(s2), t2, len(s3), t3), false
+		case cmd == "AT+CMGL=4":
+			curStore, _ := storeFor(mem1)
+			var sb strings.Builder
+			sb.WriteString("\r\n")
+			if pduHex, ok := curStore[0]; ok {
+				sb.WriteString(fmt.Sprintf("+CMGL: 0,0,,%d\r\n%s\r\n", len(pduHex)/2-1, pduHex))
+			}
+			sb.WriteString("OK\r\n")
+			return sb.String(), false
+		case strings.HasPrefix(cmd, "AT+CMGD="):
+			var idx int
+			_, _ = fmt.Sscanf(cmd, "AT+CMGD=%d", &idx)
+			curStore, _ := storeFor(mem1)
+			delete(curStore, idx)
+			deleteHistory = append(deleteHistory, fmt.Sprintf("%s:%d", mem1, idx))
+			return "\r\nOK\r\n", false
+		default:
+			return "\r\nOK\r\n", false
+		}
+	})
+	defer cleanup()
+
+	sess.stateMu.Lock()
+	sess.imeiProbed = true
+	sess.smsSendReady = true
+	sess.smsRecvReady = true
+	sess.smsStorage = "ME"
+	sess.smsStorages = []string{"ME", "SM"}
+	sess.stateMu.Unlock()
+
+	// Scan 1 (startup forceDual=true): sees Part 1/2 in SM index 0, holds waiting for Part 2/2.
+	sess.scanStoredSMSLocked(context.Background())
+
+	st.mu.Lock()
+	stage1Count := len(st.storedSMS)
+	st.mu.Unlock()
+	if stage1Count != 0 {
+		t.Fatalf("expected incomplete cross-storage multipart SMS to wait for part 2, got %d", stage1Count)
+	}
+
+	// Stage 2: Part 2/2 arrives in ME at index 0 (same index 0 as SM!); next routine scan (without forceDual)
+	// must still inspect SM because hasPendingMultipart is true, stitch SM:0 + ME:0, and delete both cleanly.
+	mu.Lock()
+	meStore[0] = part2ME
+	mu.Unlock()
+
+	sess.scanStoredSMSLocked(context.Background())
+
+	st.mu.Lock()
+	got := append([]model.TerminalSMSRequest(nil), st.storedSMS...)
+	st.mu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("expected 1 stitched cross-storage SMS, got %d: %+v", len(got), got)
+	}
+	if got[0].Body != fullBody || got[0].ConcatInfo != "2/2" {
+		t.Fatalf("unexpected stitched cross-storage SMS: concat=%q body=%q", got[0].ConcatInfo, got[0].Body)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(meStore) != 0 || len(smStore) != 0 {
+		t.Fatalf("expected both SM:0 and ME:0 deleted from their respective storages, left me=%v sm=%v deletes=%v",
+			meStore, smStore, deleteHistory)
+	}
+	if mem1 != "ME" || mem2 != "ME" || mem3 != "ME" {
+		t.Fatalf("expected CPMS restored to ME/ME/ME after cross-storage delete, got %s/%s/%s", mem1, mem2, mem3)
+	}
+}
+
+func TestColdBootSIMBusyRecoversSMSInitAndDrainsSMOnNextScan(t *testing.T) {
+	st := &stubStoreBackend{}
+	scts := []byte{0x62, 0x21, 0x32, 0x01, 0x55, 0x00, 0x23}
+	segs, err := pdu.EncodeSubmit("+8613800138000", "Queued boot SMS in SM", "", 0x21)
+	if err != nil {
+		t.Fatal(err)
+	}
+	smBootPDU := buildDeliverPDU(t, segs[0].PDUHex, "+8610010", scts)
+
+	var mu sync.Mutex
+	simBusy := true
+	mem1, mem2, mem3 := "SM", "SM", "SM"
+	meStore := map[int]string{}
+	smStore := map[int]string{0: smBootPDU}
+
+	storeFor := func(name string) (map[int]string, int) {
+		if name == "SM" {
+			return smStore, 50
+		}
+		return meStore, 255
+	}
+
+	sess, cleanup := startTestBridgeSession(t, st, func(cmd string, _ bool, _ string) (string, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if simBusy && (strings.HasPrefix(cmd, "AT+CMGF") || strings.HasPrefix(cmd, "AT+CPMS") || strings.HasPrefix(cmd, "AT+CNMI")) {
+			return "\r\n+CMS ERROR: 314\r\n", false
+		}
+		switch {
+		case cmd == "AT+CPMS=?":
+			return "\r\n+CPMS: (\"ME\",\"SM\"),(\"ME\",\"SM\"),(\"ME\",\"SM\")\r\nOK\r\n", false
+		case cmd == "AT+CPMS?":
+			s1, t1 := storeFor(mem1)
+			s2, t2 := storeFor(mem2)
+			s3, t3 := storeFor(mem3)
+			return fmt.Sprintf("\r\n+CPMS: %q,%d,%d,%q,%d,%d,%q,%d,%d\r\nOK\r\n",
+				mem1, len(s1), t1, mem2, len(s2), t2, mem3, len(s3), t3), false
+		case strings.HasPrefix(cmd, "AT+CPMS="):
+			rawArgs := strings.Split(strings.TrimPrefix(cmd, "AT+CPMS="), ",")
+			if len(rawArgs) >= 1 {
+				mem1 = strings.Trim(strings.TrimSpace(rawArgs[0]), `"`)
+			}
+			if len(rawArgs) >= 2 {
+				mem2 = strings.Trim(strings.TrimSpace(rawArgs[1]), `"`)
+			}
+			if len(rawArgs) >= 3 {
+				mem3 = strings.Trim(strings.TrimSpace(rawArgs[2]), `"`)
+			}
+			s1, t1 := storeFor(mem1)
+			s2, t2 := storeFor(mem2)
+			s3, t3 := storeFor(mem3)
+			return fmt.Sprintf("\r\n+CPMS: %d,%d,%d,%d,%d,%d\r\nOK\r\n",
+				len(s1), t1, len(s2), t2, len(s3), t3), false
+		case cmd == "AT+CMGL=4":
+			curStore, _ := storeFor(mem1)
+			var sb strings.Builder
+			sb.WriteString("\r\n")
+			if pduHex, ok := curStore[0]; ok {
+				sb.WriteString(fmt.Sprintf("+CMGL: 0,0,,%d\r\n%s\r\n", len(pduHex)/2-1, pduHex))
+			}
+			sb.WriteString("OK\r\n")
+			return sb.String(), false
+		case strings.HasPrefix(cmd, "AT+CMGD="):
+			var idx int
+			_, _ = fmt.Sscanf(cmd, "AT+CMGD=%d", &idx)
+			curStore, _ := storeFor(mem1)
+			delete(curStore, idx)
+			return "\r\nOK\r\n", false
+		default:
+			return "\r\nOK\r\n", false
+		}
+	})
+	defer cleanup()
+
+	sess.stateMu.Lock()
+	sess.imeiProbed = true
+	sess.stateMu.Unlock()
+
+	// Boot probe while SIM is still busy (+CMS ERROR: 314)
+	sendOK, recvOK := sess.configureSMSModeLocked(context.Background())
+	if sendOK || recvOK {
+		t.Fatalf("expected initial configureSMSModeLocked to fail while SIM busy, got send=%v recv=%v", sendOK, recvOK)
+	}
+
+	// SIM finishes initialization ("SMS DONE"): next scan must auto-recover SMS config to ME and drain SM!
+	mu.Lock()
+	simBusy = false
+	mu.Unlock()
+
+	sess.scanStoredSMSLocked(context.Background())
+
+	caps := sess.Capabilities()
+	if !caps.SMSSend || !caps.SMSReceive || caps.SMSStorage != "ME" || caps.SMSReadyNote != "" {
+		t.Fatalf("expected SMS capabilities to self-heal to ME ready, got %+v", caps)
+	}
+	st.mu.Lock()
+	got := append([]model.TerminalSMSRequest(nil), st.storedSMS...)
+	st.mu.Unlock()
+	if len(got) != 1 || got[0].Body != "Queued boot SMS in SM" {
+		t.Fatalf("expected queued SM boot SMS drained after recovery, got %+v", got)
+	}
+}

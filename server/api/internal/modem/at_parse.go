@@ -364,6 +364,152 @@ func parseCMGL(resp string) []cmglEntry {
 	return entries
 }
 
+type cpmsSlotInfo struct {
+	Storage string
+	Used    int
+	Total   int
+}
+
+type cpmsReadStatus struct {
+	Mem1    cpmsSlotInfo
+	Mem2    cpmsSlotInfo
+	Mem3    cpmsSlotInfo
+	HasLine bool
+}
+
+// parseCPMSReadStatus parses 3GPP TS 27.005 §3.2.2 AT+CPMS? read responses such as:
+//
+//	+CPMS: "ME",0,255,"ME",0,255,"SM",4,50
+func parseCPMSReadStatus(resp string) cpmsReadStatus {
+	for _, rawLine := range strings.Split(strings.ReplaceAll(resp, "\r", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(strings.ToUpper(line), "+CPMS:") {
+			continue
+		}
+		rest := strings.TrimSpace(line[6:])
+		if rest == "" || strings.Contains(rest, "(") {
+			continue
+		}
+		parts := strings.Split(rest, ",")
+		var slots []cpmsSlotInfo
+		for i := 0; i < len(parts) && len(slots) < 3; {
+			tok := strings.Trim(strings.TrimSpace(parts[i]), `"`)
+			if tok == "" {
+				i++
+				continue
+			}
+			if _, err := strconv.Atoi(tok); err == nil {
+				// Numeric-only +CPMS write response (+CPMS: 0,50,0,50,0,50), not a named AT+CPMS? read status.
+				break
+			}
+			slot := cpmsSlotInfo{
+				Storage: strings.ToUpper(tok),
+				Used:    -1,
+				Total:   -1,
+			}
+			i++
+			if i < len(parts) {
+				if u, err := strconv.Atoi(strings.TrimSpace(parts[i])); err == nil {
+					slot.Used = u
+					i++
+					if i < len(parts) {
+						if tot, err2 := strconv.Atoi(strings.TrimSpace(parts[i])); err2 == nil {
+							slot.Total = tot
+							i++
+						}
+					}
+				}
+			}
+			slots = append(slots, slot)
+		}
+		if len(slots) == 0 {
+			continue
+		}
+		out := cpmsReadStatus{
+			Mem1:    slots[0],
+			Mem2:    cpmsSlotInfo{Used: -1, Total: -1},
+			Mem3:    cpmsSlotInfo{Used: -1, Total: -1},
+			HasLine: true,
+		}
+		if len(slots) >= 2 {
+			out.Mem2 = slots[1]
+		}
+		if len(slots) >= 3 {
+			out.Mem3 = slots[2]
+		}
+		return out
+	}
+	return cpmsReadStatus{
+		Mem1: cpmsSlotInfo{Used: -1, Total: -1},
+		Mem2: cpmsSlotInfo{Used: -1, Total: -1},
+		Mem3: cpmsSlotInfo{Used: -1, Total: -1},
+	}
+}
+
+// parseCPMSWriteCounts parses AT+CPMS=<mem1>[,...] set responses such as:
+//
+//	+CPMS: 4,50,0,255,4,50
+func parseCPMSWriteCounts(resp string) (used1 int, total1 int, hasLine bool) {
+	for _, rawLine := range strings.Split(strings.ReplaceAll(resp, "\r", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(strings.ToUpper(line), "+CPMS:") {
+			continue
+		}
+		rest := strings.TrimSpace(line[6:])
+		if rest == "" || strings.Contains(rest, "(") {
+			continue
+		}
+		parts := strings.Split(rest, ",")
+		idx := 0
+		if idx < len(parts) {
+			first := strings.Trim(strings.TrimSpace(parts[idx]), `"`)
+			if _, err := strconv.Atoi(first); err != nil && first != "" {
+				idx++
+			}
+		}
+		u1, t1 := -1, -1
+		if idx < len(parts) {
+			if v, err := strconv.Atoi(strings.TrimSpace(parts[idx])); err == nil {
+				u1 = v
+			}
+		}
+		if idx+1 < len(parts) {
+			if v, err := strconv.Atoi(strings.TrimSpace(parts[idx+1])); err == nil {
+				t1 = v
+			}
+		}
+		return u1, t1, true
+	}
+	return -1, -1, false
+}
+
+// extractPhysicalCPMSStorages extracts advertised physical SMS storages ("ME", "SM")
+// from an AT+CPMS=? capability response; returns nil when none were explicitly quoted.
+func extractPhysicalCPMSStorages(resp string) []string {
+	upper := strings.ToUpper(resp)
+	var found []string
+	for _, st := range []string{"ME", "SM"} {
+		if strings.Contains(upper, `"`+st+`"`) {
+			found = append(found, st)
+		}
+	}
+	return found
+}
+
+// parseCMTIStorage extracts the storage name (e.g. "SM" or "ME") from a +CMTI: "<mem>",<index> URC.
+func parseCMTIStorage(line string) string {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(strings.ToUpper(trimmed), "+CMTI:") {
+		return ""
+	}
+	rest := strings.TrimSpace(trimmed[6:])
+	parts := strings.SplitN(rest, ",", 2)
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.ToUpper(strings.Trim(strings.TrimSpace(parts[0]), `"`))
+}
+
 func parseCMSNumericError(raw string) (int, bool) {
 	msg := strings.TrimSpace(raw)
 	lower := strings.ToLower(msg)
