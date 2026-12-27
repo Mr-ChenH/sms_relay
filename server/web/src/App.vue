@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, UnauthorizedError } from './api'
+import AppIcon from './components/AppIcon.vue'
 import AppShell from './components/AppShell.vue'
 import ComposeSmsDrawer from './components/ComposeSmsDrawer.vue'
 import ConfirmModal from './components/ConfirmModal.vue'
@@ -11,6 +12,7 @@ import {
   parseServerDateTimeLocalInput,
   syncServerClock,
   syncServerTimestamp,
+  syncedNowMs,
   toServerDateTimeLocalInput,
   useServerClock
 } from './composables/useServerClock'
@@ -54,9 +56,14 @@ import type {
 import { BrowserCallAudio, type AudioBridgeStatus } from './utils/callAudio'
 import {
   auditMatchesDeviceScope,
+  computeCallElapsedSec,
+  formatCallDuration,
   formatDeviceSlotLabel,
+  formatLogTime,
+  getCallAnswerSupport,
   primaryNavPage,
   sanitizeCsvCell,
+  shortDeviceName,
   sortDevices,
   VALID_PAGES
 } from './utils/ui'
@@ -221,9 +228,59 @@ callAudio.onStatusChange((nextStatus) => {
 const activeCall = computed<CallRecord | null>(
   () => calls.value.find((item) => ['dialing', 'ringing', 'early_media', 'answering', 'active', 'ending'].includes(item.state)) ?? null
 )
+const callNowMs = ref(syncedNowMs())
+let callClockTimer: number | null = null
+watch(
+  () => (activeCall.value ? `${activeCall.value.id}:${activeCall.value.state}` : ''),
+  (key) => {
+    callNowMs.value = syncedNowMs()
+    if (key) {
+      if (callClockTimer === null) {
+        callClockTimer = window.setInterval(() => {
+          callNowMs.value = syncedNowMs()
+        }, 1000)
+      }
+    } else if (callClockTimer !== null) {
+      window.clearInterval(callClockTimer)
+      callClockTimer = null
+    }
+  },
+  { immediate: true }
+)
+const activeCallAnswerSupport = computed(() => getCallAnswerSupport(activeCall.value, devices.value))
+const activeCallElapsedText = computed(() =>
+  formatCallDuration(computeCallElapsedSec(activeCall.value, callNowMs.value))
+)
+const activeCallStartTimeText = computed(() => {
+  const raw = activeCall.value?.startedAt
+  if (!raw) return ''
+  const formatted = formatLogTime(raw)
+  return formatted === '-' ? '' : formatted
+})
+const activeCallStatusLabel = computed(() => {
+  const cur = activeCall.value
+  if (!cur) return ''
+  switch (cur.state) {
+    case 'dialing':
+      return '正在呼叫'
+    case 'ringing':
+      return cur.direction === 'incoming' ? '来电振铃中' : '对方振铃中'
+    case 'early_media':
+      return '早期媒体已接通'
+    case 'answering':
+      return '正在接听'
+    case 'active':
+      return '通话中'
+    case 'ending':
+      return '正在挂断'
+    default:
+      return cur.state
+  }
+})
 
 const toolDeviceId = ref('')
 const toolATCommand = ref('AT+CSQ')
+const toolUssdCode = ref('*100#')
 const toolResult = ref('')
 const activeToolCommandId = ref('')
 const lastDispatchedCommandId = ref('')
@@ -251,10 +308,10 @@ const esimSubscriptionForm = ref<SubscriptionFormState>({
   note: ''
 })
 
-const SINGLE_SLOT_PAGES: Page[] = ['dialer', 'esim', 'tools']
+const SINGLE_SLOT_PAGES: Page[] = ['dialer', 'dialer-settings', 'esim', 'tools']
 const activePrimaryWorkspace = computed(() => primaryNavPage(page.value))
 const allowAllScopeOnPage = computed(() => !SINGLE_SLOT_PAGES.includes(page.value))
-const showDevicePickerOnPage = computed(() => !['routes', 'backup'].includes(page.value))
+const showDevicePickerOnPage = computed(() => !['routes', 'mcp', 'backup'].includes(page.value))
 const scopedProfileTabCount = computed(() =>
   globalDeviceScope.value === 'all'
     ? profiles.value.length
@@ -735,6 +792,16 @@ function openDeviceTools(deviceId: string) {
   page.value = 'tools'
 }
 
+function openToolsWithUssd(code: string) {
+  if (code.trim()) {
+    toolUssdCode.value = code.trim()
+  }
+  page.value = 'tools'
+  if (code.trim()) {
+    void sendUssdAction(code.trim(), false, false)
+  }
+}
+
 function jumpToEditProfile(profile: EsimProfile) {
   if (profile.deviceId) {
     selectedDeviceId.value = profile.deviceId
@@ -1190,6 +1257,7 @@ async function loadPageData(target: Page) {
       await loadDevices()
       break
     case 'dialer':
+    case 'dialer-settings':
       await loadDialerPage()
       break
     case 'send':
@@ -1197,6 +1265,7 @@ async function loadPageData(target: Page) {
       await loadSmsPage()
       break
     case 'routes':
+    case 'mcp':
       await loadRoutesPage()
       break
     case 'esim':
@@ -2039,6 +2108,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('smshub:unauthorized', onUnauthorized)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   if (fallbackTimer !== undefined) window.clearInterval(fallbackTimer)
+  if (callClockTimer !== null) window.clearInterval(callClockTimer)
   if (smsRefreshDebounce !== null) window.clearTimeout(smsRefreshDebounce)
   if (profileRefreshDebounce !== null) window.clearTimeout(profileRefreshDebounce)
   if (vowifiStateRefreshDebounce !== null) window.clearTimeout(vowifiStateRefreshDebounce)
@@ -2072,27 +2142,54 @@ onBeforeUnmount(() => {
     @open-compose="openComposeDrawer()"
     @logout="handleLogout"
   >
-    <template v-if="activePrimaryWorkspace === 'esim' || activePrimaryWorkspace === 'tools'" #subnav>
-      <div v-if="activePrimaryWorkspace === 'esim'" class="topbar-seg" role="tablist" aria-label="eSIM 与保号视图切换">
-        <button :class="['topbar-seg-tab', { active: page === 'esim' }]" type="button" @click="page = 'esim'">
-          切卡与下载
+    <template
+      v-if="['dialer', 'esim', 'devices', 'routes'].includes(activePrimaryWorkspace)"
+      #subnav
+    >
+      <div v-if="activePrimaryWorkspace === 'dialer'" class="topbar-seg" role="tablist" aria-label="通话视图切换">
+        <button :class="['topbar-seg-tab', { active: page === 'dialer' }]" type="button" @click="page = 'dialer'">
+          拨号与通话
         </button>
-        <button :class="['topbar-seg-tab', { active: page === 'esim-profiles' }]" type="button" @click="page = 'esim-profiles'">
-          号码台账 ({{ scopedProfileTabCount }})
-        </button>
-        <button :class="['topbar-seg-tab', { active: page === 'esim-subscriptions' }]" type="button" @click="page = 'esim-subscriptions'">
-          保活月历 ({{ scopedSubscriptionTabCount }})
+        <button :class="['topbar-seg-tab', { active: page === 'dialer-settings' }]" type="button" @click="page = 'dialer-settings'">
+          VoWiFi 与翻译
         </button>
       </div>
-      <div v-else-if="activePrimaryWorkspace === 'tools'" class="topbar-seg" role="tablist" aria-label="诊断与审计视图切换">
+      <div v-else-if="activePrimaryWorkspace === 'esim'" class="topbar-seg" role="tablist" aria-label="卡与保号视图切换">
+        <button
+          :class="['topbar-seg-tab', { active: page === 'esim' || page === 'esim-profiles' }]"
+          type="button"
+          @click="page = 'esim'"
+        >
+          SIM / eSIM 卡池 ({{ scopedProfileTabCount }})
+        </button>
+        <button :class="['topbar-seg-tab', { active: page === 'esim-subscriptions' }]" type="button" @click="page = 'esim-subscriptions'">
+          保活排期月历 ({{ scopedSubscriptionTabCount }})
+        </button>
+      </div>
+      <div v-else-if="activePrimaryWorkspace === 'devices'" class="topbar-seg" role="tablist" aria-label="硬件与运维视图切换">
+        <button :class="['topbar-seg-tab', { active: page === 'devices' }]" type="button" @click="page = 'devices'">
+          终端与桥接 ({{ devices.length }})
+        </button>
         <button :class="['topbar-seg-tab', { active: page === 'tools' }]" type="button" @click="page = 'tools'">
-          设备诊断
+          AT 诊断与 USSD
         </button>
-        <button :class="['topbar-seg-tab', { active: page === 'logs' }]" type="button" @click="page = 'logs'">
-          运行日志 ({{ scopedLogsTabCount }})
+        <button
+          :class="['topbar-seg-tab', { active: page === 'logs' || page === 'audit' }]"
+          type="button"
+          @click="page = page === 'audit' ? 'audit' : 'logs'"
+        >
+          日志与审计 ({{ page === 'audit' ? scopedAuditTabCount : scopedLogsTabCount }})
         </button>
-        <button :class="['topbar-seg-tab', { active: page === 'audit' }]" type="button" @click="page = 'audit'">
-          操作审计 ({{ scopedAuditTabCount }})
+      </div>
+      <div v-else-if="activePrimaryWorkspace === 'routes'" class="topbar-seg" role="tablist" aria-label="集成与系统视图切换">
+        <button :class="['topbar-seg-tab', { active: page === 'routes' }]" type="button" @click="page = 'routes'">
+          消息转发与路由
+        </button>
+        <button :class="['topbar-seg-tab', { active: page === 'mcp' }]" type="button" @click="page = 'mcp'">
+          AI / MCP 接入
+        </button>
+        <button :class="['topbar-seg-tab', { active: page === 'backup' }]" type="button" @click="page = 'backup'">
+          备份与迁移
         </button>
       </div>
     </template>
@@ -2127,6 +2224,7 @@ onBeforeUnmount(() => {
       :refresh-tick="globalRefreshTick"
       @rename="renameDevice"
       @delete-device="deleteDeviceRecord"
+      @run-command="runDiagnosticCommand"
       @refresh="loadAll({ background: false })"
       @open-tools="(id?: string) => navigateTo('tools', id)"
       @open-esim="(id: string) => navigateTo('esim', id)"
@@ -2137,7 +2235,8 @@ onBeforeUnmount(() => {
     />
 
     <DialerPage
-      v-else-if="page === 'dialer'"
+      v-else-if="page === 'dialer' || page === 'dialer-settings'"
+      :mode="page === 'dialer-settings' ? 'settings' : 'call'"
       v-model:selected-device-id="selectedDeviceId"
       v-model:dial-number="dialNumber"
       v-model:dial-channel="dialChannel"
@@ -2171,6 +2270,8 @@ onBeforeUnmount(() => {
       @disconnect-vo-wi-fi="disconnectVoWiFiAction"
       @send-ussd="sendUssdAction"
       @jump-sms="(devId, phone) => openComposeDrawer(devId, phone)"
+      @open-settings="page = 'dialer-settings'"
+      @open-tools-ussd="openToolsWithUssd"
     />
 
     <SmsInboxPage
@@ -2197,7 +2298,8 @@ onBeforeUnmount(() => {
     />
 
     <RoutesPage
-      v-else-if="page === 'routes'"
+      v-else-if="page === 'routes' || page === 'mcp'"
+      :mode="page === 'mcp' ? 'mcp' : 'forwarding'"
       v-model:apprise-services="appriseServices"
       v-model:channels="channels"
       v-model:rules="rules"
@@ -2238,6 +2340,7 @@ onBeforeUnmount(() => {
       :deleting-id="profileDeletingId"
       :initial-query="profileInitialQuery"
       @refresh="loadAll({ background: false })"
+      @open-cards="page = 'esim'"
       @save="saveProfileMetadata"
       @enable-profile="(profile: EsimProfile) => createProfileCommand(profile, 'esim_enable_profile')"
       @configure-subscription="openSubscriptionForProfile"
@@ -2269,10 +2372,15 @@ onBeforeUnmount(() => {
       :commands="commands"
       :result="toolResult"
       :last-dispatched-command-id="lastDispatchedCommandId"
+      :ussd-busy="ussdBusy"
+      :ussd-response="currentUssdResponse"
+      :initial-ussd-code="toolUssdCode"
       @run-command="runDiagnosticCommand"
+      @send-ussd="sendUssdAction"
       @refresh="loadAll({ background: false })"
       @inspect-logs="inspectCommandLogs"
       @inspect-audit="inspectCommandAudit"
+      @open-devices="page = 'devices'"
     />
 
     <LogsPage
@@ -2287,6 +2395,7 @@ onBeforeUnmount(() => {
       @clear-context="logsFocusContext = null"
       @return-to-command="returnToDiagnosticCommand"
       @inspect-audit="inspectAuditFromContext"
+      @switch-audit="page = 'audit'"
     />
 
     <AuditPage
@@ -2301,6 +2410,7 @@ onBeforeUnmount(() => {
       @clear-context="auditFocusContext = null"
       @return-to-command="returnToDiagnosticCommand"
       @inspect-logs="inspectLogsFromContext"
+      @switch-logs="page = 'logs'"
     />
 
     <BackupPage v-else-if="page === 'backup'" @restored="onBackupRestored" />
@@ -2386,15 +2496,46 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Global Incoming / Active Call Floating Banner -->
-    <div v-if="activeCall && page !== 'dialer'" :class="['global-call-floater', { 'is-ringing': activeCall.state === 'ringing' }]">
+    <div
+      v-if="activeCall && page !== 'dialer'"
+      :class="['global-call-floater', `is-${activeCall.state}`]"
+      role="status"
+      aria-live="polite"
+    >
       <div class="global-call-head">
-        <span>{{ activeCall.direction === 'incoming' ? '↙ 来电呼叫' : '↗ 正在通话' }} · {{ activeCall.deviceName }}</span>
-        <span class="status info">{{ activeCall.channel === 'vowifi' ? 'VoWiFi' : '蜂窝' }}</span>
+        <div class="global-call-title">
+          <span :class="['global-call-dot', `is-${activeCall.state}`]"></span>
+          <span class="global-call-direction">{{ activeCall.direction === 'incoming' ? '↙ 来电呼叫' : '↗ 呼出通话' }}</span>
+          <span class="global-call-sep">·</span>
+          <span class="global-call-device" :title="activeCall.deviceName">{{ shortDeviceName(activeCall.deviceName, 14) }}</span>
+        </div>
+        <span :class="['status', activeCall.channel === 'vowifi' ? 'info' : 'gray']">
+          {{ activeCall.channel === 'vowifi' ? 'VoWiFi' : '蜂窝' }}
+        </span>
       </div>
-      <div class="global-call-num mono">{{ activeCall.remoteNumber }}</div>
+      <div class="global-call-main">
+        <div class="global-call-num mono">{{ activeCall.remoteNumber }}</div>
+        <div class="global-call-timer mono" :title="activeCallStatusLabel">
+          <AppIcon name="clock" :size="13" />
+          <span>{{ activeCallElapsedText }}</span>
+        </div>
+      </div>
+      <div class="global-call-meta">
+        <span>{{ activeCallStatusLabel }}</span>
+        <span v-if="activeCallStartTimeText" class="mono">
+          · {{ activeCall.direction === 'incoming' ? '来电' : '发起' }} {{ activeCallStartTimeText }}
+        </span>
+      </div>
+      <div
+        v-if="activeCall.direction === 'incoming' && activeCall.state === 'ringing' && !activeCallAnswerSupport.canAnswer"
+        class="global-call-hint"
+      >
+        <AppIcon name="info" :size="13" />
+        <span>{{ activeCallAnswerSupport.hint }}</span>
+      </div>
       <div class="global-call-actions">
         <button
-          v-if="activeCall.direction === 'incoming' && activeCall.state === 'ringing'"
+          v-if="activeCall.direction === 'incoming' && activeCall.state === 'ringing' && activeCallAnswerSupport.canAnswer"
           class="btn call-answer-btn"
           type="button"
           @click="answerCallAction(activeCall.id)"

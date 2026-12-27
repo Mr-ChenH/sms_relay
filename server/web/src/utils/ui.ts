@@ -1,5 +1,5 @@
 import { formatInServerTimezone } from '../composables/useServerClock'
-import type { AuditLog, Device, DeviceCommand, EsimProfile, Page } from '../types'
+import type { AuditLog, CallRecord, CapabilityState, Device, DeviceCommand, EsimProfile, Page } from '../types'
 
 const shortDateTimeOptions: Intl.DateTimeFormatOptions = {
   month: '2-digit',
@@ -343,26 +343,191 @@ export function extractVerificationCode(body: string, tag = ''): string {
   return pool[0]?.code || ''
 }
 
+export function formatCallDuration(sec: number): string {
+  const s = Math.max(0, Math.floor(sec || 0))
+  const hh = Math.floor(s / 3600)
+  const mm = String(Math.floor((s % 3600) / 60)).padStart(2, '0')
+  const ss = String(s % 60).padStart(2, '0')
+  return hh > 0 ? `${hh}:${mm}:${ss}` : `${mm}:${ss}`
+}
+
+export function computeCallElapsedSec(call: CallRecord | null | undefined, nowMs: number): number {
+  if (!call) return 0
+  if (call.state === 'active') {
+    const answeredMs = call.answeredAt ? Date.parse(call.answeredAt) : Number.NaN
+    if (!Number.isNaN(answeredMs)) {
+      return Math.max(call.durationSec || 0, Math.floor((nowMs - answeredMs) / 1000))
+    }
+    return Math.max(0, call.durationSec || 0)
+  }
+  const startedMs = call.startedAt ? Date.parse(call.startedAt) : Number.NaN
+  if (!Number.isNaN(startedMs)) {
+    return Math.max(0, Math.floor((nowMs - startedMs) / 1000))
+  }
+  return Math.max(0, call.durationSec || 0)
+}
+
+export function getDeviceCellularVoiceState(device?: Device | null): CapabilityState {
+  if (!device) return 'unknown'
+  if (device.capabilities?.cellularVoiceState) {
+    return device.capabilities.cellularVoiceState
+  }
+  if (device.capabilities) {
+    return device.capabilities.cellularVoice ? 'supported' : 'unsupported'
+  }
+  const upper = (device.hardwareModel || '').toUpperCase()
+  if (!upper) return 'unknown'
+  if (upper.includes('ML307R-DL') || upper.includes('ML307A') || upper.includes('ML307B')) return 'supported'
+  if (upper.includes('ML307R')) return 'unsupported'
+  if (upper.includes('EC20CEFAG') || upper.includes('EC20CEFA') || upper.includes('EC20CEFILG')) return 'supported'
+  if (upper.includes('EC20CFD') || upper.includes('EC20CEFD') || upper.includes('EC20CEHCLG-CB') || upper.includes('EC20CEHDLG-CB')) {
+    return 'unsupported'
+  }
+  if (upper.includes('AIR780EHV') || upper.includes('AIR780EPV') || upper.includes('AIR780EHM') || upper.includes('AIR724')) {
+    return 'supported'
+  }
+  if (upper.includes('AIR780E') || upper.includes('ME906E') || upper.includes('LT4112')) return 'unsupported'
+  return 'unknown'
+}
+
+export interface CallAnswerSupport {
+  canAnswer: boolean
+  canAttemptInDialer: boolean
+  state: CapabilityState
+  modelLabel: string
+  hint: string
+}
+
+export function getCallAnswerSupport(call: CallRecord | null | undefined, devices: Device[]): CallAnswerSupport {
+  if (!call) {
+    return { canAnswer: false, canAttemptInDialer: false, state: 'unknown', modelLabel: '', hint: '' }
+  }
+  if (call.channel === 'vowifi') {
+    return { canAnswer: true, canAttemptInDialer: true, state: 'supported', modelLabel: '', hint: '' }
+  }
+  const dev = devices.find((d) => d.id === call.deviceId) ?? null
+  const state = getDeviceCellularVoiceState(dev)
+  const modelLabel = extractModemModel(dev?.hardwareModel)
+  if (state === 'supported') {
+    return { canAnswer: true, canAttemptInDialer: true, state, modelLabel, hint: '' }
+  }
+  if (state === 'unsupported') {
+    return {
+      canAnswer: false,
+      canAttemptInDialer: false,
+      state,
+      modelLabel,
+      hint: modelLabel ? `${modelLabel} 不支持蜂窝接听，仅支持拒接` : '当前模组不支持蜂窝接听，仅支持拒接'
+    }
+  }
+  return {
+    canAnswer: false,
+    canAttemptInDialer: true,
+    state,
+    modelLabel,
+    hint: modelLabel ? `${modelLabel} 未确认蜂窝语音，仅建议拒接或前往拨号台` : '当前模组未确认支持蜂窝接听'
+  }
+}
+
+export interface DeviceCapabilityBadge {
+  key: string
+  label: string
+  state: CapabilityState
+  detail: string
+}
+
+export function getDeviceCapabilityBadges(device?: Device | null): DeviceCapabilityBadge[] {
+  if (!device) return []
+  const caps = device.capabilities
+  const voiceState = getDeviceCellularVoiceState(device)
+  const smsOk = caps ? caps.smsReceive || caps.smsSend : true
+  const esimState: CapabilityState = caps?.esimState || (caps ? (caps.esim ? 'supported' : 'unsupported') : 'unknown')
+  const vowifiState: CapabilityState =
+    device.vowifiStatus === 'registered'
+      ? 'supported'
+      : caps?.vowifiState || (caps ? (caps.vowifi ? 'supported' : 'unsupported') : 'unknown')
+  const pingState: CapabilityState = caps?.dataPingState || (caps ? (caps.dataPing ? 'supported' : 'unsupported') : 'unknown')
+  const ussdState: CapabilityState = caps?.ussdState || (caps ? (caps.ussd ? 'supported' : 'unsupported') : 'unknown')
+
+  return [
+    {
+      key: 'sms',
+      label: '短信',
+      state: smsOk ? 'supported' : 'unsupported',
+      detail: caps?.smsReadyNote || (smsOk ? '支持收发短信' : '短信能力未就绪')
+    },
+    {
+      key: 'voice',
+      label: '蜂窝语音',
+      state: voiceState,
+      detail:
+        voiceState === 'supported'
+          ? '支持蜂窝语音拨打与接听'
+          : voiceState === 'unsupported'
+            ? '数传模组，不支持蜂窝基站语音'
+            : '蜂窝语音能力尚未实测确认'
+    },
+    {
+      key: 'vowifi',
+      label: 'VoWiFi',
+      state: vowifiState,
+      detail:
+        device.vowifiStatus === 'registered'
+          ? 'Wi-Fi Calling 已注册'
+          : vowifiState === 'unsupported'
+            ? '当前模组不支持 SIM APDU 鉴权，无法启用 VoWiFi'
+            : '支持通过 SIM EAP-AKA 配置 Wi-Fi Calling（取决于运营商）'
+    },
+    {
+      key: 'esim',
+      label: 'eSIM',
+      state: esimState,
+      detail:
+        esimState === 'supported'
+          ? '已识别 SGP.22 eUICC 芯片，支持切卡与下载'
+          : esimState === 'unsupported'
+            ? '普通实体 SIM 或不支持 eSIM APDU'
+            : 'eSIM 能力待探测'
+    },
+    {
+      key: 'ping',
+      label: '流量 Ping',
+      state: pingState,
+      detail: pingState === 'supported' ? '支持蜂窝 AT Ping 流量保活' : '未适配蜂窝 AT Ping 指令'
+    },
+    {
+      key: 'ussd',
+      label: 'USSD',
+      state: ussdState,
+      detail: ussdState === 'supported' ? '支持蜂窝/IMS USSD 查询' : ussdState === 'unsupported' ? '不支持蜂窝 USSD' : 'USSD 能力取决于模组固件与运营商'
+    }
+  ]
+}
+
 export const VALID_PAGES: Page[] = [
   'overview',
-  'devices',
-  'dialer',
   'sms',
   'send',
+  'dialer',
+  'dialer-settings',
   'esim',
   'esim-profiles',
   'esim-subscriptions',
-  'routes',
+  'devices',
   'tools',
   'logs',
   'audit',
+  'routes',
+  'mcp',
   'backup'
 ]
 
 export function primaryNavPage(page: Page): Page {
   if (page === 'send') return 'sms'
+  if (page === 'dialer-settings') return 'dialer'
   if (page === 'esim-profiles' || page === 'esim-subscriptions') return 'esim'
-  if (page === 'logs' || page === 'audit') return 'tools'
+  if (page === 'tools' || page === 'logs' || page === 'audit') return 'devices'
+  if (page === 'mcp' || page === 'backup') return 'routes'
   return page
 }
 
@@ -376,20 +541,17 @@ export interface NavItemSpec {
 }
 
 export const navItems: NavItemSpec[] = [
-  { page: 'overview', icon: 'dashboard', label: '运行总览', shortLabel: '总览', group: '核心工作台', section: '核心工作台' },
-  { page: 'sms', icon: 'inbox', label: '短信中心', shortLabel: '短信', group: '核心工作台' },
-  { page: 'dialer', icon: 'phone', label: '电话与 VoWiFi', shortLabel: '电话', group: '核心工作台' },
-  { page: 'esim', icon: 'sim', label: 'eSIM 与保号', shortLabel: 'eSIM', group: '核心工作台' },
-  { page: 'devices', icon: 'cpu', label: '终端与桥接', shortLabel: '终端', group: '核心工作台' },
-  { page: 'routes', icon: 'route', label: 'Hermes 联动', shortLabel: '联动', group: '系统与运维', section: '系统与运维' },
-  { page: 'tools', icon: 'terminal', label: '诊断与审计', shortLabel: '运维', group: '系统与运维' },
-  { page: 'backup', icon: 'database', label: '备份与迁移', shortLabel: '备份', group: '系统与运维' }
+  { page: 'overview', icon: 'dashboard', label: '概览', shortLabel: '概览', group: '通信工作台', section: '通信工作台' },
+  { page: 'sms', icon: 'inbox', label: '短信', shortLabel: '短信', group: '通信工作台' },
+  { page: 'dialer', icon: 'phone', label: '通话', shortLabel: '通话', group: '通信工作台' },
+  { page: 'esim', icon: 'sim', label: '卡与保号', shortLabel: '卡池', group: '卡与硬件', section: '卡与硬件' },
+  { page: 'devices', icon: 'cpu', label: '硬件与运维', shortLabel: '硬件', group: '卡与硬件' },
+  { page: 'routes', icon: 'route', label: '集成与系统', shortLabel: '系统', group: '系统配置', section: '系统配置' }
 ]
 
 export const mobileBottomNavItems: NavItemSpec[] = [
-  navItems[0], // 总览
+  navItems[0], // 概览
   navItems[1], // 短信
-  navItems[2], // 电话
-  navItems[3], // eSIM
-  navItems[6]  // 运维
+  navItems[2], // 通话
+  navItems[3]  // 卡池
 ]

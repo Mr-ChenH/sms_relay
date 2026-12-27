@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"sms-forwarding/server/api/internal/model"
 )
 
 // CellularCallEvent notifies listeners of AT cellular voice call state changes.
@@ -59,6 +61,10 @@ func (s *SlotSession) AnswerCellular(ctx context.Context) error {
 	if !s.IsActive() {
 		return errors.New("模组插槽当前离线")
 	}
+	voiceState := s.CurrentDriver().CellularVoiceState(s.ModemModel())
+	if voiceState == model.CapabilityUnsupported {
+		return fmt.Errorf("当前 %s 数传模组不支持蜂窝语音接听，仅支持来电提醒与拒接", s.ModemModel())
+	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	resp, err := s.wire.ExecAT(ctx, "ATA", 6*time.Second)
@@ -66,7 +72,11 @@ func (s *SlotSession) AnswerCellular(ctx context.Context) error {
 		return err
 	}
 	if done, ok := hasCompleteATFinalResponse(resp); !done || !ok {
-		return fmt.Errorf("接听失败: %s", extractATErrorSummary(resp))
+		summary := extractATErrorSummary(resp)
+		if voiceState != model.CapabilitySupported {
+			return fmt.Errorf("接听失败: %s（对方可能已挂断，或当前 %s 模组不支持蜂窝语音接听）", summary, s.ModemModel())
+		}
+		return fmt.Errorf("接听失败: %s", summary)
 	}
 	return nil
 }

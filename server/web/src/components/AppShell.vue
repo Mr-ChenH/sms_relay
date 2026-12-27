@@ -365,39 +365,22 @@ onBeforeUnmount(() => {
       </div>
 
       <nav class="nav" aria-label="主导航">
-        <div class="nav-label">核心工作台</div>
-        <button
-          v-for="item in navItems.slice(0, 5)"
-          :key="item.page"
-          :class="['nav-item', { active: activePrimaryPage === item.page }]"
-          type="button"
-          :title="sidebarCollapsed ? item.label : undefined"
-          :aria-label="sidebarCollapsed ? item.label : undefined"
-          @click="selectNav(item.page)"
-        >
-          <AppIcon :name="item.icon" :size="16" />
-          <span class="nav-item-text">{{ item.label }}</span>
-          <span v-if="navBadge(item.page)" :class="['nav-badge', `is-${navBadge(item.page)?.tone}`]">
-            {{ navBadge(item.page)?.text }}
-          </span>
-        </button>
-
-        <div class="nav-label">系统与运维</div>
-        <button
-          v-for="item in navItems.slice(5)"
-          :key="item.page"
-          :class="['nav-item', { active: activePrimaryPage === item.page }]"
-          type="button"
-          :title="sidebarCollapsed ? item.label : undefined"
-          :aria-label="sidebarCollapsed ? item.label : undefined"
-          @click="selectNav(item.page)"
-        >
-          <AppIcon :name="item.icon" :size="16" />
-          <span class="nav-item-text">{{ item.label }}</span>
-          <span v-if="navBadge(item.page)" :class="['nav-badge', `is-${navBadge(item.page)?.tone}`]">
-            {{ navBadge(item.page)?.text }}
-          </span>
-        </button>
+        <template v-for="item in navItems" :key="item.page">
+          <div v-if="item.section" class="nav-label">{{ item.section }}</div>
+          <button
+            :class="['nav-item', { active: activePrimaryPage === item.page }]"
+            type="button"
+            :title="sidebarCollapsed ? item.label : undefined"
+            :aria-label="sidebarCollapsed ? item.label : undefined"
+            @click="selectNav(item.page)"
+          >
+            <AppIcon :name="item.icon" :size="16" />
+            <span class="nav-item-text">{{ item.label }}</span>
+            <span v-if="navBadge(item.page)" :class="['nav-badge', `is-${navBadge(item.page)?.tone}`]">
+              {{ navBadge(item.page)?.text }}
+            </span>
+          </button>
+        </template>
       </nav>
 
       <!-- Mobile-only live server clock & terminal switcher inside drawer -->
@@ -434,12 +417,19 @@ onBeforeUnmount(() => {
         />
       </div>
 
-      <div class="sidebar-footer" :title="onlineCount > 0 ? `${onlineCount} 路模组在线` : '暂无在线模组'">
+      <div
+        class="sidebar-footer"
+        role="button"
+        tabindex="0"
+        :title="`${onlineCount > 0 ? `${onlineCount} 路模组在线` : '暂无在线模组'} · ${liveClock.tooltip}`"
+        @click="toggleClockExpanded"
+        @keydown.enter="toggleClockExpanded"
+      >
         <span :class="['sidebar-dot', onlineCount > 0 ? 'is-online' : 'is-offline']"></span>
         <div class="sidebar-footer-copy">
           <b>{{ onlineCount > 0 ? `${onlineCount} 路模组在线` : '离线待机' }}</b>
           <small>
-            {{ wsConnected ? '实时同步' : '轮询同步' }} · <span class="mono tabular-nums">{{ liveClock.hms }}</span>
+            {{ wsConnected ? '实时同步' : '轮询同步' }} · <span class="mono tabular-nums">{{ clockExpanded ? liveClock.compact : liveClock.hms }}</span>
           </small>
         </div>
       </div>
@@ -462,22 +452,6 @@ onBeforeUnmount(() => {
         <b class="topbar-mobile-title">{{ currentNav?.shortLabel || 'SMS Hub' }}</b>
 
         <div class="topbar-right">
-          <button
-            class="topbar-clock hide-xs"
-            type="button"
-            :title="liveClock.tooltip"
-            :aria-label="liveClock.tooltip"
-            @click="toggleClockExpanded"
-          >
-            <AppIcon name="clock" :size="13" class="topbar-clock-icon" />
-            <span class="mono tabular-nums topbar-clock-time">
-              {{ clockExpanded ? liveClock.full : liveClock.compact }}
-            </span>
-            <span v-if="liveClock.tzDisplay" class="mono topbar-clock-tz hide-tablet">
-              {{ liveClock.tzDisplay }}
-            </span>
-          </button>
-
           <UiSelect
             v-if="devicePickerVisible"
             v-model="pickerValue"
@@ -615,6 +589,17 @@ onBeforeUnmount(() => {
           <i v-if="item.page === 'dialer' && activeCallCount && activeCallCount > 0" class="mobile-tab-dot is-warn"></i>
         </span>
         <span>{{ item.shortLabel }}</span>
+      </button>
+      <button
+        :class="['mobile-tab-item', { active: activePrimaryPage === 'devices' || activePrimaryPage === 'routes' || mobileDrawerOpen }]"
+        type="button"
+        @click="mobileDrawerOpen = true"
+      >
+        <span class="mobile-tab-icon-wrap">
+          <AppIcon name="menu" :size="19" />
+          <i v-if="unreadFailureCount && unreadFailureCount > 0" class="mobile-tab-dot is-warn"></i>
+        </span>
+        <span>更多</span>
       </button>
     </nav>
   </div>

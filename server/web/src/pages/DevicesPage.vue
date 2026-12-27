@@ -1,9 +1,22 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
+import ScopeFocusBar from '../components/ScopeFocusBar.vue'
 import TerminalSetupGuide from '../components/TerminalSetupGuide.vue'
+import { confirmDialog } from '../composables/useConfirm'
 import type { Device, EsimProfile } from '../types'
-import { activeSimCarrierLabel, activeSimPhone, displayDeviceName, extractModemModel, formatTime, shortDeviceName, sortDevices, statusClass } from '../utils/ui'
+import {
+  activeSimCarrierLabel,
+  activeSimPhone,
+  displayDeviceName,
+  extractModemModel,
+  formatDeviceSlotLabel,
+  formatTime,
+  getDeviceCapabilityBadges,
+  shortSlotTitle,
+  sortDevices,
+  statusClass
+} from '../utils/ui'
 
 const props = defineProps<{
   devices: Device[]
@@ -20,6 +33,7 @@ const emit = defineEmits<{
   openDialer: [deviceId: string]
   openSend: [deviceId: string]
   openSms: [deviceId: string]
+  runCommand: [type: string, payload?: Record<string, unknown>, targetDeviceId?: string]
   rename: [device: Device, name: string]
   deleteDevice: [device: Device]
   refresh: []
@@ -67,6 +81,31 @@ function saveRename(device: Device) {
   cancelRename()
 }
 
+function isDirectUSBDevice(device: Device): boolean {
+  if (device.capabilities?.transport) return device.capabilities.transport === 'direct_usb'
+  return device.firmwareVersion === 'direct-usb-at' || (device.hardwareModel || '').includes('USB直连')
+}
+
+function supportsHardwarePower(device: Device): boolean {
+  return device.capabilities ? device.capabilities.hardwarePower : !isDirectUSBDevice(device)
+}
+
+function supportsHardwareReset(device: Device): boolean {
+  return device.capabilities ? device.capabilities.hardwareReset : !isDirectUSBDevice(device)
+}
+
+async function triggerDevicePowerAction(device: Device, type: string, actionName: string, effectDetail: string) {
+  const ok = await confirmDialog({
+    title: `${actionName} ${shortSlotTitle(device)}`,
+    message: `目标终端：${formatDeviceSlotLabel(device)}。${effectDetail}`,
+    confirmText: '确认执行',
+    danger: type !== 'modem_poweron'
+  })
+  if (ok) {
+    emit('runCommand', type, {}, device.id)
+  }
+}
+
 function signalBars(rssi?: number): number {
   if (!rssi || rssi >= 0) return 0
   if (rssi >= -70) return 4
@@ -87,16 +126,15 @@ function signalTone(rssi?: number): string {
   <section class="page devices-page">
     <TerminalSetupGuide :refresh-tick="refreshTick" @rescan="emit('refresh')" />
 
-    <div v-if="scopedDevice" class="scope-focus-bar top-gap">
-      <div class="toolbar" style="min-width: 0">
-        <span :class="['quiet-dot', scopedDevice.status === 'online' ? 'ok' : '']"></span>
-        <span>当前仅显示终端：<b>{{ shortDeviceName(scopedDevice.name, 20) }}</b></span>
-        <span v-if="activeSimCarrierLabel(scopedDevice, profiles)" class="slot-tag">
-          {{ activeSimCarrierLabel(scopedDevice, profiles) }}
-        </span>
-      </div>
-      <button class="btn small" type="button" @click="emit('clearScope')">查看全部终端 ({{ devices.length }})</button>
-    </div>
+    <ScopeFocusBar
+      v-if="scopedDevice"
+      class="top-gap"
+      :device="scopedDevice"
+      :profiles="profiles"
+      :total-count="devices.length"
+      clear-label="查看全部终端"
+      @clear="emit('clearScope')"
+    />
 
     <div v-else class="devices-filter-strip top-gap">
       <div class="filter-pills">
@@ -202,31 +240,80 @@ function signalTone(rssi?: number): string {
           </div>
         </dl>
 
+        <!-- Module Capability Matrix Badges -->
+        <div class="capability-badge-row">
+          <span
+            v-for="cap in getDeviceCapabilityBadges(device)"
+            :key="cap.key"
+            :class="['cap-badge', `is-${cap.state}`]"
+            :title="cap.detail"
+          >
+            <i class="cap-dot"></i>
+            <span>{{ cap.label }}</span>
+          </span>
+        </div>
+
         <div class="slot-card-foot">
           <div class="slot-card-actions">
-            <button class="btn small primary" type="button" :disabled="device.status !== 'online'" @click="emit('openDialer', device.id)">
-              <AppIcon name="phone" :size="13" />
-              <span>拨号</span>
-            </button>
-            <button class="btn small" type="button" @click="emit('openSend', device.id)">
+            <button class="btn small primary" type="button" @click="emit('openSend', device.id)">
               <AppIcon name="send" :size="13" />
-              <span>发信</span>
+              <span>发短信</span>
+            </button>
+            <button class="btn small" type="button" :disabled="device.status !== 'online'" @click="emit('openDialer', device.id)">
+              <AppIcon name="phone" :size="13" />
+              <span>通话</span>
             </button>
             <button class="btn small" type="button" @click="emit('openSms', device.id)">收件箱</button>
-            <button class="btn small" type="button" @click="emit('openEsim', device.id)">eSIM</button>
+            <button class="btn small" type="button" @click="emit('openEsim', device.id)">卡池</button>
             <button class="btn small" type="button" @click="emit('openTools', device.id)">诊断</button>
           </div>
 
-          <button
-            v-if="device.status !== 'online'"
-            class="btn small ghost-danger"
-            type="button"
-            :disabled="deletingId === device.id"
-            @click="emit('deleteDevice', device)"
-          >
-            <AppIcon name="trash" :size="13" />
-            <span>{{ deletingId === device.id ? '移除中...' : '移除离线记录' }}</span>
-          </button>
+          <div class="device-power-row">
+            <button
+              v-if="device.status === 'online'"
+              class="btn small"
+              type="button"
+              title="切换飞行模式 (CFUN 0/1) 重新搜网"
+              @click="triggerDevicePowerAction(device, 'modem_airplane_toggle', '切换飞行模式', '正在进行的蜂窝连接将短暂中断并重新搜网。')"
+            >
+              重搜网
+            </button>
+            <button
+              v-if="device.status === 'online'"
+              class="btn small ghost-danger"
+              type="button"
+              :title="supportsHardwareReset(device) ? '拉低 EN 引脚断电硬重启' : '发送 AT 软重启指令'"
+              @click="triggerDevicePowerAction(device, 'modem_hardreset', supportsHardwareReset(device) ? '硬重启模组' : '软重启模组', supportsHardwareReset(device) ? '确认拉低 EN 引脚断电重启该模组吗？' : '确认向该 USB 直连模组发送 AT 软重启指令吗？模组将短暂断开重连。')"
+            >
+              {{ supportsHardwareReset(device) ? '硬重启' : '软重启' }}
+            </button>
+            <button
+              v-if="supportsHardwarePower(device) && !device.adminDisabled && device.status === 'online'"
+              class="btn small ghost-danger"
+              type="button"
+              @click="triggerDevicePowerAction(device, 'modem_poweroff', '槽位关机断电', '关闭后该槽位不会自动恢复，可随时点击「上电开机」唤醒。')"
+            >
+              断电
+            </button>
+            <button
+              v-else-if="supportsHardwarePower(device) && (device.adminDisabled || device.status !== 'online')"
+              class="btn small primary"
+              type="button"
+              @click="triggerDevicePowerAction(device, 'modem_poweron', '槽位上电开机', '将重新拉高该槽位 EN 引脚并恢复模组供电。')"
+            >
+              上电
+            </button>
+            <button
+              v-if="device.status !== 'online'"
+              class="btn small ghost-danger"
+              type="button"
+              :disabled="deletingId === device.id"
+              @click="emit('deleteDevice', device)"
+            >
+              <AppIcon name="trash" :size="13" />
+              <span>{{ deletingId === device.id ? '移除中...' : '移除' }}</span>
+            </button>
+          </div>
         </div>
       </article>
     </div>

@@ -21,6 +21,7 @@ import type {
 import { activeSimPhone, copyText, displayDeviceName, shortDeviceName, statusClass } from '../utils/ui'
 
 const props = defineProps<{
+  mode?: 'forwarding' | 'mcp'
   devices: Device[]
   profiles?: EsimProfile[]
   publicBaseUrl: string
@@ -33,9 +34,8 @@ const rules = defineModel<RoutingRule[]>('rules', { required: true })
 
 const { toastSuccess, toastError } = useToast()
 
-type WorkspaceTab = 'channels' | 'rules' | 'tools' | 'guide'
-const activeTab = ref<WorkspaceTab>('channels')
-const setupTab = ref<'yaml' | 'cli' | 'skill'>('yaml')
+const isMcpMode = computed(() => props.mode === 'mcp')
+const setupTab = ref<'json' | 'yaml' | 'cli' | 'skill'>('json')
 const copiedKey = ref('')
 
 // Pluggable provider catalog loaded dynamically from GET /api/admin/notify-providers
@@ -350,7 +350,31 @@ description: 通过 SMS Hub MCP 管理物理短信卡槽、收发短信、查询
 5. **收到 Webhook 推送时**：仅整理并转发通知内容给 QQBot，禁止自动回复未知发件人或执行写操作。`
 })
 
+function buildGenericMcpJson(tokenVal: string): string {
+  return JSON.stringify(
+    {
+      mcpServers: {
+        smshub: {
+          url: activeMcpEndpoint.value,
+          headers: {
+            Authorization: `Bearer ${tokenVal}`
+          }
+        }
+      }
+    },
+    null,
+    2
+  )
+}
+
+const genericMcpJsonMasked = computed(() => buildGenericMcpJson('<MCP_TOKEN>'))
+const genericMcpJsonReal = computed(() => buildGenericMcpJson(mcpSettings.value?.token || '<MCP_TOKEN>'))
+const genericMcpJson = computed(() =>
+  showMcpToken.value && mcpSettings.value?.token ? genericMcpJsonReal.value : genericMcpJsonMasked.value
+)
+
 const activeSnippetMeta = computed(() => {
+  if (setupTab.value === 'json') return { file: 'mcp-servers.json (通用 MCP 客户端)', text: genericMcpJson.value }
   if (setupTab.value === 'yaml') return { file: '~/.hermes/config.yaml', text: hermesConfigYaml.value }
   if (setupTab.value === 'cli') return { file: 'hermes-cli.sh', text: hermesCliCommands.value }
   return { file: '~/.hermes/skills/smshub/SKILL.md', text: hermesSkillGuide.value }
@@ -768,131 +792,171 @@ async function deleteRoutingRule(rule: RoutingRule) {
 
 <template>
   <section class="page routes-page">
-    <div class="v2-compact-bar">
-      <div class="toolbar">
-        <span :class="['quiet-dot', outboundHealth === 'ok' ? 'ok' : (outboundHealth === 'warn' ? 'warn' : '')]"></span>
-        <span class="muted" style="font-size: 12.5px">出站推送 {{ outboundHealthLabel }} · MCP {{ mcpEnabled ? (mcpAllowWrite ? '读写开放' : '只读开放') : '已关闭' }}</span>
+    <!-- MODE 1: Outbound Message Forwarding & Routing Rules -->
+    <template v-if="!isMcpMode">
+      <div class="v2-compact-bar">
+        <div class="toolbar">
+          <span :class="['quiet-dot', outboundHealth === 'ok' ? 'ok' : (outboundHealth === 'warn' ? 'warn' : '')]"></span>
+          <b>{{ outboundHealthLabel }}</b>
+          <span class="slot-tag">服务 {{ enabledServices.length }}/{{ appriseServices.length }}</span>
+          <span class="slot-tag">渠道 {{ enabledTargets.length }}/{{ channels.length }}</span>
+          <span class="slot-tag">规则 {{ enabledRules.length }}</span>
+        </div>
+        <div class="toolbar">
+          <button
+            v-if="primaryTarget"
+            class="btn small"
+            type="button"
+            :disabled="targetBusy"
+            @click="testTarget(primaryTarget)"
+          >
+            发测试推送
+          </button>
+          <button class="btn small" type="button" :disabled="appriseServices.length === 0" @click="openCreateTargetForm()">
+            + 添加渠道
+          </button>
+          <button class="btn small primary" type="button" @click="openCreateServiceForm">
+            <AppIcon name="plus" :size="14" />
+            <span>添加通知服务</span>
+          </button>
+        </div>
       </div>
-      <div class="toolbar">
-        <button class="btn small" type="button" @click="activeTab = 'guide'">
-          <AppIcon name="terminal" :size="14" />
-          <span>Hermes 接入代码</span>
-        </button>
-        <button class="btn small primary" type="button" @click="openCreateServiceForm">
-          <AppIcon name="plus" :size="14" />
-          <span>添加通知服务</span>
-        </button>
-      </div>
-    </div>
 
-    <!-- Symmetrical Bidirectional Link Cockpit -->
-    <div class="hermes-hero-grid top-gap">
-      <!-- Outbound Card -->
-      <section class="card hermes-hero-card">
-        <div class="hermes-hero-head">
-          <div class="hermes-hero-title">
-            <span :class="['hermes-icon-badge', outboundHealth === 'ok' ? 'is-ok' : outboundHealth === 'warn' ? 'is-warn' : 'is-muted']">
-              <AppIcon name="send" :size="17" />
-            </span>
+      <div class="grid routes-config-grid top-gap">
+        <section class="card routes-panel">
+          <div class="card-head">
             <div>
-              <b>出站消息推送</b>
-              <small>SMS Hub 短信 / 保活事件 → 外部通知网关</small>
+              <b>1. 通知网关（Service）</b>
+              <small>已注册 {{ providers.map((p) => p.name).join(' / ') || 'Webhook / Hermes' }} Provider</small>
             </div>
+            <button class="btn small" type="button" @click="openCreateServiceForm">+ 添加服务</button>
           </div>
-          <span :class="['status', outboundHealth]">{{ outboundHealthLabel }}</span>
-        </div>
 
-        <div class="hermes-flow-box">
-          <template v-if="primaryService">
-            <div class="hermes-flow-node">
-              <span class="hermes-flow-kicker">{{ providerName(primaryService.type) }} 网关</span>
-              <b>{{ primaryService.name }}</b>
-              <small class="mono">{{ primaryService.baseUrl }}</small>
+          <div v-if="appriseServices.length" class="routes-item-list">
+            <article v-for="service in appriseServices" :key="service.id" class="routes-item hermes-entity-item">
+              <div class="routes-item-main">
+                <div class="routes-item-title">
+                  <span :class="['hermes-dot', service.enabled ? statusClass(service.lastStatus) : 'gray']"></span>
+                  <b>{{ service.name }}</b>
+                  <span class="status info">{{ providerName(service.type) }}</span>
+                  <span :class="['status', service.enabled ? statusClass(service.lastStatus) : 'gray']">
+                    {{ localizedRouteStatus(service.enabled, service.lastStatus) }}
+                  </span>
+                </div>
+                <div class="hermes-meta-pills">
+                  <span class="mono hermes-meta-chip">{{ service.baseUrl }}</span>
+                  <span class="hermes-meta-chip">超时 {{ service.notifyTimeoutSeconds || 15 }}s</span>
+                  <span v-if="hasServiceSecret(service)" class="hermes-meta-chip is-secure">
+                    <AppIcon name="shield" :size="12" /> 已配密钥
+                  </span>
+                </div>
+                <small v-if="service.lastMessage" class="routes-diag-line" :title="redactInlineTokens(service.lastMessage)">
+                  {{ redactInlineTokens(service.lastMessage) }}
+                </small>
+              </div>
+              <div class="routes-item-actions">
+                <button class="btn small" type="button" :disabled="serviceBusy" @click="testService(service.id)">测试连接</button>
+                <button class="btn small" type="button" @click="openCreateTargetForm(service.id)">+ 配渠道</button>
+                <button class="btn small" type="button" :disabled="serviceBusy" @click="editService(service)">编辑</button>
+                <button class="btn small ghost-danger" type="button" :disabled="serviceBusy" @click="deleteService(service)">删除</button>
+              </div>
+            </article>
+          </div>
+          <div v-else class="empty">
+            <b>暂无通知服务</b>
+            <small>点击右上角「添加服务」配置外部通知网关（短信转发与保活提醒共用此链路）。</small>
+          </div>
+        </section>
+
+        <section class="card routes-panel">
+          <div class="card-head">
+            <div>
+              <b>2. 推送渠道（Target）</b>
+              <small>绑定目标路由、接收方与短信渲染模板</small>
             </div>
-            <span class="hermes-flow-arrow" aria-hidden="true">→</span>
-            <div class="hermes-flow-node">
-              <span class="hermes-flow-kicker">主推送渠道</span>
-              <template v-if="primaryTarget">
-                <b>{{ primaryTarget.name }}</b>
-                <small class="mono">/webhooks/{{ primaryTarget.config?.route || primaryTarget.configKey || 'smshub' }}</small>
-              </template>
-              <template v-else>
-                <b class="muted">尚未创建渠道</b>
-                <small>点击下方按钮添加推送路由</small>
-              </template>
-            </div>
-          </template>
-          <div v-else class="hermes-flow-empty">
-            <b>尚未接入任何通知网关</b>
-            <small>添加 Hermes Agent 地址（默认端口 8644）即可将短信与保活提醒实时推至 QQBot。</small>
+            <button class="btn small" type="button" :disabled="appriseServices.length === 0" @click="openCreateTargetForm()">+ 添加渠道</button>
           </div>
-        </div>
 
-        <div v-if="primaryService" class="hermes-cred-rows">
-          <div class="hermes-cred-item">
-            <span class="hermes-cred-label">推送接口</span>
-            <code class="hermes-cred-val mono" :title="primaryWebhookUrl">{{ primaryWebhookUrl }}</code>
-            <button
-              class="btn small"
-              type="button"
-              @click="copyWithFeedback('outbound-url', primaryWebhookUrl, '推送接口地址')"
-            >
-              {{ copiedKey === 'outbound-url' ? '已复制' : '复制' }}
-            </button>
+          <div v-if="channels.length" class="routes-item-list">
+            <article v-for="ch in channels" :key="ch.id" class="routes-item hermes-entity-item">
+              <div class="routes-item-main">
+                <div class="routes-item-title">
+                  <span :class="['hermes-dot', ch.enabled ? statusClass(ch.lastStatus) : 'gray']"></span>
+                  <b>{{ ch.name }}</b>
+                  <span :class="['status', ch.enabled ? statusClass(ch.lastStatus) : 'gray']">
+                    {{ localizedRouteStatus(ch.enabled, ch.lastStatus) }}
+                  </span>
+                </div>
+                <div class="hermes-meta-pills">
+                  <span class="hermes-meta-chip">{{ ch.serviceName }}</span>
+                  <span v-if="ch.config?.route || ch.configKey" class="mono hermes-meta-chip">
+                    POST /webhooks/{{ ch.config?.route || ch.configKey }}
+                  </span>
+                  <span class="hermes-meta-chip">
+                    目标：{{ ch.config?.recipient || ch.recipient || '默认通道' }}
+                  </span>
+                </div>
+                <small v-if="ch.description" class="routes-diag-line" :title="redactInlineTokens(ch.description)">
+                  {{ redactInlineTokens(ch.description) }}
+                </small>
+              </div>
+              <div class="routes-item-actions">
+                <button class="btn small primary" type="button" :disabled="targetBusy" @click="testTarget(ch)">发测试推送</button>
+                <button class="btn small" type="button" :disabled="targetBusy" @click="editTarget(ch)">编辑</button>
+                <button class="btn small ghost-danger" type="button" :disabled="targetBusy" @click="deleteTarget(ch)">删除</button>
+              </div>
+            </article>
           </div>
-          <div class="hermes-cred-item">
-            <span class="hermes-cred-label">鉴权状态</span>
-            <code class="hermes-cred-val">
-              {{ primaryHasSecret ? '已配请求头密钥' : '未配置密钥' }} · 超时 {{ primaryService.notifyTimeoutSeconds || 15 }}s · {{ redactInlineTokens(primaryService.lastMessage || '网关就绪') }}
-            </code>
-            <button
-              class="btn small"
-              type="button"
-              @click="editService(primaryService)"
-            >
-              编辑
-            </button>
+          <div v-else class="empty">
+            <b>暂无推送渠道</b>
+            <small>请先添加左侧通知服务，再创建一个推送渠道（如路由 <code>smshub</code>）。</small>
           </div>
-        </div>
+        </section>
+      </div>
 
-        <div class="hermes-hero-foot">
-          <div class="hermes-hero-stats">
-            <span>服务 <b>{{ enabledServices.length }}/{{ appriseServices.length }}</b></span>
-            <span>渠道 <b>{{ enabledTargets.length }}/{{ channels.length }}</b></span>
-            <span>规则 <b>{{ enabledRules.length }}</b></span>
+      <section class="card routes-rules-panel top-gap">
+        <div class="card-head">
+          <div>
+            <b>3. 短信路由规则（{{ rules.length }}）</b>
+            <small>规则内条件为 AND 关系、关键词为 OR 关系；未启用任何规则时，所有入站短信默认推至全部已启用渠道</small>
           </div>
-          <div class="toolbar">
-            <button
-              v-if="primaryService"
-              class="btn small"
-              type="button"
-              :disabled="serviceBusy"
-              @click="testService(primaryService.id)"
-            >
-              检测连通
-            </button>
-            <button
-              v-if="primaryTarget"
-              class="btn small primary"
-              type="button"
-              :disabled="targetBusy"
-              @click="testTarget(primaryTarget)"
-            >
-              发测试推送
-            </button>
-            <button
-              v-else-if="primaryService"
-              class="btn small primary"
-              type="button"
-              @click="openCreateTargetForm(primaryService.id)"
-            >
-              + 创建推送渠道
-            </button>
-          </div>
+          <button class="btn small primary" type="button" :disabled="channels.length === 0" @click="showRoutingRuleForm = true">+ 新增规则</button>
+        </div>
+        <div v-if="rules.length > 0" class="routes-table-wrap">
+          <table>
+            <thead>
+              <tr><th>规则名称</th><th>匹配条件</th><th>推送渠道</th><th>状态</th><th style="width: 150px">操作</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="rule in rules" :key="rule.id">
+                <td><b>{{ rule.name }}</b></td>
+                <td class="routes-condition">{{ routingRuleConditions(rule) }}</td>
+                <td>
+                  <div v-if="routingRuleTargetNames(rule).length" class="hermes-meta-pills">
+                    <span v-for="name in routingRuleTargetNames(rule)" :key="name" class="hermes-meta-chip">{{ name }}</span>
+                  </div>
+                  <span v-else class="status warn">未绑定渠道</span>
+                </td>
+                <td><span :class="['status', rule.enabled ? 'ok' : 'gray']">{{ rule.enabled ? '启用中' : '已停用' }}</span></td>
+                <td>
+                  <div class="toolbar">
+                    <button class="btn small" type="button" :disabled="ruleBusy" @click="editRoutingRule(rule)">编辑</button>
+                    <button class="btn small ghost-danger" type="button" :disabled="ruleBusy" @click="deleteRoutingRule(rule)">删除</button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else class="empty">
+          <b>尚未设置定制路由规则</b>
+          <small>当前默认策略：全部入站短信会自动推送至所有已启用渠道。</small>
         </div>
       </section>
+    </template>
 
-      <!-- Inbound MCP Card -->
+    <!-- MODE 2: AI / MCP Remote Control + Capabilities + Setup Snippets -->
+    <template v-else>
       <section class="card hermes-hero-card">
         <div class="hermes-hero-head">
           <div class="hermes-hero-title">
@@ -900,8 +964,8 @@ async function deleteRoutingRule(rule: RoutingRule) {
               <AppIcon name="terminal" :size="17" />
             </span>
             <div>
-              <b>MCP 反向控制</b>
-              <small>QQBot → Hermes Agent → 本机短信与 eSIM 控制</small>
+              <b>MCP 远程控制服务</b>
+              <small>允许 Claude、Cursor、Hermes 等任意 MCP 客户端通过局域网查询短信、切卡或发信</small>
             </div>
           </div>
           <span :class="['status', mcpEnabled ? (mcpAllowWrite ? 'ok' : 'info') : 'gray']">
@@ -909,349 +973,200 @@ async function deleteRoutingRule(rule: RoutingRule) {
           </span>
         </div>
 
-        <div class="hermes-switch-list">
-          <label class="hermes-switch-row">
-            <div>
-              <b>启用 MCP 服务</b>
-              <small>开放 <code>POST /mcp</code>，修改后立即热生效</small>
-            </div>
-            <span class="ui-switch">
-              <input
-                type="checkbox"
-                :checked="mcpEnabled"
-                :disabled="mcpBusy"
-                @change="(ev) => { const el = ev.target as HTMLInputElement; const next = el.checked; el.checked = mcpEnabled; void updateMcpToggle({ enabled: next }) }"
-              >
-              <span class="ui-switch-track"></span>
-            </span>
-          </label>
-
-          <label :class="['hermes-switch-row', { 'is-dim': !mcpEnabled }]">
-            <div>
-              <b>允许写操作控制</b>
-              <small>开放发短信、切换 eSIM、刷新状态与发 USSD</small>
-            </div>
-            <span class="ui-switch">
-              <input
-                type="checkbox"
-                :checked="mcpAllowWrite"
-                :disabled="mcpBusy || !mcpEnabled"
-                @change="(ev) => { const el = ev.target as HTMLInputElement; const next = el.checked; el.checked = mcpAllowWrite; void updateMcpToggle({ allowWrite: next }) }"
-              >
-              <span class="ui-switch-track"></span>
-            </span>
-          </label>
-        </div>
-
-        <div class="hermes-cred-rows">
-          <div class="hermes-cred-item">
-            <span class="hermes-cred-label">接入地址</span>
-            <code class="mono hermes-cred-val" :title="activeMcpEndpoint">{{ activeMcpEndpoint }}</code>
-            <button class="btn small" type="button" @click="copyWithFeedback('endpoint', activeMcpEndpoint, ' MCP 地址')">
-              {{ copiedKey === 'endpoint' ? '已复制' : '复制' }}
-            </button>
-          </div>
-          <div class="hermes-cred-item">
-            <span class="hermes-cred-label">访问令牌</span>
-            <code class="mono hermes-cred-val">{{ maskedMcpToken }}</code>
-            <div class="toolbar">
-              <button class="btn small" type="button" :disabled="!mcpSettings?.token" @click="showMcpToken = !showMcpToken">
-                {{ showMcpToken ? '隐藏' : '显示' }}
-              </button>
-              <button
-                class="btn small"
-                type="button"
-                :disabled="!mcpSettings?.token"
-                @click="copyWithFeedback('token', mcpSettings?.token || '', ' MCP Token')"
-              >
-                {{ copiedKey === 'token' ? '已复制' : '复制' }}
-              </button>
-              <button
-                class="btn small"
-                type="button"
-                :disabled="mcpBusy || !mcpEnabled"
-                @click="updateMcpToggle({ regenerateToken: true })"
-              >
-                轮换
-              </button>
-            </div>
-          </div>
-        </div>
-      </section>
-    </div>
-
-    <!-- Clean Segmented Workspace Navigation -->
-    <div class="workspace-subnav top-gap" role="tablist" aria-label="联动配置视图切换">
-      <button :class="['subnav-tab', { active: activeTab === 'channels' }]" type="button" @click="activeTab = 'channels'">
-        服务与推送渠道 ({{ appriseServices.length }} / {{ channels.length }})
-      </button>
-      <button :class="['subnav-tab', { active: activeTab === 'rules' }]" type="button" @click="activeTab = 'rules'">
-        短信路由规则 ({{ rules.length }})
-      </button>
-      <button :class="['subnav-tab', { active: activeTab === 'tools' }]" type="button" @click="activeTab = 'tools'">
-        MCP 工具能力 ({{ mcpSettings?.tools?.length || 11 }})
-      </button>
-      <button :class="['subnav-tab', { active: activeTab === 'guide' }]" type="button" @click="activeTab = 'guide'">
-        Hermes 接入代码
-      </button>
-    </div>
-
-    <!-- TAB 1: Services & Targets -->
-    <div v-if="activeTab === 'channels'" class="grid routes-config-grid">
-      <section class="card routes-panel">
-        <div class="card-head">
-          <div>
-            <b>通知服务</b>
-            <small>已注册 {{ providers.map((p) => p.name).join(' / ') || 'Hermes Agent' }} Provider</small>
-          </div>
-          <button class="btn small" type="button" @click="openCreateServiceForm">+ 添加服务</button>
-        </div>
-
-        <div v-if="appriseServices.length" class="routes-item-list">
-          <article v-for="service in appriseServices" :key="service.id" class="routes-item hermes-entity-item">
-            <div class="routes-item-main">
-              <div class="routes-item-title">
-                <span :class="['hermes-dot', service.enabled ? statusClass(service.lastStatus) : 'gray']"></span>
-                <b>{{ service.name }}</b>
-                <span class="status info">{{ providerName(service.type) }}</span>
-                <span :class="['status', service.enabled ? statusClass(service.lastStatus) : 'gray']">
-                  {{ localizedRouteStatus(service.enabled, service.lastStatus) }}
-                </span>
+        <div class="form-grid-2">
+          <div class="hermes-switch-list">
+            <label class="hermes-switch-row">
+              <div>
+                <b>启用 MCP 服务</b>
+                <small>开放 <code>POST /mcp</code>，修改后立即热生效</small>
               </div>
-              <div class="hermes-meta-pills">
-                <span class="mono hermes-meta-chip">{{ service.baseUrl }}</span>
-                <span class="hermes-meta-chip">超时 {{ service.notifyTimeoutSeconds || 15 }}s</span>
-                <span v-if="hasServiceSecret(service)" class="hermes-meta-chip is-secure">
-                  <AppIcon name="shield" :size="12" /> 已配密钥
-                </span>
-              </div>
-              <small v-if="service.lastMessage" class="routes-diag-line" :title="redactInlineTokens(service.lastMessage)">
-                {{ redactInlineTokens(service.lastMessage) }}
-              </small>
-            </div>
-            <div class="routes-item-actions">
-              <button class="btn small" type="button" :disabled="serviceBusy" @click="testService(service.id)">测试连接</button>
-              <button class="btn small" type="button" @click="openCreateTargetForm(service.id)">+ 配渠道</button>
-              <button class="btn small" type="button" :disabled="serviceBusy" @click="editService(service)">编辑</button>
-              <button class="btn small ghost-danger" type="button" :disabled="serviceBusy" @click="deleteService(service)">删除</button>
-            </div>
-          </article>
-        </div>
-        <div v-else class="empty">
-          <b>暂无通知服务</b>
-          <small>点击右上角「添加服务」填入 Hermes Webhook 网关地址。</small>
-        </div>
-      </section>
-
-      <section class="card routes-panel">
-        <div class="card-head">
-          <div>
-            <b>推送渠道（Target）</b>
-            <small>绑定目标路由、接收方与短信渲染模板</small>
-          </div>
-          <button class="btn small" type="button" :disabled="appriseServices.length === 0" @click="openCreateTargetForm()">+ 添加渠道</button>
-        </div>
-
-        <div v-if="channels.length" class="routes-item-list">
-          <article v-for="ch in channels" :key="ch.id" class="routes-item hermes-entity-item">
-            <div class="routes-item-main">
-              <div class="routes-item-title">
-                <span :class="['hermes-dot', ch.enabled ? statusClass(ch.lastStatus) : 'gray']"></span>
-                <b>{{ ch.name }}</b>
-                <span :class="['status', ch.enabled ? statusClass(ch.lastStatus) : 'gray']">
-                  {{ localizedRouteStatus(ch.enabled, ch.lastStatus) }}
-                </span>
-              </div>
-              <div class="hermes-meta-pills">
-                <span class="hermes-meta-chip">{{ ch.serviceName }}</span>
-                <span v-if="ch.config?.route || ch.configKey" class="mono hermes-meta-chip">
-                  POST /webhooks/{{ ch.config?.route || ch.configKey }}
-                </span>
-                <span class="hermes-meta-chip">
-                  目标：{{ ch.config?.recipient || ch.recipient || '默认通道' }}
-                </span>
-              </div>
-              <small v-if="ch.description" class="routes-diag-line" :title="redactInlineTokens(ch.description)">
-                {{ redactInlineTokens(ch.description) }}
-              </small>
-            </div>
-            <div class="routes-item-actions">
-              <button class="btn small primary" type="button" :disabled="targetBusy" @click="testTarget(ch)">发测试推送</button>
-              <button class="btn small" type="button" :disabled="targetBusy" @click="editTarget(ch)">编辑</button>
-              <button class="btn small ghost-danger" type="button" :disabled="targetBusy" @click="deleteTarget(ch)">删除</button>
-            </div>
-          </article>
-        </div>
-        <div v-else class="empty">
-          <b>暂无推送渠道</b>
-          <small>请先添加左侧通知服务，再创建一个指向路由（如 <code>smshub</code>）的推送渠道。</small>
-        </div>
-      </section>
-    </div>
-
-    <!-- TAB 2: Routing Rules -->
-    <section v-else-if="activeTab === 'rules'" class="card routes-rules-panel">
-      <div class="card-head">
-        <div>
-          <b>短信路由规则</b>
-          <small>规则内条件为 AND 关系、关键词为 OR 关系；未启用任何规则时，所有短信默认推至全部已启用渠道</small>
-        </div>
-        <button class="btn small primary" type="button" :disabled="channels.length === 0" @click="showRoutingRuleForm = true">+ 新增规则</button>
-      </div>
-      <div v-if="rules.length > 0" class="routes-table-wrap">
-        <table>
-          <thead>
-            <tr><th>规则名称</th><th>匹配条件</th><th>推送渠道</th><th>状态</th><th style="width: 150px">操作</th></tr>
-          </thead>
-          <tbody>
-            <tr v-for="rule in rules" :key="rule.id">
-              <td><b>{{ rule.name }}</b></td>
-              <td class="routes-condition">{{ routingRuleConditions(rule) }}</td>
-              <td>
-                <div v-if="routingRuleTargetNames(rule).length" class="hermes-meta-pills">
-                  <span v-for="name in routingRuleTargetNames(rule)" :key="name" class="hermes-meta-chip">{{ name }}</span>
-                </div>
-                <span v-else class="status warn">未绑定渠道</span>
-              </td>
-              <td><span :class="['status', rule.enabled ? 'ok' : 'gray']">{{ rule.enabled ? '启用中' : '已停用' }}</span></td>
-              <td>
-                <div class="toolbar">
-                  <button class="btn small" type="button" :disabled="ruleBusy" @click="editRoutingRule(rule)">编辑</button>
-                  <button class="btn small ghost-danger" type="button" :disabled="ruleBusy" @click="deleteRoutingRule(rule)">删除</button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <div v-else class="empty">
-        <b>尚未设置定制路由规则</b>
-        <small>当前默认策略：全部入站短信会自动推送至所有已启用渠道。</small>
-      </div>
-    </section>
-
-    <!-- TAB 3: MCP Tool Capabilities (Grouped Read vs Write) -->
-    <div v-else-if="activeTab === 'tools'" class="grid hermes-tools-split">
-      <section class="card">
-        <div class="card-head">
-          <div>
-            <b>只读查询能力（{{ readTools.length }} 项）</b>
-            <small>启用 MCP 后即开放，不产生运营商费用、不改变设备状态</small>
-          </div>
-          <span :class="['status', mcpEnabled ? 'ok' : 'gray']">{{ mcpEnabled ? '已开放' : '未启用' }}</span>
-        </div>
-        <div class="hermes-cap-list">
-          <div v-for="tool in readTools" :key="tool.name" :class="['hermes-cap-row', { 'is-locked': !mcpEnabled }]">
-            <div class="hermes-cap-head">
-              <b>{{ tool.title }}</b>
-              <code class="mono">{{ tool.name }}</code>
-            </div>
-            <small>{{ tool.description }}</small>
-          </div>
-        </div>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <div>
-            <b>远程控制写能力（{{ writeTools.length }} 项）</b>
-            <small>需额外开启「允许写操作控制」，发短信或切卡会产生费用或短暂断网</small>
-          </div>
-          <span :class="['status', mcpEnabled && mcpAllowWrite ? 'warn' : 'gray']">
-            {{ mcpEnabled && mcpAllowWrite ? '读写开放' : '已锁定' }}
-          </span>
-        </div>
-        <div class="hermes-cap-list">
-          <div v-for="tool in writeTools" :key="tool.name" :class="['hermes-cap-row is-write', { 'is-locked': !mcpEnabled || !mcpAllowWrite }]">
-            <div class="hermes-cap-head">
-              <b>{{ tool.title }}</b>
-              <code class="mono">{{ tool.name }}</code>
-            </div>
-            <small>{{ tool.description }}</small>
-          </div>
-        </div>
-      </section>
-    </div>
-
-    <!-- TAB 4: Full-Width Spacious Hermes Setup Guide -->
-    <section v-else class="card hermes-guide-panel">
-      <div class="card-head">
-        <div>
-          <b>Hermes Agent 端一键接入代码</b>
-          <small>已自动填入当前局域网 MCP 地址与推送路由名；预览默认脱敏隐藏 Token，与上方凭据开关同步</small>
-        </div>
-        <div class="hermes-tab-bar">
-          <button :class="['hermes-tab', { active: setupTab === 'yaml' }]" type="button" @click="setupTab = 'yaml'">config.yaml 完整配置</button>
-          <button :class="['hermes-tab', { active: setupTab === 'cli' }]" type="button" @click="setupTab = 'cli'">CLI 快捷订阅</button>
-          <button :class="['hermes-tab', { active: setupTab === 'skill' }]" type="button" @click="setupTab = 'skill'">SKILL.md 规范</button>
-        </div>
-      </div>
-
-      <div class="hermes-guide-body">
-        <div class="hermes-code-card">
-          <div class="hermes-code-bar">
-            <div class="hermes-code-meta">
-              <span class="mono">{{ activeSnippetMeta.file }}</span>
-              <span
-                v-if="setupTab === 'yaml'"
-                :class="['hermes-code-badge', showMcpToken && mcpSettings?.token ? 'is-exposed' : 'is-masked']"
-              >
-                {{ showMcpToken && mcpSettings?.token ? '已显示真实 Token' : 'Token 已脱敏 (<MCP_TOKEN>)' }}
+              <span class="ui-switch">
+                <input
+                  type="checkbox"
+                  :checked="mcpEnabled"
+                  :disabled="mcpBusy"
+                  @change="(ev) => { const el = ev.target as HTMLInputElement; const next = el.checked; el.checked = mcpEnabled; void updateMcpToggle({ enabled: next }) }"
+                >
+                <span class="ui-switch-track"></span>
               </span>
+            </label>
+
+            <label :class="['hermes-switch-row', { 'is-dim': !mcpEnabled }]">
+              <div>
+                <b>允许写操作控制</b>
+                <small>开放发短信、切换 eSIM、刷新状态与发 USSD</small>
+              </div>
+              <span class="ui-switch">
+                <input
+                  type="checkbox"
+                  :checked="mcpAllowWrite"
+                  :disabled="mcpBusy || !mcpEnabled"
+                  @change="(ev) => { const el = ev.target as HTMLInputElement; const next = el.checked; el.checked = mcpAllowWrite; void updateMcpToggle({ allowWrite: next }) }"
+                >
+                <span class="ui-switch-track"></span>
+              </span>
+            </label>
+          </div>
+
+          <div class="hermes-cred-rows">
+            <div class="hermes-cred-item">
+              <span class="hermes-cred-label">接入地址</span>
+              <code class="mono hermes-cred-val" :title="activeMcpEndpoint">{{ activeMcpEndpoint }}</code>
+              <button class="btn small" type="button" @click="copyWithFeedback('endpoint', activeMcpEndpoint, ' MCP 地址')">
+                {{ copiedKey === 'endpoint' ? '已复制' : '复制' }}
+              </button>
             </div>
-            <div v-if="setupTab === 'yaml'" class="hermes-code-actions">
+            <div class="hermes-cred-item">
+              <span class="hermes-cred-label">访问令牌</span>
+              <code class="mono hermes-cred-val">{{ maskedMcpToken }}</code>
+              <div class="toolbar">
+                <button class="btn small" type="button" :disabled="!mcpSettings?.token" @click="showMcpToken = !showMcpToken">
+                  {{ showMcpToken ? '隐藏' : '显示' }}
+                </button>
+                <button
+                  class="btn small"
+                  type="button"
+                  :disabled="!mcpSettings?.token"
+                  @click="copyWithFeedback('token', mcpSettings?.token || '', ' MCP Token')"
+                >
+                  {{ copiedKey === 'token' ? '已复制' : '复制' }}
+                </button>
+                <button
+                  class="btn small"
+                  type="button"
+                  :disabled="mcpBusy || !mcpEnabled"
+                  @click="updateMcpToggle({ regenerateToken: true })"
+                >
+                  轮换
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div class="grid hermes-tools-split top-gap">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <b>只读查询能力（{{ readTools.length }} 项）</b>
+              <small>启用 MCP 后即开放，不产生费用、不改变设备状态</small>
+            </div>
+            <span :class="['status', mcpEnabled ? 'ok' : 'gray']">{{ mcpEnabled ? '已开放' : '未启用' }}</span>
+          </div>
+          <div class="hermes-cap-list">
+            <div v-for="tool in readTools" :key="tool.name" :class="['hermes-cap-row', { 'is-locked': !mcpEnabled }]">
+              <div class="hermes-cap-head">
+                <b>{{ tool.title }}</b>
+                <code class="mono">{{ tool.name }}</code>
+              </div>
+              <small>{{ tool.description }}</small>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <b>远程控制写能力（{{ writeTools.length }} 项）</b>
+              <small>需开启「允许写操作控制」，发短信或切卡会产生费用或短暂断网</small>
+            </div>
+            <span :class="['status', mcpEnabled && mcpAllowWrite ? 'warn' : 'gray']">
+              {{ mcpEnabled && mcpAllowWrite ? '读写开放' : '已锁定' }}
+            </span>
+          </div>
+          <div class="hermes-cap-list">
+            <div v-for="tool in writeTools" :key="tool.name" :class="['hermes-cap-row is-write', { 'is-locked': !mcpEnabled || !mcpAllowWrite }]">
+              <div class="hermes-cap-head">
+                <b>{{ tool.title }}</b>
+                <code class="mono">{{ tool.name }}</code>
+              </div>
+              <small>{{ tool.description }}</small>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <section class="card hermes-guide-panel top-gap">
+        <div class="card-head">
+          <div>
+            <b>客户端一键接入代码</b>
+            <small>自动填入当前局域网 MCP 地址；预览默认脱敏隐藏 Token，与上方凭据开关同步</small>
+          </div>
+          <div class="hermes-tab-bar">
+            <button :class="['hermes-tab', { active: setupTab === 'json' }]" type="button" @click="setupTab = 'json'">通用 MCP JSON</button>
+            <button :class="['hermes-tab', { active: setupTab === 'yaml' }]" type="button" @click="setupTab = 'yaml'">Hermes config.yaml</button>
+            <button :class="['hermes-tab', { active: setupTab === 'cli' }]" type="button" @click="setupTab = 'cli'">Hermes CLI</button>
+            <button :class="['hermes-tab', { active: setupTab === 'skill' }]" type="button" @click="setupTab = 'skill'">SKILL.md 规范</button>
+          </div>
+        </div>
+
+        <div class="hermes-guide-body">
+          <div class="hermes-code-card">
+            <div class="hermes-code-bar">
+              <div class="hermes-code-meta">
+                <span class="mono">{{ activeSnippetMeta.file }}</span>
+                <span
+                  v-if="setupTab === 'yaml' || setupTab === 'json'"
+                  :class="['hermes-code-badge', showMcpToken && mcpSettings?.token ? 'is-exposed' : 'is-masked']"
+                >
+                  {{ showMcpToken && mcpSettings?.token ? '已显示真实 Token' : 'Token 已脱敏 (<MCP_TOKEN>)' }}
+                </span>
+              </div>
+              <div v-if="setupTab === 'yaml' || setupTab === 'json'" class="hermes-code-actions">
+                <button
+                  v-if="mcpSettings?.token"
+                  class="btn small hermes-code-btn"
+                  type="button"
+                  @click="showMcpToken = !showMcpToken"
+                >
+                  {{ showMcpToken ? '隐藏 Token' : '显示真实 Token' }}
+                </button>
+                <button
+                  class="btn small hermes-code-btn"
+                  type="button"
+                  @click="copyWithFeedback(`code-${setupTab}-masked`, setupTab === 'json' ? genericMcpJsonMasked : hermesConfigYamlMasked, '脱敏配置示例')"
+                >
+                  {{ copiedKey === `code-${setupTab}-masked` ? '✓ 已复制示例' : '复制脱敏示例' }}
+                </button>
+                <button
+                  class="btn small primary"
+                  type="button"
+                  :disabled="!mcpSettings?.token"
+                  @click="copyWithFeedback(`code-${setupTab}-real`, setupTab === 'json' ? genericMcpJsonReal : hermesConfigYamlReal, '含真实凭据的配置（请注意保密）')"
+                >
+                  {{ copiedKey === `code-${setupTab}-real` ? '✓ 已复制含凭据配置' : '复制含真实凭据的配置' }}
+                </button>
+              </div>
               <button
-                v-if="mcpSettings?.token"
-                class="btn small hermes-code-btn"
-                type="button"
-                @click="showMcpToken = !showMcpToken"
-              >
-                {{ showMcpToken ? '隐藏 Token' : '显示真实 Token' }}
-              </button>
-              <button
-                class="btn small hermes-code-btn"
-                type="button"
-                @click="copyWithFeedback('code-yaml-masked', hermesConfigYamlMasked, '脱敏配置示例')"
-              >
-                {{ copiedKey === 'code-yaml-masked' ? '✓ 已复制示例' : '复制脱敏示例' }}
-              </button>
-              <button
+                v-else
                 class="btn small primary"
                 type="button"
-                :disabled="!mcpSettings?.token"
-                @click="copyWithFeedback('code-yaml-real', hermesConfigYamlReal, '含真实凭据的配置（请注意保密）')"
+                @click="copyWithFeedback(`code-${setupTab}`, activeSnippetMeta.text, '配置代码')"
               >
-                {{ copiedKey === 'code-yaml-real' ? '✓ 已复制含凭据配置' : '复制含真实凭据的配置' }}
+                {{ copiedKey === `code-${setupTab}` ? '✓ 已复制' : '一键复制' }}
               </button>
             </div>
-            <button
-              v-else
-              class="btn small primary"
-              type="button"
-              @click="copyWithFeedback(`code-${setupTab}`, activeSnippetMeta.text, '配置代码')"
-            >
-              {{ copiedKey === `code-${setupTab}` ? '✓ 已复制' : '一键复制' }}
-            </button>
+            <pre class="hermes-code-pre mono">{{ activeSnippetMeta.text }}</pre>
           </div>
-          <pre class="hermes-code-pre mono">{{ activeSnippetMeta.text }}</pre>
-        </div>
 
-        <div class="hermes-guide-tips">
-          <div class="hermes-tip-item">
-            <b>1. 跨机监听与密钥</b>
-            <small>Hermes 电脑需在 <code>~/.hermes/.env</code> 设置 <code>WEBHOOK_HOST=0.0.0.0</code> 并使用非空随机密钥（局域网禁止 <code>INSECURE_NO_AUTH</code>）。</small>
-          </div>
-          <div class="hermes-tip-item">
-            <b>2. 鉴权头全兼容</b>
-            <small>SMS Hub 发送推送时自动同时携带 <code>X-Gitlab-Token</code>、<code>X-Hub-Signature-256</code> 与 <code>X-Webhook-Signature</code>，兼容各类 Hermes 路由校验模式。</small>
-          </div>
-          <div class="hermes-tip-item">
-            <b>3. 局域网防火墙放行</b>
-            <small>本机需放行入站 <code>TCP 8080</code>（供 Hermes 调 MCP），Hermes 电脑需放行入站 <code>TCP 8644</code>（供本机推 Webhook）。</small>
+          <div class="hermes-guide-tips">
+            <div class="hermes-tip-item">
+              <b>1. 跨机监听与密钥</b>
+              <small>若接入 Hermes Webhook，请在 Hermes 主机 <code>~/.hermes/.env</code> 设置 <code>WEBHOOK_HOST=0.0.0.0</code> 并使用非空随机密钥。</small>
+            </div>
+            <div class="hermes-tip-item">
+              <b>2. 鉴权头全兼容</b>
+              <small>出站推送自动携带 <code>X-Gitlab-Token</code>、<code>X-Hub-Signature-256</code> 与 <code>X-Webhook-Signature</code>。</small>
+            </div>
+            <div class="hermes-tip-item">
+              <b>3. 局域网防火墙放行</b>
+              <small>本机需放行入站 <code>TCP 8080</code>（供外部客户端调 MCP），通知网关主机需放行对应接收端口（如 <code>TCP 8644</code>）。</small>
+            </div>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
+    </template>
 
     <!-- Schema-Driven Service Modal -->
     <div v-if="showServiceForm" class="modal-backdrop">

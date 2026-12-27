@@ -22,6 +22,7 @@ const emit = defineEmits<{
   clearContext: []
   returnToCommand: [ctx: TroubleshootingContext]
   inspectLogs: [ctx: TroubleshootingContext]
+  switchLogs: []
 }>()
 
 const { toastSuccess } = useToast()
@@ -332,6 +333,10 @@ function exportAudit() {
 
     <!-- Single Compact Filter & Scope Bar -->
     <div :class="['card audit-filter-bar', { 'top-gap': Boolean(focusContext) }]">
+      <div class="view-mode-pills" role="group" aria-label="日志与审计切换">
+        <button class="pill-btn" type="button" @click="emit('switchLogs')">运行日志</button>
+        <button class="pill-btn active" type="button">操作审计</button>
+      </div>
       <input v-model="query" class="field audit-search" placeholder="搜索命令 ID、动作、终端、参数或结果..." />
       <UiSelect v-model="actionGroup" :options="actionGroupOptions" size="sm" aria-label="按模块筛选审计" />
       <UiSelect v-model="result" :options="resultFilterOptions" size="sm" aria-label="按状态筛选审计" />

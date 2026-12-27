@@ -122,11 +122,21 @@ func (quectelDriver) SupportsDataPing() bool { return false }
 
 func (quectelDriver) DataPingState() model.CapabilityState { return model.CapabilityUnsupported }
 
-func (quectelDriver) CellularVoiceState(_ string) model.CapabilityState {
+func (quectelDriver) CellularVoiceState(modelName string) model.CapabilityState {
+	upper := strings.ToUpper(strings.TrimSpace(modelName))
+	if strings.Contains(upper, "EC20CEFAG") || strings.Contains(upper, "EC20CEFA") || strings.Contains(upper, "EC20CEFILG") {
+		return model.CapabilitySupported
+	}
+	if strings.Contains(upper, "EC20CFD") || strings.Contains(upper, "EC20CEFD") ||
+		strings.Contains(upper, "EC20CEHCLG-CB") || strings.Contains(upper, "EC20CEHDLG-CB") {
+		return model.CapabilityUnsupported
+	}
 	return model.CapabilityUnknown
 }
 
-func (quectelDriver) SupportsCellularVoice(_ string) bool { return false }
+func (d quectelDriver) SupportsCellularVoice(modelName string) bool {
+	return d.CellularVoiceState(modelName) == model.CapabilitySupported
+}
 
 func (quectelDriver) USSDState() model.CapabilityState { return model.CapabilityUnknown }
 
@@ -174,12 +184,23 @@ func (genericDriver) SupportsDataPing() bool { return false }
 
 func (genericDriver) DataPingState() model.CapabilityState { return model.CapabilityUnsupported }
 
-// Generic driver is intentionally conservative: unverified modems are reported as unknown/false.
-func (genericDriver) CellularVoiceState(_ string) model.CapabilityState {
+// Generic driver is intentionally conservative: unverified modems are reported as unknown/false,
+// while explicitly recognized data-only or VoLTE-voice models are classified accurately.
+func (genericDriver) CellularVoiceState(modelName string) model.CapabilityState {
+	upper := strings.ToUpper(strings.TrimSpace(modelName))
+	if strings.Contains(upper, "AIR780EHV") || strings.Contains(upper, "AIR780EPV") ||
+		strings.Contains(upper, "AIR780EHM") || strings.Contains(upper, "AIR724") {
+		return model.CapabilitySupported
+	}
+	if strings.Contains(upper, "AIR780E") || strings.Contains(upper, "ME906E") || strings.Contains(upper, "LT4112") {
+		return model.CapabilityUnsupported
+	}
 	return model.CapabilityUnknown
 }
 
-func (genericDriver) SupportsCellularVoice(_ string) bool { return false }
+func (d genericDriver) SupportsCellularVoice(modelName string) bool {
+	return d.CellularVoiceState(modelName) == model.CapabilitySupported
+}
 
 func (genericDriver) USSDState() model.CapabilityState { return model.CapabilityUnknown }
 

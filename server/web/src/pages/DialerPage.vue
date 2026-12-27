@@ -13,8 +13,21 @@ import type {
   VoWiFiConfig,
   VoWiFiStateSnapshot
 } from '../types'
+import { syncedNowMs } from '../composables/useServerClock'
 import type { AudioBridgeStatus } from '../utils/callAudio'
-import { activeSimCarrierLabel, activeSimPhone, copyText, formatTime, shortDeviceName, statusClass } from '../utils/ui'
+import {
+  activeSimCarrierLabel,
+  activeSimPhone,
+  computeCallElapsedSec,
+  copyText,
+  formatCallDuration,
+  formatLogTime,
+  formatTime,
+  getCallAnswerSupport,
+  getDeviceCellularVoiceState,
+  shortDeviceName,
+  statusClass
+} from '../utils/ui'
 
 const selectedDeviceId = defineModel<string>('selectedDeviceId', { required: true })
 const dialNumber = defineModel<string>('dialNumber', { required: true })
@@ -51,6 +64,7 @@ const targetLanguageOptions: UiSelectOption[] = [
 ]
 
 const props = defineProps<{
+  mode?: 'call' | 'settings'
   devices: Device[]
   profiles?: EsimProfile[]
   vowifiConfigs: VoWiFiConfig[]
@@ -84,6 +98,8 @@ const emit = defineEmits<{
   disconnectVoWiFi: [deviceId: string]
   sendUssd: [code: string, reply: boolean, cancel: boolean]
   jumpSms: [deviceId: string, phone: string]
+  openSettings: []
+  openToolsUssd: [code: string]
 }>()
 
 const keypadRows = [
@@ -109,9 +125,8 @@ const keypadRows = [
   ]
 ]
 
-const rightTab = ref<'live' | 'history' | 'vowifi' | 'ussd' | 'translate'>('vowifi')
-const mobileView = ref<'keypad' | 'live' | 'vowifi' | 'ussd' | 'translate' | 'history'>('keypad')
-const ussdInput = ref('*100#')
+const rightTab = ref<'history' | 'live'>('history')
+const mobileView = ref<'keypad' | 'history' | 'live'>('keypad')
 const callFilterDevice = ref<'current' | 'all'>('current')
 const liveTranscriptEl = ref<HTMLElement | null>(null)
 const liveStageEl = ref<HTMLElement | null>(null)
@@ -119,6 +134,11 @@ const subtitleLargeFont = ref(false)
 const copiedTranscriptCallId = ref('')
 const inCallDtmfHistory = ref('')
 const forceOpenSeparateChat = ref(false)
+const isSettingsMode = computed(() => props.mode === 'settings')
+const isUssdPattern = computed(() => {
+  const raw = dialNumber.value.trim()
+  return raw.length >= 3 && (raw.startsWith('*') || raw.startsWith('#')) && raw.endsWith('#')
+})
 
 function buildTranslationForm(src: CallTranslationConfig): CallTranslationConfig {
   return {
@@ -231,7 +251,7 @@ watch(
   }
 )
 
-function selectMobileTab(tab: 'keypad' | 'live' | 'vowifi' | 'ussd' | 'translate' | 'history') {
+function selectMobileTab(tab: 'keypad' | 'history' | 'live') {
   mobileView.value = tab
   if (tab !== 'keypad') {
     rightTab.value = tab
@@ -316,8 +336,7 @@ function triggerTestTranslationConfig() {
 }
 
 function openTranslationSettingsTab() {
-  rightTab.value = 'translate'
-  mobileView.value = 'translate'
+  emit('openSettings')
 }
 
 async function copyCallTranscript(call: CallRecord) {
@@ -349,22 +368,28 @@ const safeActionUrl = computed(() => {
     return ''
   }
 })
-const cellularVoiceState = computed<'supported' | 'unsupported' | 'unknown'>(() => {
-  const dev = currentDevice.value
-  if (!dev) return 'unknown'
-  if (dev.capabilities?.cellularVoiceState) {
-    return dev.capabilities.cellularVoiceState
-  }
-  if (dev.capabilities) {
-    return dev.capabilities.cellularVoice ? 'supported' : 'unsupported'
-  }
-  const upper = (dev.hardwareModel || '').toUpperCase()
-  if (upper.includes('ML307R') && !upper.includes('ML307R-DL')) return 'unsupported'
-  if (upper.includes('ML307R-DL') || upper.includes('ML307A') || upper.includes('ML307B')) return 'supported'
-  return 'unknown'
-})
+const cellularVoiceState = computed<'supported' | 'unsupported' | 'unknown'>(() => getDeviceCellularVoiceState(currentDevice.value))
 const isDataOnlyCellularModem = computed(() => cellularVoiceState.value === 'unsupported')
 const isCellularVoiceUnknown = computed(() => cellularVoiceState.value === 'unknown')
+const activeCallAnswerSupport = computed(() => getCallAnswerSupport(props.activeCall, props.devices))
+const dialBlockedByDataOnly = computed(() => {
+  if (isUssdPattern.value) return false
+  if (dialChannel.value === 'vowifi') return !currentState.value?.active
+  if (dialChannel.value === 'cellular') return isDataOnlyCellularModem.value
+  return isDataOnlyCellularModem.value && !currentState.value?.active
+})
+const dialBlockedReason = computed(() => {
+  if (dialChannel.value === 'vowifi' && !currentState.value?.active) {
+    return '当前插槽尚未连接 Wi-Fi Calling，请先连接或前往配置'
+  }
+  if (isDataOnlyCellularModem.value && !currentState.value?.active) {
+    return '当前插槽为数传模组，不支持蜂窝语音，请先连接 Wi-Fi Calling'
+  }
+  if (dialChannel.value === 'cellular' && isDataOnlyCellularModem.value) {
+    return '当前插槽为数传模组，不支持蜂窝直拨，请切换为 Wi-Fi Calling'
+  }
+  return ''
+})
 
 function openWebsheetAction() {
   const url = safeActionUrl.value
@@ -495,17 +520,17 @@ function vowifiStatusLabel(status?: string): string {
   return map[status || 'idle'] || status || '未连接'
 }
 
-const liveActiveElapsedSec = ref(0)
+const callClockNowMs = ref(syncedNowMs())
 let callTicker: number | null = null
 
 watch(
   () => (props.activeCall ? `${props.activeCall.id}:${props.activeCall.state}:${props.activeCall.durationSec}` : ''),
-  () => {
-    liveActiveElapsedSec.value = props.activeCall?.durationSec || 0
-    if (props.activeCall?.state === 'active') {
+  (key) => {
+    callClockNowMs.value = syncedNowMs()
+    if (key) {
       if (callTicker === null) {
         callTicker = window.setInterval(() => {
-          liveActiveElapsedSec.value += 1
+          callClockNowMs.value = syncedNowMs()
         }, 1000)
       }
     } else if (callTicker !== null) {
@@ -524,15 +549,16 @@ onBeforeUnmount(() => {
 })
 
 function callStateLabel(call: CallRecord): string {
-  const sec = props.activeCall?.id === call.id && call.state === 'active' ? liveActiveElapsedSec.value : call.durationSec
+  const isLive = props.activeCall?.id === call.id
+  const elapsed = isLive ? computeCallElapsedSec(call, callClockNowMs.value) : call.durationSec
   const map: Record<string, string> = {
-    dialing: '正在发起呼叫...',
-    ringing: call.direction === 'incoming' ? '来电振铃中...' : '对方正在振铃...',
-    early_media: '早期媒体已接通',
+    dialing: isLive ? `正在呼叫 · ${formatCallDuration(elapsed)}` : '正在发起呼叫...',
+    ringing: `${call.direction === 'incoming' ? '来电振铃' : '对方振铃'} · ${formatCallDuration(elapsed)}`,
+    early_media: `早期媒体 · ${formatCallDuration(elapsed)}`,
     answering: '正在接听...',
-    active: `通话中 · ${formatDuration(sec)}`,
+    active: `通话中 · ${formatCallDuration(elapsed)}`,
     ending: '正在挂断...',
-    ended: call.durationSec > 0 ? `已通话 ${formatDuration(call.durationSec)}` : '已挂断',
+    ended: call.durationSec > 0 ? `已通话 ${formatCallDuration(call.durationSec)}` : '已挂断',
     missed: '未接来电',
     failed: '呼叫失败'
   }
@@ -540,10 +566,7 @@ function callStateLabel(call: CallRecord): string {
 }
 
 function formatDuration(sec: number): string {
-  const s = Math.max(0, Math.floor(sec || 0))
-  const mm = String(Math.floor(s / 60)).padStart(2, '0')
-  const ss = String(s % 60).padStart(2, '0')
-  return `${mm}:${ss}`
+  return formatCallDuration(sec)
 }
 
 function backspaceDial() {
@@ -611,19 +634,13 @@ function submitSaveConfig() {
   emit('saveVoWiFi', payload)
 }
 
-function triggerQuickUssd(code: string) {
-  ussdInput.value = code
-  emit('sendUssd', code, false, false)
-}
-
-function submitUssd() {
-  const text = ussdInput.value.trim()
-  if (!text) return
-  const isReply = Boolean(props.ussdResponse?.waitingReply && !text.startsWith('*') && !text.startsWith('#'))
-  emit('sendUssd', text, isReply, false)
-  if (isReply) {
-    ussdInput.value = ''
+function submitDialOrUssd() {
+  if (isUssdPattern.value) {
+    emit('openToolsUssd', dialNumber.value.trim())
+    return
   }
+  if (dialBlockedByDataOnly.value) return
+  emit('dial')
 }
 </script>
 
@@ -648,18 +665,6 @@ function submitUssd() {
           </span>
         </div>
         <div class="toolbar">
-          <label class="dialer-quick-toggle" title="开启后每次拨打或接听 Wi-Fi Calling 通话都会自动启动实时语音识别翻译">
-            <span>自动翻译</span>
-            <span class="ui-switch">
-              <input
-                type="checkbox"
-                :checked="translationConfig.autoStart"
-                :disabled="translationBusy"
-                @change="toggleQuickAutoTranslate"
-              />
-              <span class="ui-switch-track"></span>
-            </span>
-          </label>
           <button
             v-if="!currentState?.active"
             class="btn small primary"
@@ -680,296 +685,25 @@ function submitUssd() {
           >
             断开 Wi-Fi Calling
           </button>
+          <button v-if="!isSettingsMode" class="btn small" type="button" @click="emit('openSettings')">
+            VoWiFi 与翻译设置
+          </button>
         </div>
       </div>
 
-      <!-- Tablet / Mobile Segmented Switcher (<960px) -->
-      <div class="workspace-subnav dialer-mobile-tabs top-gap" role="tablist" aria-label="电话与 VoWiFi 功能切换">
-        <button :class="['subnav-tab', { active: mobileView === 'keypad' }]" type="button" @click="selectMobileTab('keypad')">
-          拨号盘
-        </button>
-        <button
-          v-if="liveConsoleCall"
-          :class="['subnav-tab', { active: mobileView === 'live' }]"
-          type="button"
-          @click="selectMobileTab('live')"
-        >
-          字幕 ({{ liveConsoleCall.transcript?.length || 0 }})
-        </button>
-        <button :class="['subnav-tab', { active: mobileView === 'vowifi' }]" type="button" @click="selectMobileTab('vowifi')">
-          VoWiFi
-        </button>
-        <button :class="['subnav-tab', { active: mobileView === 'ussd' }]" type="button" @click="selectMobileTab('ussd')">
-          USSD
-        </button>
-        <button :class="['subnav-tab', { active: mobileView === 'translate' }]" type="button" @click="selectMobileTab('translate')">
-          翻译设置
-        </button>
-        <button :class="['subnav-tab', { active: mobileView === 'history' }]" type="button" @click="selectMobileTab('history')">
-          记录 ({{ filteredCalls.length }})
-        </button>
-      </div>
-
-      <div :class="['dialer-workspace mobile-tab-mode top-gap', mobileView === 'keypad' ? 'show-keypad' : 'show-panel']">
-        <!-- Left Column: Telephone Dialer & In-Call Control -->
-        <section class="card dialer-pad-card dialer-left-card">
+      <!-- SETTINGS MODE: Dedicated VoWiFi + Live Call Translation Config -->
+      <div v-if="isSettingsMode" class="dialer-settings-grid top-gap">
+        <section class="card">
           <div class="card-head">
             <div>
-              <b>电话拨号盘</b>
-              <small>{{ activeCall ? '通话中按键将实时发送 DTMF 分机音' : '支持输入国际区号（如 +44 / +1 / +86）' }}</small>
+              <b>Wi-Fi Calling (IMS) 隧道配置</b>
+              <small>针对当前插槽 {{ currentDevice ? shortDeviceName(currentDevice.name, 16) : '' }} 配置 IPSec ePDG 鉴权与 IMS 参数</small>
             </div>
+            <span :class="['status', statusClass(currentState?.status || 'idle')]">
+              {{ vowifiStatusLabel(currentState?.status) }}
+            </span>
           </div>
-
-          <div class="dialer-body">
-            <!-- Active Call Control Box -->
-            <div v-if="activeCall" :class="['incall-box', `is-${activeCall.state}`]">
-              <div class="incall-top">
-                <div class="toolbar">
-                  <span :class="['status', activeCall.channel === 'vowifi' ? 'info' : 'gray']">
-                    {{ activeCall.channel === 'vowifi' ? 'Wi-Fi Calling' : '蜂窝直拨' }}
-                  </span>
-                  <span v-if="activeCall.codec" class="status ok">{{ activeCall.codec }}</span>
-                  <span class="status warn">{{ activeCall.direction === 'incoming' ? '↙ 来电' : '↗ 呼出' }}</span>
-                </div>
-                <b class="mono incall-timer">{{ callStateLabel(activeCall) }}</b>
-              </div>
-
-              <div v-if="activeCall.deviceId && currentDevice && activeCall.deviceId !== currentDevice.id" class="incall-slot-mismatch">
-                <span>当前通话位于：<b>{{ shortDeviceName(activeCall.deviceName, 16) }}</b></span>
-                <button class="link-btn" type="button" @click="selectedDeviceId = activeCall.deviceId">切回通话卡</button>
-              </div>
-
-              <div class="incall-number-row">
-                <span class="incall-number mono">{{ activeCall.remoteNumber }}</span>
-                <span v-if="inCallDtmfHistory" class="status gray mono">按键 {{ inCallDtmfHistory }}</span>
-              </div>
-
-              <div v-if="activeCall.channel === 'vowifi'" class="incall-audio-bar">
-                <span>
-                  {{ audioStatus.connected ? '语音已连通' : '正在建立语音流...' }}
-                  <template v-if="audioStatus.micActive"> · {{ activeCall.muted ? '已静音' : '双向通话' }}</template>
-                  <template v-else-if="audioStatus.error"> · 只听模式（HTTP 未启用麦克风）</template>
-                </span>
-                <div v-if="audioStatus.micActive" class="mic-meter" title="麦克风实时音量">
-                  <i :style="{ width: `${activeCall.muted ? 0 : audioStatus.micLevel}%` }"></i>
-                </div>
-              </div>
-
-              <div :class="['incall-actions', { 'has-3': activeCall.channel === 'vowifi' && !(activeCall.direction === 'incoming' && activeCall.state === 'ringing') }]">
-                <template v-if="activeCall.direction === 'incoming' && activeCall.state === 'ringing'">
-                  <button class="btn call-answer-btn" type="button" @click="emit('answer', activeCall.id)">接听来电</button>
-                  <button class="btn danger" type="button" @click="emit('hangup', activeCall.id)">拒接</button>
-                </template>
-                <template v-else>
-                  <button
-                    class="btn"
-                    type="button"
-                    @click="emit('toggleMute', activeCall.id, !activeCall.muted)"
-                  >
-                    {{ activeCall.muted ? '取消静音' : '静音' }}
-                  </button>
-                  <button
-                    v-if="activeCall.channel === 'vowifi'"
-                    :class="['btn', { primary: activeCall.translateEnabled }]"
-                    type="button"
-                    :disabled="translationToggling"
-                    @click="emit('toggleTranslation', activeCall.id, !activeCall.translateEnabled)"
-                  >
-                    {{ translationToggling ? '切换中...' : activeCall.translateEnabled ? '翻译中' : '实时翻译' }}
-                  </button>
-                  <button class="btn danger" type="button" @click="emit('hangup', activeCall.id)">挂断</button>
-                </template>
-              </div>
-
-              <!-- Compact / Mobile Live Bilingual Subtitles Panel (hidden on desktop when right-hand Big Stage is open) -->
-              <div
-                v-if="activeCall.channel === 'vowifi' && (activeCall.translateEnabled || (activeCall.transcript?.length || 0) > 0 || activeCall.translateError)"
-                :class="['incall-transcript-panel', { 'hide-on-desktop-live': rightTab === 'live' }]"
-              >
-                <div class="incall-transcript-head">
-                  <div class="toolbar">
-                    <b>实时双语字幕</b>
-                    <span :class="['status', activeCall.translateEnabled ? 'ok' : 'gray']">
-                      {{ activeCall.translateEnabled ? '识别翻译中' : '已暂停' }}
-                    </span>
-                  </div>
-                  <div class="toolbar">
-                    <button class="btn-link" type="button" @click="openLiveStageTab">大屏查看</button>
-                    <button class="btn-link" type="button" @click="openTranslationSettingsTab">配置引擎</button>
-                  </div>
-                </div>
-                <div v-if="activeCall.translateError" class="incall-audio-warn">{{ activeCall.translateError }}</div>
-                <div ref="liveTranscriptEl" class="incall-transcript-list" @scroll.passive="onLiveTranscriptScroll">
-                  <TranscriptList
-                    :segments="activeCall.transcript || []"
-                    :empty-text="activeCall.translateEnabled ? '正在聆听对方语音，检测到语句后将自动流式识别并翻译...' : ''"
-                  />
-                </div>
-              </div>
-            </div>
-
-            <!-- Channel Picker (hidden during an active call so DTMF keypad stays compact) -->
-            <div v-if="!activeCall" class="dialer-channel-group">
-              <label>呼叫通道</label>
-              <div class="filter-pills">
-                <button :class="['pill-btn', { active: dialChannel === 'auto' }]" type="button" @click="dialChannel = 'auto'">
-                  智能优选
-                </button>
-                <button :class="['pill-btn', { active: dialChannel === 'vowifi' }]" type="button" @click="dialChannel = 'vowifi'">
-                  Wi-Fi Calling (IMS)
-                </button>
-                <button :class="['pill-btn', { active: dialChannel === 'cellular' }]" type="button" @click="dialChannel = 'cellular'">
-                  蜂窝直拨 (ATD)
-                </button>
-              </div>
-              <small v-if="isDataOnlyCellularModem && !currentState?.active" class="dialer-ml307-hint">
-                当前插槽为数传模组（无蜂窝基站语音硬件），连接右侧 <b>Wi-Fi Calling</b> 后即可正常语音通话。
-              </small>
-              <small v-else-if="isCellularVoiceUnknown && !currentState?.active" class="dialer-ml307-hint">
-                当前模组型号的蜂窝语音能力尚未实测确认（不同子版本/固件可能仅支持数据），如蜂窝直拨失败可尝试使用右侧 <b>Wi-Fi Calling</b>。
-              </small>
-            </div>
-
-            <!-- Number Screen (hidden during an active call to avoid redundant number display) -->
-            <div v-if="!activeCall" class="dialer-screen">
-              <input
-                v-model="dialNumber"
-                class="dialer-input mono"
-                placeholder="请输入拨打号码"
-                @keydown.enter.prevent="!activeCall && emit('dial')"
-              />
-              <button v-if="!dialNumber" class="btn small" type="button" title="插入国际区号 +" @click="appendPlus">+</button>
-              <button v-if="dialNumber" class="btn small" type="button" title="退格" @click="backspaceDial">⌫</button>
-              <button v-if="dialNumber" class="btn small" type="button" title="清空" @click="dialNumber = ''">清空</button>
-            </div>
-
-            <!-- 12-Key Keypad -->
-            <div class="dialer-keypad">
-              <template v-for="(row, rIdx) in keypadRows" :key="rIdx">
-                <button
-                  v-for="item in row"
-                  :key="item.digit"
-                  class="keypad-btn"
-                  type="button"
-                  @click="onDialerKeypadPress(item.digit)"
-                >
-                  <b>{{ item.digit }}</b>
-                  <small>{{ item.sub || '\u00A0' }}</small>
-                </button>
-              </template>
-            </div>
-
-            <!-- Primary Call CTA (hidden during an active call because Hangup is already on the call card) -->
-            <div v-if="!activeCall" class="dialer-cta-row">
-              <button
-                class="btn call-dial-btn"
-                type="button"
-                :disabled="dialBusy || !dialNumber.trim() || currentDevice?.status !== 'online'"
-                @click="emit('dial')"
-              >
-                <AppIcon name="phone" :size="16" />
-                <span>{{ dialBusy ? '正在呼叫...' : '发起语音呼叫' }}</span>
-              </button>
-              <button
-                class="btn"
-                type="button"
-                :disabled="!dialNumber.trim() || !currentDevice"
-                @click="currentDevice && emit('jumpSms', currentDevice.id, dialNumber.trim())"
-              >
-                <AppIcon name="send" :size="14" />
-                <span>发短信</span>
-              </button>
-            </div>
-          </div>
-        </section>
-
-        <!-- Right Column: Clean Segmented Tabs -->
-        <section class="card dialer-right-card">
-          <div class="card-head dialer-tabs-head">
-            <div class="subnav-pills">
-              <button :class="['subnav-pill', { active: rightTab === 'live' }]" type="button" @click="rightTab = 'live'">
-                <span v-if="activeCall?.translateEnabled" class="quiet-dot ok" style="margin-right: 5px"></span>
-                实时字幕{{ liveConsoleCall?.transcript?.length ? ` (${liveConsoleCall.transcript.length})` : '' }}
-              </button>
-              <button :class="['subnav-pill', { active: rightTab === 'history' }]" type="button" @click="rightTab = 'history'">
-                通话记录 ({{ filteredCalls.length }})
-              </button>
-              <button :class="['subnav-pill', { active: rightTab === 'vowifi' }]" type="button" @click="rightTab = 'vowifi'">
-                Wi-Fi Calling
-              </button>
-              <button :class="['subnav-pill', { active: rightTab === 'ussd' }]" type="button" @click="rightTab = 'ussd'">
-                USSD 查询
-              </button>
-              <button :class="['subnav-pill', { active: rightTab === 'translate' }]" type="button" @click="rightTab = 'translate'">
-                翻译设置
-              </button>
-            </div>
-          </div>
-
-          <!-- Tab 0: Spacious Full-Height Live Bilingual Subtitles Console -->
-          <div v-if="rightTab === 'live'" class="live-subtitle-console">
-            <template v-if="liveConsoleCall">
-              <div class="live-subtitle-bar">
-                <div class="toolbar">
-                  <span
-                    v-if="activeCall && activeCall.id === liveConsoleCall.id"
-                    :class="['status', activeCall.translateEnabled ? 'ok' : 'gray']"
-                  >
-                    {{ activeCall.translateEnabled ? '实时同传中' : '翻译已暂停' }}
-                  </span>
-                  <span v-else class="status info">
-                    上次通话 ({{ liveConsoleCall.remoteNumber }}) · 共 {{ liveConsoleCall.transcript?.length || 0 }} 条
-                  </span>
-                </div>
-                <div class="toolbar">
-                  <button
-                    :class="['btn small', { primary: subtitleLargeFont }]"
-                    type="button"
-                    @click="subtitleLargeFont = !subtitleLargeFont"
-                  >
-                    {{ subtitleLargeFont ? '标准字号' : '大字模式' }}
-                  </button>
-                  <button
-                    v-if="liveConsoleCall.transcript?.length"
-                    class="btn small"
-                    type="button"
-                    @click="copyCallTranscript(liveConsoleCall)"
-                  >
-                    {{ copiedTranscriptCallId === liveConsoleCall.id ? '已复制' : '复制全文' }}
-                  </button>
-                </div>
-              </div>
-
-              <div v-if="liveConsoleCall.translateError" class="alert danger" style="margin: 12px 18px 0">
-                {{ liveConsoleCall.translateError }}
-              </div>
-
-              <div
-                ref="liveStageEl"
-                :class="['live-subtitle-stream', { 'is-large-font': subtitleLargeFont }]"
-                @scroll.passive="onLiveStageScroll"
-              >
-                <TranscriptList
-                  :segments="liveConsoleCall.transcript || []"
-                  :empty-text="
-                    activeCall && activeCall.id === liveConsoleCall.id && activeCall.translateEnabled
-                      ? '正在实时监听对方语音流，识别出英文后 0.3 秒内立即上屏并流式补齐中文译文...'
-                      : '当前通话暂未开启实时翻译，点击右上角「开启翻译」即可实时显示双语字幕。'
-                  "
-                />
-              </div>
-            </template>
-
-            <div v-else class="call-empty-fill">
-              <span class="metric-icon is-info"><AppIcon name="phone" :size="20" /></span>
-              <b>实时双语字幕台就绪</b>
-              <p>发起或接听 Wi-Fi Calling 语音通话后，此处将自动展开大屏双语字幕，挂断后文字稿也会保留在此便于查看与复制。</p>
-              <button class="btn small" type="button" @click="openTranslationSettingsTab">前往配置翻译引擎</button>
-            </div>
-          </div>
-
-          <!-- Tab 1: VoWiFi Engine -->
-          <div v-else-if="rightTab === 'vowifi'" class="vowifi-body">
+          <div class="vowifi-body">
             <div class="vowifi-pipeline">
               <div :class="['vowifi-stage', { 'is-done': currentState?.active || ['authenticating', 'registered'].includes(currentState?.status || '') }]">
                 <span>1</span>
@@ -1134,55 +868,25 @@ function submitUssd() {
               </div>
             </form>
           </div>
+        </section>
 
-          <!-- Tab 2: USSD Console -->
-          <div v-else-if="rightTab === 'ussd'" class="ussd-body">
-            <div class="toolbar" style="justify-content: space-between">
-              <div class="filter-pills">
-                <button class="pill-btn" type="button" :disabled="ussdBusy || currentDevice?.status !== 'online'" @click="triggerQuickUssd('*100#')">*100# 查余额</button>
-                <button class="pill-btn" type="button" :disabled="ussdBusy || currentDevice?.status !== 'online'" @click="triggerQuickUssd('*#100#')">*#100# 本机号</button>
-                <button class="pill-btn" type="button" :disabled="ussdBusy || currentDevice?.status !== 'online'" @click="triggerQuickUssd('*185#')">*185# DITO</button>
-                <button class="pill-btn" type="button" :disabled="ussdBusy || currentDevice?.status !== 'online'" @click="triggerQuickUssd('*111#')">*111# 服务菜单</button>
-                <button class="pill-btn" type="button" :disabled="ussdBusy || currentDevice?.status !== 'online'" @click="triggerQuickUssd('#123#')">#123# 账单</button>
-              </div>
-              <span v-if="ussdResponse?.waitingReply" class="status warn">等待菜单回复</span>
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <b>通话实时翻译引擎（全局）</b>
+              <small>Wi-Fi Calling 通话语音识别与双语同传设置，对所有终端生效</small>
             </div>
-
-            <form class="ussd-input-row" @submit.prevent="submitUssd">
-              <input
-                v-model="ussdInput"
-                class="field mono"
-                :placeholder="ussdResponse?.waitingReply ? '输入菜单序号回复（例如 1）...' : '输入 USSD 代码，如 *100#'"
-              />
-              <button class="btn primary" type="submit" :disabled="ussdBusy || !ussdInput.trim() || currentDevice?.status !== 'online'">
-                {{ ussdBusy ? '查询中...' : ussdResponse?.waitingReply ? '发送回复' : '发送指令' }}
-              </button>
-              <button
-                v-if="ussdResponse?.waitingReply"
-                class="btn"
-                type="button"
-                :disabled="ussdBusy"
-                @click="emit('sendUssd', '', false, true)"
-              >
-                结束会话
-              </button>
-            </form>
-
-            <pre class="ussd-output mono">{{ ussdResponse ? `[${ussdResponse.channel.toUpperCase()}] ${ussdResponse.text}` : '选择上方快捷指令或输入 *代码# 实时查询运营商菜单返回内容。\n\n提示：当 Wi-Fi Calling 已注册时优先通过 IMS USSD 传输；否则自动走蜂窝 AT+CUSD 通道（需模组在线）。' }}</pre>
+            <span :class="['status', translationForm.autoStart ? 'ok' : 'gray']">
+              {{ translationForm.autoStart ? '通话自动开启' : '手动开启' }}
+            </span>
           </div>
-
-          <!-- Tab 3: Live Call Speech Recognition & Translation Settings -->
-          <div v-else-if="rightTab === 'translate'" class="vowifi-body">
-            <div class="alert">
-              低延迟流式同传：通话拨出即预热连接，对方讲话满 1.4 秒边说边出实时预览字幕，停顿 0.32 秒即通过 SSE 逐字流式刷新双语结果；挂断后文字稿自动保存在「通话记录」中便于回看验证码与按键菜单。
-            </div>
-
+          <div class="vowifi-body">
             <div class="filter-pills">
-              <button class="pill-btn" type="button" @click="applyTranslationPreset('nas')">预设：局域网 NAS 识别 + 云端翻译</button>
+              <button class="pill-btn" type="button" @click="applyTranslationPreset('nas')">预设：NAS 识别 + 云端翻译</button>
               <button class="pill-btn" type="button" @click="applyTranslationPreset('gemini')">预设：Gemini 2.5 Flash</button>
               <button class="pill-btn" type="button" @click="applyTranslationPreset('groq')">预设：Groq 极速免费</button>
-              <button class="pill-btn" type="button" @click="applyTranslationPreset('siliconflow')">预设：硅基流动（国内直连）</button>
-              <button class="pill-btn" type="button" @click="applyTranslationPreset('openai')">预设：OpenAI 官方</button>
+              <button class="pill-btn" type="button" @click="applyTranslationPreset('siliconflow')">预设：硅基流动</button>
+              <button class="pill-btn" type="button" @click="applyTranslationPreset('openai')">预设：OpenAI</button>
             </div>
 
             <form class="vowifi-form" @submit.prevent="submitTranslationConfig">
@@ -1190,10 +894,15 @@ function submitUssd() {
                 <label class="hermes-switch-row">
                   <div>
                     <b>Wi-Fi Calling 通话接通后自动开启实时翻译</b>
-                    <small>开启后无需手动点击，拨出或接听即自动显示双语字幕（也可在页面顶栏随时开关）</small>
+                    <small>开启后拨出或接听即自动展开双语字幕，无需手动点击</small>
                   </div>
                   <span class="ui-switch">
-                    <input v-model="translationForm.autoStart" type="checkbox" />
+                    <input
+                      type="checkbox"
+                      :checked="translationForm.autoStart"
+                      :disabled="translationBusy"
+                      @change="toggleQuickAutoTranslate"
+                    />
                     <span class="ui-switch-track"></span>
                   </span>
                 </label>
@@ -1291,10 +1000,10 @@ function submitUssd() {
                     <input v-model="translationForm.asrModel" class="field mono" placeholder="whisper-1 / whisper-large-v3-turbo" />
                   </div>
                   <div class="form-section">
-                    <label>文本翻译模型（Chat，留空则仅显示原文）</label>
+                    <label>文本翻译模型（Chat，留空仅原文）</label>
                     <input v-model="translationForm.chatModel" class="field mono" placeholder="gpt-4o-mini / deepseek-chat / Qwen2.5-7B" />
                     <small v-if="isLikelyReasoningChatModel" class="dialer-ml307-hint">
-                      提示：<b>{{ translationForm.chatModel }}</b> 疑似带深度思考的推理模型，每次翻译前会先思考数秒导致字幕慢。实时通话强烈建议改用非思考快模型（如 <b>gpt-4o-mini</b>、<b>gpt-4.1-mini</b>、<b>deepseek-chat</b> 或 <b>Qwen/Qwen2.5-7B-Instruct</b>），可实现 0.3 秒秒翻！
+                      提示：<b>{{ translationForm.chatModel }}</b> 疑似推理模型，实时通话建议改用 <b>gpt-4o-mini</b>、<b>deepseek-chat</b> 或 <b>Qwen/Qwen2.5-7B-Instruct</b>。
                     </small>
                   </div>
                 </div>
@@ -1328,7 +1037,7 @@ function submitUssd() {
                 <input
                   v-model="translationForm.proxyUrl"
                   class="field mono"
-                  placeholder="如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890（国内直连硅基流动可留空）"
+                  placeholder="如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890"
                 />
               </div>
 
@@ -1351,8 +1060,338 @@ function submitUssd() {
               </div>
             </form>
           </div>
+        </section>
+      </div>
 
-          <!-- Tab 4: Call History -->
+      <!-- CALL MODE: Clean Dialer + Call History / Live Subtitles -->
+      <template v-else>
+      <!-- Tablet / Mobile Segmented Switcher (<960px) -->
+      <div class="workspace-subnav dialer-mobile-tabs top-gap" role="tablist" aria-label="通话功能切换">
+        <button :class="['subnav-tab', { active: mobileView === 'keypad' }]" type="button" @click="selectMobileTab('keypad')">
+          拨号盘
+        </button>
+        <button :class="['subnav-tab', { active: mobileView === 'history' }]" type="button" @click="selectMobileTab('history')">
+          通话记录 ({{ filteredCalls.length }})
+        </button>
+        <button
+          v-if="liveConsoleCall"
+          :class="['subnav-tab', { active: mobileView === 'live' }]"
+          type="button"
+          @click="selectMobileTab('live')"
+        >
+          实时字幕 ({{ liveConsoleCall.transcript?.length || 0 }})
+        </button>
+      </div>
+
+      <div :class="['dialer-workspace mobile-tab-mode top-gap', mobileView === 'keypad' ? 'show-keypad' : 'show-panel']">
+        <!-- Left Column: Telephone Dialer & In-Call Control -->
+        <section class="card dialer-pad-card dialer-left-card">
+          <div class="card-head">
+            <div>
+              <b>电话拨号盘</b>
+              <small>{{ activeCall ? '通话中按键将实时发送 DTMF 分机音' : '支持输入国际区号（如 +44 / +1 / +86）' }}</small>
+            </div>
+          </div>
+
+          <div class="dialer-body">
+            <!-- Active Call Control Box -->
+            <div v-if="activeCall" :class="['incall-box', `is-${activeCall.state}`]">
+              <div class="incall-top">
+                <div class="toolbar">
+                  <span :class="['status', activeCall.channel === 'vowifi' ? 'info' : 'gray']">
+                    {{ activeCall.channel === 'vowifi' ? 'Wi-Fi Calling' : '蜂窝直拨' }}
+                  </span>
+                  <span v-if="activeCall.codec" class="status ok">{{ activeCall.codec }}</span>
+                  <span class="status warn">{{ activeCall.direction === 'incoming' ? '↙ 来电' : '↗ 呼出' }}</span>
+                </div>
+                <b class="mono incall-timer">{{ callStateLabel(activeCall) }}</b>
+              </div>
+
+              <div v-if="activeCall.deviceId && currentDevice && activeCall.deviceId !== currentDevice.id" class="incall-slot-mismatch">
+                <span>当前通话位于：<b>{{ shortDeviceName(activeCall.deviceName, 16) }}</b></span>
+                <button class="link-btn" type="button" @click="selectedDeviceId = activeCall.deviceId">切回通话卡</button>
+              </div>
+
+              <div class="incall-number-row">
+                <span class="incall-number mono">{{ activeCall.remoteNumber }}</span>
+                <div class="toolbar">
+                  <span v-if="activeCall.startedAt" class="status gray mono">
+                    {{ activeCall.direction === 'incoming' ? '来电' : '发起' }} {{ formatLogTime(activeCall.startedAt) }}
+                  </span>
+                  <span v-if="inCallDtmfHistory" class="status gray mono">按键 {{ inCallDtmfHistory }}</span>
+                </div>
+              </div>
+
+              <div
+                v-if="activeCall.direction === 'incoming' && activeCall.state === 'ringing' && !activeCallAnswerSupport.canAnswer"
+                class="incall-voice-hint"
+              >
+                <AppIcon name="info" :size="13" />
+                <span>{{ activeCallAnswerSupport.hint }}</span>
+              </div>
+
+              <div v-if="activeCall.channel === 'vowifi'" class="incall-audio-bar">
+                <span>
+                  {{ audioStatus.connected ? '语音已连通' : '正在建立语音流...' }}
+                  <template v-if="audioStatus.micActive"> · {{ activeCall.muted ? '已静音' : '双向通话' }}</template>
+                  <template v-else-if="audioStatus.error"> · 只听模式（HTTP 未启用麦克风）</template>
+                </span>
+                <div v-if="audioStatus.micActive" class="mic-meter" title="麦克风实时音量">
+                  <i :style="{ width: `${activeCall.muted ? 0 : audioStatus.micLevel}%` }"></i>
+                </div>
+              </div>
+
+              <div
+                :class="[
+                  'incall-actions',
+                  {
+                    'has-1': activeCall.direction === 'incoming' && activeCall.state === 'ringing' && !activeCallAnswerSupport.canAttemptInDialer,
+                    'has-3': activeCall.channel === 'vowifi' && !(activeCall.direction === 'incoming' && activeCall.state === 'ringing')
+                  }
+                ]"
+              >
+                <template v-if="activeCall.direction === 'incoming' && activeCall.state === 'ringing'">
+                  <button
+                    v-if="activeCallAnswerSupport.canAnswer"
+                    class="btn call-answer-btn"
+                    type="button"
+                    @click="emit('answer', activeCall.id)"
+                  >
+                    接听来电
+                  </button>
+                  <button
+                    v-else-if="activeCallAnswerSupport.canAttemptInDialer"
+                    class="btn"
+                    type="button"
+                    :title="activeCallAnswerSupport.hint"
+                    @click="emit('answer', activeCall.id)"
+                  >
+                    尝试接听
+                  </button>
+                  <button class="btn danger" type="button" @click="emit('hangup', activeCall.id)">拒接</button>
+                </template>
+                <template v-else>
+                  <button
+                    class="btn"
+                    type="button"
+                    @click="emit('toggleMute', activeCall.id, !activeCall.muted)"
+                  >
+                    {{ activeCall.muted ? '取消静音' : '静音' }}
+                  </button>
+                  <button
+                    v-if="activeCall.channel === 'vowifi'"
+                    :class="['btn', { primary: activeCall.translateEnabled }]"
+                    type="button"
+                    :disabled="translationToggling"
+                    @click="emit('toggleTranslation', activeCall.id, !activeCall.translateEnabled)"
+                  >
+                    {{ translationToggling ? '切换中...' : activeCall.translateEnabled ? '翻译中' : '实时翻译' }}
+                  </button>
+                  <button class="btn danger" type="button" @click="emit('hangup', activeCall.id)">挂断</button>
+                </template>
+              </div>
+
+              <!-- Compact / Mobile Live Bilingual Subtitles Panel (hidden on desktop when right-hand Big Stage is open) -->
+              <div
+                v-if="activeCall.channel === 'vowifi' && (activeCall.translateEnabled || (activeCall.transcript?.length || 0) > 0 || activeCall.translateError)"
+                :class="['incall-transcript-panel', { 'hide-on-desktop-live': rightTab === 'live' }]"
+              >
+                <div class="incall-transcript-head">
+                  <div class="toolbar">
+                    <b>实时双语字幕</b>
+                    <span :class="['status', activeCall.translateEnabled ? 'ok' : 'gray']">
+                      {{ activeCall.translateEnabled ? '识别翻译中' : '已暂停' }}
+                    </span>
+                  </div>
+                  <div class="toolbar">
+                    <button class="btn-link" type="button" @click="openLiveStageTab">大屏查看</button>
+                    <button class="btn-link" type="button" @click="openTranslationSettingsTab">配置引擎</button>
+                  </div>
+                </div>
+                <div v-if="activeCall.translateError" class="incall-audio-warn">{{ activeCall.translateError }}</div>
+                <div ref="liveTranscriptEl" class="incall-transcript-list" @scroll.passive="onLiveTranscriptScroll">
+                  <TranscriptList
+                    :segments="activeCall.transcript || []"
+                    :empty-text="activeCall.translateEnabled ? '正在聆听对方语音，检测到语句后将自动流式识别并翻译...' : ''"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <!-- Channel Picker (hidden during an active call so DTMF keypad stays compact) -->
+            <div v-if="!activeCall" class="dialer-channel-group">
+              <label>呼叫通道</label>
+              <div class="filter-pills">
+                <button :class="['pill-btn', { active: dialChannel === 'auto' }]" type="button" @click="dialChannel = 'auto'">
+                  智能优选
+                </button>
+                <button :class="['pill-btn', { active: dialChannel === 'vowifi' }]" type="button" @click="dialChannel = 'vowifi'">
+                  Wi-Fi Calling (IMS)
+                </button>
+                <button :class="['pill-btn', { active: dialChannel === 'cellular' }]" type="button" @click="dialChannel = 'cellular'">
+                  蜂窝直拨 (ATD)
+                </button>
+              </div>
+              <small v-if="isDataOnlyCellularModem && !currentState?.active" class="dialer-ml307-hint">
+                当前插槽为数传模组（无蜂窝基站语音硬件），连接右侧 <b>Wi-Fi Calling</b> 后即可正常语音通话。
+              </small>
+              <small v-else-if="isCellularVoiceUnknown && !currentState?.active" class="dialer-ml307-hint">
+                当前模组型号的蜂窝语音能力尚未实测确认（不同子版本/固件可能仅支持数据），如蜂窝直拨失败可尝试使用右侧 <b>Wi-Fi Calling</b>。
+              </small>
+            </div>
+
+            <!-- Number Screen (hidden during an active call to avoid redundant number display) -->
+            <div v-if="!activeCall" class="dialer-screen">
+              <input
+                v-model="dialNumber"
+                class="dialer-input mono"
+                placeholder="输入号码或 *代码# (USSD)"
+                @keydown.enter.prevent="!activeCall && submitDialOrUssd()"
+              />
+              <button v-if="!dialNumber" class="btn small" type="button" title="插入国际区号 +" @click="appendPlus">+</button>
+              <button v-if="dialNumber" class="btn small" type="button" title="退格" @click="backspaceDial">⌫</button>
+              <button v-if="dialNumber" class="btn small" type="button" title="清空" @click="dialNumber = ''">清空</button>
+            </div>
+
+            <!-- 12-Key Keypad -->
+            <div class="dialer-keypad">
+              <template v-for="(row, rIdx) in keypadRows" :key="rIdx">
+                <button
+                  v-for="item in row"
+                  :key="item.digit"
+                  class="keypad-btn"
+                  type="button"
+                  @click="onDialerKeypadPress(item.digit)"
+                >
+                  <b>{{ item.digit }}</b>
+                  <small>{{ item.sub || '\u00A0' }}</small>
+                </button>
+              </template>
+            </div>
+
+            <!-- Primary Call CTA (hidden during an active call because Hangup is already on the call card) -->
+            <div v-if="!activeCall" class="dialer-cta-row">
+              <button
+                v-if="isUssdPattern"
+                class="btn primary"
+                type="button"
+                style="min-height: 46px; border-radius: 12px"
+                :disabled="currentDevice?.status !== 'online'"
+                @click="submitDialOrUssd"
+              >
+                <AppIcon name="terminal" :size="15" />
+                <span>发送 USSD ({{ dialNumber.trim() }})</span>
+              </button>
+              <button
+                v-else
+                class="btn call-dial-btn"
+                type="button"
+                :disabled="dialBusy || !dialNumber.trim() || currentDevice?.status !== 'online' || dialBlockedByDataOnly"
+                :title="dialBlockedReason || undefined"
+                @click="submitDialOrUssd"
+              >
+                <AppIcon name="phone" :size="16" />
+                <span>{{ dialBusy ? '正在呼叫...' : dialBlockedByDataOnly ? '需先连 VoWiFi' : '发起语音呼叫' }}</span>
+              </button>
+              <button
+                v-if="dialBlockedByDataOnly && !isUssdPattern"
+                class="btn"
+                type="button"
+                @click="emit('openSettings')"
+              >
+                配置 VoWiFi
+              </button>
+              <button
+                v-else
+                class="btn"
+                type="button"
+                :disabled="!dialNumber.trim() || !currentDevice"
+                @click="currentDevice && emit('jumpSms', currentDevice.id, dialNumber.trim())"
+              >
+                <AppIcon name="send" :size="14" />
+                <span>发短信</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Right Column: High-Frequency Call History & Live Subtitles Only -->
+        <section class="card dialer-right-card">
+          <div class="card-head dialer-tabs-head">
+            <div class="subnav-pills">
+              <button :class="['subnav-pill', { active: rightTab === 'history' }]" type="button" @click="rightTab = 'history'">
+                通话记录 ({{ filteredCalls.length }})
+              </button>
+              <button :class="['subnav-pill', { active: rightTab === 'live' }]" type="button" @click="rightTab = 'live'">
+                <span v-if="activeCall?.translateEnabled" class="quiet-dot ok" style="margin-right: 5px"></span>
+                实时字幕{{ liveConsoleCall?.transcript?.length ? ` (${liveConsoleCall.transcript.length})` : '' }}
+              </button>
+            </div>
+          </div>
+
+          <!-- Tab 0: Spacious Full-Height Live Bilingual Subtitles Console -->
+          <div v-if="rightTab === 'live'" class="live-subtitle-console">
+            <template v-if="liveConsoleCall">
+              <div class="live-subtitle-bar">
+                <div class="toolbar">
+                  <span
+                    v-if="activeCall && activeCall.id === liveConsoleCall.id"
+                    :class="['status', activeCall.translateEnabled ? 'ok' : 'gray']"
+                  >
+                    {{ activeCall.translateEnabled ? '实时同传中' : '翻译已暂停' }}
+                  </span>
+                  <span v-else class="status info">
+                    上次通话 ({{ liveConsoleCall.remoteNumber }}) · 共 {{ liveConsoleCall.transcript?.length || 0 }} 条
+                  </span>
+                </div>
+                <div class="toolbar">
+                  <button
+                    :class="['btn small', { primary: subtitleLargeFont }]"
+                    type="button"
+                    @click="subtitleLargeFont = !subtitleLargeFont"
+                  >
+                    {{ subtitleLargeFont ? '标准字号' : '大字模式' }}
+                  </button>
+                  <button
+                    v-if="liveConsoleCall.transcript?.length"
+                    class="btn small"
+                    type="button"
+                    @click="copyCallTranscript(liveConsoleCall)"
+                  >
+                    {{ copiedTranscriptCallId === liveConsoleCall.id ? '已复制' : '复制全文' }}
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="liveConsoleCall.translateError" class="alert danger" style="margin: 12px 18px 0">
+                {{ liveConsoleCall.translateError }}
+              </div>
+
+              <div
+                ref="liveStageEl"
+                :class="['live-subtitle-stream', { 'is-large-font': subtitleLargeFont }]"
+                @scroll.passive="onLiveStageScroll"
+              >
+                <TranscriptList
+                  :segments="liveConsoleCall.transcript || []"
+                  :empty-text="
+                    activeCall && activeCall.id === liveConsoleCall.id && activeCall.translateEnabled
+                      ? '正在实时监听对方语音流，识别出英文后 0.3 秒内立即上屏并流式补齐中文译文...'
+                      : '当前通话暂未开启实时翻译，点击左侧「实时翻译」或前往 VoWiFi 与翻译设置即可启用。'
+                  "
+                />
+              </div>
+            </template>
+
+            <div v-else class="call-empty-fill">
+              <span class="metric-icon is-info"><AppIcon name="phone" :size="20" /></span>
+              <b>实时双语字幕台就绪</b>
+              <p>发起或接听 Wi-Fi Calling 语音通话后，此处将自动展开大屏双语字幕，挂断后文字稿也会保留在此便于查看与复制。</p>
+              <button class="btn small" type="button" @click="openTranslationSettingsTab">前往配置翻译引擎</button>
+            </div>
+          </div>
+
+          <!-- Tab 1: Call History (Default!) -->
           <div v-else class="call-history-body">
             <div class="call-history-toolbar">
               <div class="filter-pills">
@@ -1422,6 +1461,7 @@ function submitUssd() {
           </div>
         </section>
       </div>
+      </template>
     </template>
   </section>
 </template>

@@ -14,6 +14,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   refresh: []
+  openCards: []
   save: [profile: EsimProfile, country: string, phoneNumber: string, smsc: string]
   enableProfile: [profile: EsimProfile]
   configureSubscription: [profile: EsimProfile]
@@ -187,22 +188,28 @@ function profileLabel(profile: EsimProfile) {
   <section class="page profile-management-page">
 
     <div class="card inbox-toolbar-card">
-      <div class="filter-pills">
-        <button :class="['pill-btn', { active: quickFilter === 'all' }]" type="button" @click="quickFilter = 'all'">
-          全部 ({{ scopedProfiles.length }})
-        </button>
-        <button :class="['pill-btn', { active: quickFilter === 'enabled' }]" type="button" @click="quickFilter = 'enabled'">
-          当前启用 ({{ enabledCount }})
-        </button>
-        <button :class="['pill-btn', { active: quickFilter === 'incomplete' }]" type="button" @click="quickFilter = 'incomplete'">
-          待补全号码/地区 ({{ incompleteCount }})
-        </button>
-        <button :class="['pill-btn', { active: quickFilter === 'subscribed' }]" type="button" @click="quickFilter = 'subscribed'">
-          已配保号 ({{ subscribedCount }})
-        </button>
-        <button v-if="missingCount > 0" :class="['pill-btn', { active: quickFilter === 'missing' }]" type="button" @click="quickFilter = 'missing'">
-          已不在卡内 ({{ missingCount }})
-        </button>
+      <div class="toolbar" style="justify-content: space-between; flex-wrap: wrap; gap: 10px">
+        <div class="filter-pills">
+          <button :class="['pill-btn', { active: quickFilter === 'all' }]" type="button" @click="quickFilter = 'all'">
+            全部 ({{ scopedProfiles.length }})
+          </button>
+          <button :class="['pill-btn', { active: quickFilter === 'enabled' }]" type="button" @click="quickFilter = 'enabled'">
+            当前启用 ({{ enabledCount }})
+          </button>
+          <button :class="['pill-btn', { active: quickFilter === 'incomplete' }]" type="button" @click="quickFilter = 'incomplete'">
+            待补全号码/地区 ({{ incompleteCount }})
+          </button>
+          <button :class="['pill-btn', { active: quickFilter === 'subscribed' }]" type="button" @click="quickFilter = 'subscribed'">
+            已配保号 ({{ subscribedCount }})
+          </button>
+          <button v-if="missingCount > 0" :class="['pill-btn', { active: quickFilter === 'missing' }]" type="button" @click="quickFilter = 'missing'">
+            已不在卡内 ({{ missingCount }})
+          </button>
+        </div>
+        <div class="view-mode-pills" role="group" aria-label="卡池视图模式">
+          <button class="pill-btn" type="button" @click="emit('openCards')">卡片视图</button>
+          <button class="pill-btn active" type="button">台账表格</button>
+        </div>
       </div>
 
       <div class="inbox-search-row">

@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
+import ScopeFocusBar from '../components/ScopeFocusBar.vue'
 import SubscriptionCalendar from '../components/SubscriptionCalendar.vue'
 import type { AppriseTarget, Device, EsimProfile, EsimSubscription, Page } from '../types'
-import { activeSimCarrierLabel, formatTime, shortDeviceName, statusClass } from '../utils/ui'
+import { formatTime, shortDeviceName, statusClass } from '../utils/ui'
 
 const deviceId = defineModel<string>('deviceId', { default: 'all' })
 
@@ -35,16 +36,13 @@ const emit = defineEmits<{
 
 <template>
   <section class="page subscriptions-page">
-    <div v-if="scopedDevice" class="scope-focus-bar">
-      <div class="toolbar" style="min-width: 0">
-        <span :class="['quiet-dot', scopedDevice.status === 'online' ? 'ok' : '']"></span>
-        <span>当前仅显示终端：<b>{{ shortDeviceName(scopedDevice.name, 20) }}</b></span>
-        <span v-if="activeSimCarrierLabel(scopedDevice, profiles)" class="slot-tag">
-          {{ activeSimCarrierLabel(scopedDevice, profiles) }}
-        </span>
-      </div>
-      <button class="btn small" type="button" @click="deviceId = 'all'">查看全部终端 ({{ subscriptions.length }})</button>
-    </div>
+    <ScopeFocusBar
+      v-if="scopedDevice"
+      :device="scopedDevice"
+      :profiles="profiles"
+      :total-count="subscriptions.length"
+      @clear="deviceId = 'all'"
+    />
 
     <!-- Strategy Cards / List (Single clean header with actions) -->
     <div v-if="visibleSubscriptions.length > 0" :class="['card', { 'top-gap': Boolean(scopedDevice) }]">

@@ -1,4 +1,19 @@
-export type Page = 'overview' | 'devices' | 'dialer' | 'sms' | 'send' | 'routes' | 'esim' | 'esim-profiles' | 'esim-subscriptions' | 'tools' | 'logs' | 'audit' | 'backup'
+export type Page =
+  | 'overview'
+  | 'sms'
+  | 'send'
+  | 'dialer'
+  | 'dialer-settings'
+  | 'esim'
+  | 'esim-profiles'
+  | 'esim-subscriptions'
+  | 'devices'
+  | 'tools'
+  | 'logs'
+  | 'audit'
+  | 'routes'
+  | 'mcp'
+  | 'backup'
 
 export interface PublicConfig {
   apiBaseUrl: string
@@ -475,6 +490,8 @@ export interface CallRecord {
   translateError?: string
   transcript?: CallTranscriptSegment[]
   startedAt: string
+  answeredAt?: string
+  endedAt?: string
   durationSec: number
 }
 

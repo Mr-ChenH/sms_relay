@@ -571,7 +571,17 @@ func TestSelectDriverVoiceAndICCIDMatrix(t *testing.T) {
 	if dc.CellularVoiceState("ML307R-DC") != model.CapabilityUnsupported || dc.CellularVoiceState("ML307R-DL") != model.CapabilitySupported {
 		t.Fatalf("unexpected ML307 tri-state voice matrix")
 	}
+	if q.CellularVoiceState("EC20-CE") != model.CapabilityUnknown ||
+		q.CellularVoiceState("EC20CEFAG") != model.CapabilitySupported ||
+		q.CellularVoiceState("EC20CFD") != model.CapabilityUnsupported {
+		t.Fatalf("unexpected Quectel tri-state voice matrix")
+	}
 	gen := modem.SelectDriver("UnknownModemX")
+	if gen.CellularVoiceState("Air780E") != model.CapabilityUnsupported ||
+		gen.CellularVoiceState("Air780EHV") != model.CapabilitySupported ||
+		gen.CellularVoiceState("ME906E") != model.CapabilityUnsupported {
+		t.Fatalf("unexpected generic known-model voice matrix")
+	}
 	caps := modem.BuildModemCapabilities(gen, "UnknownModemX", true, true, true, "SM", "", "", "")
 	if caps.Driver != "generic" || caps.CellularVoice || caps.CellularVoiceState != model.CapabilityUnknown ||
 		caps.USSD || caps.USSDState != model.CapabilityUnknown ||

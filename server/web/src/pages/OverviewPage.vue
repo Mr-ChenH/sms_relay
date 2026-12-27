@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
+import ScopeFocusBar from '../components/ScopeFocusBar.vue'
 import { serverCalendarDayDiff, syncedNowMs } from '../composables/useServerClock'
 import { useToast } from '../composables/useToast'
 import type { Dashboard, Device, EsimProfile, Page } from '../types'
@@ -152,19 +153,14 @@ async function copyCode(smsId: string, code: string) {
 
 <template>
   <section class="page overview-page">
-    <div v-if="scopedDevice" class="scope-focus-bar">
-      <div class="toolbar" style="min-width: 0">
-        <span :class="['quiet-dot', scopedDevice.status === 'online' ? 'ok' : '']"></span>
-        <span>当前仅显示终端：<b>{{ shortDeviceName(scopedDevice.name, 20) }}</b></span>
-        <span v-if="activeSimCarrierLabel(scopedDevice, profiles)" class="slot-tag">
-          {{ activeSimCarrierLabel(scopedDevice, profiles) }}
-        </span>
-        <span v-if="activeSimPhone(scopedDevice, profiles)" class="muted mono" style="font-size: 12px">
-          {{ activeSimPhone(scopedDevice, profiles) }}
-        </span>
-      </div>
-      <button class="btn small" type="button" @click="emit('clearScope')">查看全部终端 ({{ devices.length }})</button>
-    </div>
+    <ScopeFocusBar
+      v-if="scopedDevice"
+      :device="scopedDevice"
+      :profiles="profiles"
+      :total-count="devices.length"
+      clear-label="查看全部终端"
+      @clear="emit('clearScope')"
+    />
 
     <!-- Compact Single-Row Stat Strip (No bloated empty squares) -->
     <div :class="['card bento-stat-strip', { 'top-gap': Boolean(scopedDevice) }]">
@@ -260,10 +256,10 @@ async function copyCode(smsId: string, code: string) {
                 </span>
               </div>
               <div class="modem-compact-actions">
-                <button class="btn small" type="button" @click="emit('openCompose', dev.id)">发信</button>
-                <button class="btn small" type="button" @click="emit('navigate', 'esim', dev.id)">切卡</button>
-                <button class="btn small" type="button" @click="emit('navigate', 'dialer', dev.id)">拨号</button>
-                <button class="btn small" type="button" @click="emit('navigate', 'tools', dev.id)">AT</button>
+                <button class="btn small" type="button" @click="emit('openCompose', dev.id)">发短信</button>
+                <button class="btn small" type="button" @click="emit('navigate', 'dialer', dev.id)">通话</button>
+                <button class="btn small" type="button" @click="emit('navigate', 'esim', dev.id)">卡池</button>
+                <button class="btn small" type="button" @click="emit('navigate', 'tools', dev.id)">诊断</button>
               </div>
             </div>
           </div>

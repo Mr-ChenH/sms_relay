@@ -23,6 +23,7 @@ const emit = defineEmits<{
   clearContext: []
   returnToCommand: [ctx: TroubleshootingContext]
   inspectAudit: [ctx: TroubleshootingContext]
+  switchAudit: []
 }>()
 
 const { toastSuccess, toastError } = useToast()
@@ -271,7 +272,11 @@ function clearFilters() {
     <!-- Single Unified Card: Compact Scope/Action Bar + Filter Strip + Theme-Matched Log Stream -->
     <div :class="['card logs-workspace', { 'top-gap': Boolean(focusContext) }]">
       <div class="logs-head-bar">
-        <div class="toolbar" style="gap: 6px; min-width: 0">
+        <div class="toolbar" style="gap: 8px; min-width: 0; flex-wrap: wrap">
+          <div class="view-mode-pills" role="group" aria-label="日志与审计切换">
+            <button class="pill-btn active" type="button">运行日志</button>
+            <button class="pill-btn" type="button" @click="emit('switchAudit')">操作审计</button>
+          </div>
           <span :class="['status', isScoped ? 'info' : 'gray']">当前范围：{{ activeScopeLabel }}</span>
           <button v-if="isScoped" class="link-btn" type="button" @click="onManualScopeSelect('all')">看全部终端</button>
           <button v-else-if="selectedDeviceId" class="link-btn" type="button" @click="onManualScopeSelect(selectedDeviceId)">

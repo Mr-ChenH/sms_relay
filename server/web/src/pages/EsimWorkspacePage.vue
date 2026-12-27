@@ -2,7 +2,6 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import AppIcon from '../components/AppIcon.vue'
-import PaginationBar from '../components/PaginationBar.vue'
 import { useToast } from '../composables/useToast'
 import type {
   CreateEsimTaskRequest,
@@ -16,7 +15,7 @@ import type {
   LogEntry,
   Page
 } from '../types'
-import { copyText, formatLogTime, formatTime, profileDisplayPhone, shortDeviceName, statusClass, trustedDetectedPhone } from '../utils/ui'
+import { activeSimCarrierLabel, activeSimPhone, copyText, formatLogTime, profileDisplayPhone, shortDeviceName, statusClass, trustedDetectedPhone } from '../utils/ui'
 
 const props = defineProps<{
   devices: Device[]
@@ -61,10 +60,13 @@ const editingCardId = ref('')
 const copiedKey = ref('')
 const cardDrafts = reactive<Record<string, { country: string; phoneNumber: string; smsc: string }>>({})
 
-const esimCommandPage = ref(1)
-const esimCommandPageSize = ref(10)
-
 const selectedEsimDevice = computed(() => props.devices.find((device) => device.id === selectedDeviceId.value) ?? null)
+const isPhysicalSimSlot = computed(() => {
+  const dev = selectedEsimDevice.value
+  if (!dev || selectedDeviceProfiles.value.length > 0) return false
+  if (dev.capabilities?.esimState === 'unsupported') return true
+  return Boolean(dev.iccid || dev.operator || dev.phoneNumber) && !dev.eid
+})
 
 const selectedDeviceProfiles = computed(() =>
   props.profiles
@@ -216,19 +218,8 @@ const selectedEsimCommands = computed(() =>
       return Number(b.id.split('-').pop() || 0) - Number(a.id.split('-').pop() || 0)
     })
 )
-const esimCommandTotalPages = computed(() => Math.max(1, Math.ceil(selectedEsimCommands.value.length / esimCommandPageSize.value)))
-const pagedEsimCommands = computed(() => {
-  const pageNumber = Math.min(esimCommandPage.value, esimCommandTotalPages.value)
-  const start = (pageNumber - 1) * esimCommandPageSize.value
-  return selectedEsimCommands.value.slice(start, start + esimCommandPageSize.value)
-})
-
-watch([selectedDeviceId, esimCommandPageSize], () => {
-  esimCommandPage.value = 1
+watch(selectedDeviceId, () => {
   editingCardId.value = ''
-})
-watch(esimCommandTotalPages, (totalPages) => {
-  if (esimCommandPage.value > totalPages) esimCommandPage.value = totalPages
 })
 
 function formatEsimMemory(bytes: number) {
@@ -576,11 +567,22 @@ async function createEsimTask() {
         </button>
       </div>
       <div class="toolbar">
-        <button class="btn small" type="button" :disabled="!selectedEsimDevice" @click="showEsimChipDetails = !showEsimChipDetails">
+        <div class="view-mode-pills" role="group" aria-label="卡池视图模式">
+          <button class="pill-btn active" type="button">卡片视图</button>
+          <button class="pill-btn" type="button" @click="emit('navigate', 'esim-profiles')">台账表格</button>
+        </div>
+        <button
+          v-if="!isPhysicalSimSlot"
+          class="btn small"
+          type="button"
+          :disabled="!selectedEsimDevice"
+          @click="showEsimChipDetails = !showEsimChipDetails"
+        >
           <AppIcon name="sim" :size="14" />
           <span>{{ showEsimChipDetails ? '收起芯片信息' : '芯片信息' }}</span>
         </button>
         <button
+          v-if="!isPhysicalSimSlot"
           class="btn small"
           type="button"
           :disabled="!selectedEsimDevice || selectedEsimDevice.status !== 'online' || profileRefreshBusy"
@@ -590,6 +592,7 @@ async function createEsimTask() {
           <span>{{ profileRefreshBusy ? '同步中...' : '从芯片同步' }}</span>
         </button>
         <button
+          v-if="!isPhysicalSimSlot"
           class="btn small primary"
           type="button"
           :disabled="!selectedEsimDevice || !esimCapabilities.profileDownload || selectedEsimDevice.status !== 'online'"
@@ -848,6 +851,92 @@ async function createEsimTask() {
         <button class="btn small" type="button" @click="profileStateFilter = 'all'; profileSearch = ''">清除筛选</button>
       </div>
 
+      <div v-else-if="isPhysicalSimSlot && selectedEsimDevice" class="physical-sim-card-wrap">
+        <article class="esim-sim-card is-enabled">
+          <div class="sim-card-top">
+            <div class="sim-card-brand">
+              <span class="sim-chip-badge is-enabled">
+                <AppIcon name="sim" :size="16" />
+              </span>
+              <div class="sim-card-titles">
+                <b>{{ activeSimCarrierLabel(selectedEsimDevice, profiles) || '实体 SIM 卡' }}</b>
+                <small>物理 SIM 插槽（非 SGP.22 eUICC 芯片）</small>
+              </div>
+            </div>
+            <div class="sim-card-pills">
+              <span class="slot-tag">实体 SIM</span>
+              <span :class="['status', selectedEsimDevice.status === 'online' ? 'ok' : 'gray']">
+                {{ selectedEsimDevice.status === 'online' ? '● 在线驻网' : '离线' }}
+              </span>
+            </div>
+          </div>
+
+          <div class="sim-card-phone-hero">
+            <b :class="['mono', { 'is-unset': !activeSimPhone(selectedEsimDevice, profiles) }]">
+              {{ activeSimPhone(selectedEsimDevice, profiles) || '未读取到本机号码' }}
+            </b>
+            <button
+              v-if="activeSimPhone(selectedEsimDevice, profiles)"
+              class="btn small"
+              type="button"
+              @click="copyField(activeSimPhone(selectedEsimDevice, profiles), `phys-num-${selectedEsimDevice.id}`, '已复制本机号码')"
+            >
+              <AppIcon :name="copiedKey === `phys-num-${selectedEsimDevice.id}` ? 'check' : 'copy'" :size="12" />
+              <span>{{ copiedKey === `phys-num-${selectedEsimDevice.id}` ? '已复制' : '复制号码' }}</span>
+            </button>
+          </div>
+
+          <div class="sim-card-specs">
+            <div class="sim-spec-cell">
+              <span>短信中心 SMSC</span>
+              <b class="mono">{{ selectedEsimDevice.smsc || '自动按运营商/IMSI 匹配' }}</b>
+            </div>
+            <div class="sim-spec-cell">
+              <span>ICCID</span>
+              <div class="sim-spec-val-row">
+                <b class="mono sim-iccid-text">{{ selectedEsimDevice.iccid || '-' }}</b>
+                <button
+                  v-if="selectedEsimDevice.iccid"
+                  class="sim-copy-btn"
+                  type="button"
+                  title="复制 ICCID"
+                  @click="copyField(selectedEsimDevice.iccid, `phys-iccid-${selectedEsimDevice.id}`, '已复制 ICCID')"
+                >
+                  <AppIcon :name="copiedKey === `phys-iccid-${selectedEsimDevice.id}` ? 'check' : 'copy'" :size="12" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="sim-card-foot">
+            <div class="sim-card-links">
+              <button class="icon-inline-btn" type="button" @click="emit('openCompose', selectedEsimDevice.id)">
+                <AppIcon name="send" :size="12" />
+                <span>发短信</span>
+              </button>
+              <span>·</span>
+              <button class="icon-inline-btn" type="button" @click="emit('navigate', 'esim-subscriptions', selectedEsimDevice.id)">
+                <AppIcon name="calendar" :size="12" />
+                <span>保活月历</span>
+              </button>
+              <span>·</span>
+              <button class="icon-inline-btn" type="button" @click="emit('openTools', selectedEsimDevice.id)">
+                <AppIcon name="terminal" :size="12" />
+                <span>AT 诊断</span>
+              </button>
+            </div>
+            <button
+              v-if="alternateDeviceWithProfiles"
+              class="btn small"
+              type="button"
+              @click="selectedDeviceId = alternateDeviceWithProfiles.device.id"
+            >
+              查看 eSIM 卡槽 ({{ alternateDeviceWithProfiles.count }})
+            </button>
+          </div>
+        </article>
+      </div>
+
       <div v-else class="empty esim-empty">
         <b>当前所选终端暂无 eSIM Profile 记录</b>
         <template v-if="alternateDeviceWithProfiles">
@@ -893,46 +982,15 @@ async function createEsimTask() {
         </div>
       </details>
 
-      <details v-if="selectedEsimCommands.length > 0" class="card collapsible-card">
-        <summary class="card-head collapsible-summary">
-          <div><b>底层 eSIM APDU 命令流水</b><small>供排查切卡与同步指令响应参考</small></div>
-          <span class="status gray">{{ selectedEsimCommands.length }} 条记录</span>
-        </summary>
-        <div class="esim-command-table hide-tablet">
-          <table>
-            <thead><tr><th>时间</th><th>操作</th><th>状态</th><th>结果</th></tr></thead>
-            <tbody>
-              <tr v-for="command in pagedEsimCommands" :key="command.id">
-                <td class="nowrap">{{ formatTime(command.createdAt) }}</td>
-                <td><b>{{ esimCommandLabel(command.type) }}</b><small class="mono">{{ command.id }}</small></td>
-                <td><span :class="['status', statusClass(command.status)]">{{ esimStatusLabel(command.status) }}</span></td>
-                <td class="esim-command-result">{{ command.result || '等待返回结果' }}</td>
-              </tr>
-            </tbody>
-          </table>
+      <div v-if="selectedEsimCommands.length > 0" class="card esim-audit-link-bar">
+        <div>
+          <b>底层 eSIM APDU 命令流水（{{ selectedEsimCommands.length }} 条）</b>
+          <small>已统一归档至「硬件与运维 · 日志与审计」便于与 AT 诊断及系统日志对照排查</small>
         </div>
-        <div class="ledger-mobile-cards show-tablet">
-          <article v-for="command in pagedEsimCommands" :key="`m-${command.id}`" class="ledger-mobile-card">
-            <div class="feed-row-top">
-              <div>
-                <b>{{ esimCommandLabel(command.type) }}</b>
-                <small class="mono">{{ command.id }}</small>
-              </div>
-              <span :class="['status', statusClass(command.status)]">{{ esimStatusLabel(command.status) }}</span>
-            </div>
-            <small class="muted">{{ formatTime(command.createdAt) }}</small>
-            <div class="sub-mobile-param mono">{{ command.result || '等待返回结果' }}</div>
-          </article>
-        </div>
-        <PaginationBar
-          v-if="selectedEsimCommands.length > esimCommandPageSize"
-          :page="esimCommandPage"
-          :page-size="esimCommandPageSize"
-          :total="selectedEsimCommands.length"
-          @change="esimCommandPage = $event"
-          @page-size-change="esimCommandPageSize = $event"
-        />
-      </details>
+        <button class="btn small" type="button" @click="emit('navigate', 'audit', selectedEsimDevice.id)">
+          前往日志与审计查看 →
+        </button>
+      </div>
     </div>
 
     <!-- Download New eSIM Modal -->

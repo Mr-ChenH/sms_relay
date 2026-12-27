@@ -1183,8 +1183,8 @@ func (m *Manager) Dial(ctx context.Context, req model.DialCallRequest) (model.Ca
 			if session == nil || !session.IsActive() {
 				return model.CallRecord{}, errors.New("目标终端未连接 USB 且未注册 Wi-Fi Calling")
 			}
-			if strings.Contains(strings.ToUpper(session.ModemModel()), "ML307R") {
-				return model.CallRecord{}, errors.New("当前 ML307R 数传模组不支持蜂窝基站语音；请先在右侧连接「Wi-Fi Calling」后再发起语音通话")
+			if session.CurrentDriver().CellularVoiceState(session.ModemModel()) == model.CapabilityUnsupported {
+				return model.CallRecord{}, fmt.Errorf("当前 %s 数传模组不支持蜂窝基站语音；请先在右侧连接「Wi-Fi Calling」后再发起语音通话", session.ModemModel())
 			}
 			channel = "cellular"
 		}

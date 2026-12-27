@@ -3,9 +3,8 @@ import { computed, ref, watch } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
 import PaginationBar from '../components/PaginationBar.vue'
 import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
-import { confirmDialog } from '../composables/useConfirm'
 import { useToast } from '../composables/useToast'
-import type { Device, DeviceCommand } from '../types'
+import type { Device, DeviceCommand, USSDResponse } from '../types'
 import { copyText, formatDeviceSlotLabel, formatFullTime, formatShortSecTime, shortSlotTitle, statusClass } from '../utils/ui'
 
 const props = defineProps<{
@@ -13,6 +12,9 @@ const props = defineProps<{
   commands: DeviceCommand[]
   result: string
   lastDispatchedCommandId?: string
+  ussdBusy?: boolean
+  ussdResponse?: USSDResponse | null
+  initialUssdCode?: string
 }>()
 
 const deviceId = defineModel<string>('deviceId', { required: true })
@@ -21,15 +23,42 @@ const activeCommandId = defineModel<string>('activeCommandId', { required: true 
 
 const emit = defineEmits<{
   runCommand: [type: string, payload?: Record<string, unknown>, targetDeviceId?: string]
+  sendUssd: [code: string, reply: boolean, cancel: boolean]
   refresh: []
   inspectLogs: [command: DeviceCommand]
   inspectAudit: [command: DeviceCommand]
+  openDevices: []
 }>()
 
 const { toastSuccess } = useToast()
 
 const pingHost = ref('8.8.8.8')
+const ussdInput = ref(props.initialUssdCode || '*100#')
 const allowOfflineQueue = ref(false)
+
+watch(
+  () => props.initialUssdCode,
+  (code) => {
+    if (code && code.trim()) {
+      ussdInput.value = code.trim()
+    }
+  }
+)
+
+function triggerQuickUssd(code: string) {
+  ussdInput.value = code
+  emit('sendUssd', code, false, false)
+}
+
+function submitUssd() {
+  const text = ussdInput.value.trim()
+  if (!text) return
+  const isReply = Boolean(props.ussdResponse?.waitingReply && !text.startsWith('*') && !text.startsWith('#'))
+  emit('sendUssd', text, isReply, false)
+  if (isReply) {
+    ussdInput.value = ''
+  }
+}
 const commandFilter = ref('all')
 const commandFilterOptions: UiSelectOption[] = [
   { value: 'all', label: '全部状态' },
@@ -57,21 +86,6 @@ const canDispatch = computed(() => Boolean(selectedDevice.value && (!offline.val
 const currentSlotLabel = computed(() => formatDeviceSlotLabel(selectedDevice.value, undefined, deviceId.value))
 const currentShortSlot = computed(() => shortSlotTitle(selectedDevice.value, undefined, deviceId.value))
 
-const isDirectUSB = computed(() => {
-  const dev = selectedDevice.value
-  if (!dev) return false
-  if (dev.capabilities?.transport) return dev.capabilities.transport === 'direct_usb'
-  return dev.firmwareVersion === 'direct-usb-at' || (dev.hardwareModel || '').includes('USB直连')
-})
-const supportsHardwarePower = computed(() =>
-  selectedDevice.value?.capabilities ? selectedDevice.value.capabilities.hardwarePower : !isDirectUSB.value
-)
-const supportsHardwareReset = computed(() =>
-  selectedDevice.value?.capabilities ? selectedDevice.value.capabilities.hardwareReset : !isDirectUSB.value
-)
-const supportsSoftReset = computed(() =>
-  selectedDevice.value?.capabilities ? selectedDevice.value.capabilities.softReset : true
-)
 const supportsDataPing = computed(() =>
   selectedDevice.value?.capabilities
     ? selectedDevice.value.capabilities.dataPing
@@ -249,27 +263,6 @@ function runPing() {
   run('ping', { host })
 }
 
-async function confirmDanger(type: string, actionName: string, effectDetail: string, requireOnlineOrQueue = true) {
-  const target = selectedDevice.value
-  if (!target) return
-  if (requireOnlineOrQueue && !canDispatch.value) return
-
-  const targetOffline = target.status !== 'online'
-  const slotSummary = formatDeviceSlotLabel(target)
-  const shortTitle = shortSlotTitle(target)
-  const timingHint = targetOffline ? '当前离线，将在上线后执行' : '当前在线，确认后立即执行'
-
-  const ok = await confirmDialog({
-    title: `${actionName} ${shortTitle} · ${targetOffline ? '离线队列' : '立即执行'}`,
-    message: `目标终端：${slotSummary}（${timingHint}）。${effectDetail}`,
-    confirmText: targetOffline ? '确认入队执行' : '确认立即执行',
-    danger: type !== 'modem_poweron'
-  })
-  if (ok) {
-    emit('runCommand', type, {}, target.id)
-  }
-}
-
 async function copyCommand(command: DeviceCommand) {
   const dev = deviceById.value.get(command.deviceId)
   const deviceLabel = formatDeviceSlotLabel(dev, command.deviceId, command.deviceId)
@@ -421,93 +414,57 @@ async function copyCommand(command: DeviceCommand) {
           </details>
         </section>
 
-        <!-- Compact Collapsible Hardware Reset & Power Controls -->
-        <details :open="Boolean(selectedDevice?.adminDisabled)" class="card tools-danger-panel collapsible-card">
-          <summary class="card-head compact-head collapsible-summary">
+        <!-- Operator USSD Query Console (moved from crowded Dialer tabs) -->
+        <section class="card tools-panel tools-ussd-card">
+          <div class="card-head compact-head">
             <div style="min-width: 0">
-              <b>复位与电源控制</b>
-              <small class="truncate-line">仅作用于 {{ currentShortSlot }}</small>
+              <b>运营商 USSD 查询</b>
+              <small class="truncate-line">Wi-Fi Calling 已注册时优先走 IMS，否则走蜂窝 AT+CUSD</small>
             </div>
-            <span :class="['status', selectedDevice?.adminDisabled ? 'warn' : 'danger']">
-              {{ selectedDevice?.adminDisabled ? '已关机 · 需上电' : '高风险 ▾' }}
-            </span>
-          </summary>
-          <div class="tools-danger-stack">
-            <div class="tools-danger-item">
-              <div>
-                <b>切换飞行模式</b>
-                <small>CFUN 0/1 重新搜网</small>
-              </div>
+            <span v-if="ussdResponse?.waitingReply" class="status warn">等待回复</span>
+            <span v-else class="status gray">USSD</span>
+          </div>
+
+          <div class="tools-ussd-body">
+            <div class="filter-pills">
+              <button class="pill-btn" type="button" :disabled="ussdBusy || offline" @click="triggerQuickUssd('*100#')">*100# 查余额</button>
+              <button class="pill-btn" type="button" :disabled="ussdBusy || offline" @click="triggerQuickUssd('*#100#')">*#100# 本机号</button>
+              <button class="pill-btn" type="button" :disabled="ussdBusy || offline" @click="triggerQuickUssd('*185#')">*185# DITO</button>
+              <button class="pill-btn" type="button" :disabled="ussdBusy || offline" @click="triggerQuickUssd('*111#')">*111# 服务菜单</button>
+              <button class="pill-btn" type="button" :disabled="ussdBusy || offline" @click="triggerQuickUssd('#123#')">#123# 账单</button>
+            </div>
+
+            <form class="ussd-input-row" @submit.prevent="submitUssd">
+              <input
+                v-model="ussdInput"
+                class="field mono"
+                :placeholder="ussdResponse?.waitingReply ? '输入菜单序号回复（例如 1）...' : '输入 USSD 代码，如 *100#'"
+              />
+              <button class="btn primary small" type="submit" :disabled="ussdBusy || !ussdInput.trim() || offline">
+                {{ ussdBusy ? '查询中...' : ussdResponse?.waitingReply ? '发送回复' : '发送' }}
+              </button>
               <button
+                v-if="ussdResponse?.waitingReply"
                 class="btn small"
                 type="button"
-                :disabled="!canDispatch"
-                @click="confirmDanger('modem_airplane_toggle', '切换飞行模式', '正在进行的蜂窝连接将短暂中断并重新搜网。')"
+                :disabled="ussdBusy"
+                @click="emit('sendUssd', '', false, true)"
               >
-                切换
+                结束
               </button>
-            </div>
-            <div v-if="supportsHardwareReset" class="tools-danger-item">
-              <div>
-                <b>模组硬重启</b>
-                <small>拉低 EN 引脚断电重启</small>
-              </div>
-              <button
-                class="btn small ghost-danger"
-                type="button"
-                :disabled="!canDispatch"
-                @click="confirmDanger('modem_hardreset', '硬重启', '确认拉低 EN 引脚断电重启该模组吗？')"
-              >
-                硬重启模组
-              </button>
-            </div>
-            <div v-else-if="supportsSoftReset" class="tools-danger-item">
-              <div>
-                <b>模组 AT 软重启</b>
-                <small>USB 直连无 EN 引脚，通过 AT 指令软重启（USB 将短暂断开重连）</small>
-              </div>
-              <button
-                class="btn small ghost-danger"
-                type="button"
-                :disabled="!canDispatch"
-                @click="confirmDanger('modem_hardreset', '软重启', '确认向该 USB 直连模组发送 AT 软重启指令吗？模组将短暂断开并自动重新枚举。')"
-              >
-                软重启模组
-              </button>
-            </div>
-            <div v-if="supportsHardwarePower" class="tools-danger-item">
-              <div>
-                <b>槽位独立电源</b>
-                <small>{{ selectedDevice?.adminDisabled ? '当前处于手动断电态' : '手动关断后不会自动拉起' }}</small>
-              </div>
-              <button
-                v-if="!selectedDevice?.adminDisabled && !offline"
-                class="btn small ghost-danger"
-                type="button"
-                :disabled="!selectedDevice"
-                @click="confirmDanger('modem_poweroff', '关机断电', '关闭后该槽位不会自动恢复，可随时点击「上电开机」唤醒。', false)"
-              >
-                关机断电
-              </button>
-              <button
-                v-else
-                class="btn small primary"
-                type="button"
-                :disabled="!selectedDevice"
-                @click="confirmDanger('modem_poweron', '上电开机', '将重新拉高该槽位 EN 引脚并恢复模组供电。', false)"
-              >
-                上电开机
-              </button>
-            </div>
-            <div v-else class="tools-danger-item">
-              <div>
-                <b>电源控制</b>
-                <small>USB 原生直连由宿主机供电，无硬件 EN 断电控制脚</small>
-              </div>
-              <span class="status gray">USB 常电</span>
-            </div>
+            </form>
+
+            <pre class="ussd-output mono tools-ussd-output">{{ ussdResponse ? `[${ussdResponse.channel.toUpperCase()}] ${ussdResponse.text}` : '选择上方快捷指令或输入 *代码# 实时查询运营商余额、本机号或套餐菜单。' }}</pre>
           </div>
-        </details>
+        </section>
+
+        <div class="card esim-audit-link-bar">
+          <div>
+            <b>电源与硬件复位控制</b>
+            <small>重搜网、软/硬重启与独立槽位上/断电已收归「终端与桥接」统一管理</small>
+          </div>
+          <button class="btn small" type="button" @click="emit('openDevices')">前往终端卡片 →</button>
+        </div>
       </div>
 
       <!-- Right Column: Command Result + Slim Command History -->
