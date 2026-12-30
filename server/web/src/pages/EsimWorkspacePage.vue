@@ -13,13 +13,29 @@ import type {
   EsimSubscription,
   EsimTask,
   LogEntry,
-  Page
+  Page,
+  VoWiFiConfig,
+  VoWiFiStateSnapshot
 } from '../types'
-import { activeSimCarrierLabel, activeSimPhone, copyText, formatLogTime, profileDisplayPhone, shortDeviceName, statusClass, trustedDetectedPhone } from '../utils/ui'
+import {
+  activeSimCarrierLabel,
+  activeSimPhone,
+  copyText,
+  formatLogTime,
+  normalizeIccidKey,
+  profileDisplayPhone,
+  shortDeviceName,
+  statusClass,
+  trustedDetectedPhone
+} from '../utils/ui'
 
 const props = defineProps<{
   devices: Device[]
   profiles: EsimProfile[]
+  vowifiStates?: VoWiFiStateSnapshot[]
+  vowifiConfigs?: VoWiFiConfig[]
+  vowifiBusy?: boolean
+  vowifiBusyMap?: Record<string, boolean>
   subscriptions: EsimSubscription[]
   logs: LogEntry[]
   esimCapabilities: EsimCapabilities
@@ -33,7 +49,11 @@ const commands = defineModel<DeviceCommand[]>('commands', { required: true })
 
 const emit = defineEmits<{
   navigate: [page: Page, deviceId?: string]
-  openCompose: [deviceId?: string]
+  openCompose: [deviceId?: string, phone?: string, iccid?: string]
+  openDialer: [deviceId: string, iccid: string, settingsMode?: boolean]
+  connectVoWiFi: [deviceId: string, iccid: string]
+  disconnectVoWiFi: [deviceId: string, iccid: string]
+  toggleAnchor: [profile: EsimProfile]
   openTools: [deviceId: string]
   editProfileMeta: [profile: EsimProfile]
   saveProfileMeta: [profile: EsimProfile, country: string, phoneNumber: string, smsc: string]
@@ -54,7 +74,7 @@ const esimQrInput = ref<HTMLInputElement | null>(null)
 const esimTaskForm = ref({ activationCode: '', confirmationCode: '' })
 const confirmationCodeRequired = ref(false)
 
-const profileStateFilter = ref<'all' | 'enabled' | 'standby'>('all')
+const profileStateFilter = ref<'all' | 'enabled' | 'vowifi' | 'standby'>('all')
 const profileSearch = ref('')
 const editingCardId = ref('')
 const copiedKey = ref('')
@@ -68,28 +88,137 @@ const isPhysicalSimSlot = computed(() => {
   return Boolean(dev.iccid || dev.operator || dev.phoneNumber) && !dev.eid
 })
 
+function profileVoWiFiState(profile: EsimProfile): VoWiFiStateSnapshot | null {
+  const norm = normalizeIccidKey(profile.iccid)
+  if (!norm || !props.vowifiStates?.length) return null
+  return props.vowifiStates.find((s) => s.deviceId === profile.deviceId && normalizeIccidKey(s.iccid) === norm) ?? null
+}
+
+function profileVoWiFiConfig(profile: EsimProfile): VoWiFiConfig | null {
+  const norm = normalizeIccidKey(profile.iccid)
+  if (!norm || !props.vowifiConfigs?.length) return null
+  return props.vowifiConfigs.find((c) => c.deviceId === profile.deviceId && normalizeIccidKey(c.iccid) === norm) ?? null
+}
+
+function profileVoWiFiBadgeLabel(profile: EsimProfile): string {
+  const st = profileVoWiFiState(profile)
+  if (!st) return ''
+  if (st.active) {
+    return profile.state === 'enabled' ? '● VoWiFi 已连接' : '● VoWiFi 常驻在线'
+  }
+  if (st.switchLimited || st.status === 'switch_limited') return 'VoWiFi 护卡熔断'
+  if (st.authQueued) return 'VoWiFi 排队借卡中'
+  if (st.status === 'authenticating') return 'VoWiFi 借卡鉴权中'
+  if (st.status === 'connecting' || st.status === 'reconnecting') return 'VoWiFi 握手中'
+  if (st.status === 'action_required') return 'VoWiFi 需登记地址'
+  if (st.status === 'failed' && st.enabled) return 'VoWiFi 连接失败'
+  return ''
+}
+
+function isProfileVoWiFiBusy(profile: EsimProfile): boolean {
+  if (props.vowifiBusy) return true
+  if (!props.vowifiBusyMap) return false
+  const key = `${profile.deviceId}::${normalizeIccidKey(profile.iccid) || '__slot__'}`
+  return Boolean(props.vowifiBusyMap[key])
+}
+
+function isProfileVoWiFiHandshaking(profile: EsimProfile): boolean {
+  const st = profileVoWiFiState(profile)
+  return Boolean(st?.authQueued || ['authenticating', 'connecting', 'reconnecting'].includes(st?.status || ''))
+}
+
+function isProfileVoWiFiEnabledInactive(profile: EsimProfile): boolean {
+  const st = profileVoWiFiState(profile)
+  if (st?.active || isProfileVoWiFiHandshaking(profile)) return false
+  return Boolean(
+    st?.enabled ||
+      profileVoWiFiConfig(profile)?.enabled ||
+      ['action_required', 'switch_limited'].includes(st?.status || '')
+  )
+}
+
+const slotBorrowingState = computed<VoWiFiStateSnapshot | null>(() => {
+  if (!selectedDeviceId.value || !props.vowifiStates?.length) return null
+  return (
+    props.vowifiStates.find(
+      (s) => s.deviceId === selectedDeviceId.value && (s.authQueued || s.status === 'authenticating')
+    ) ?? null
+  )
+})
+
+const isSlotBorrowingCard = computed(() => Boolean(slotBorrowingState.value))
+
+const selectedDeviceProfilesRaw = computed(() =>
+  props.profiles.filter((profile) => profile.deviceId === selectedDeviceId.value && profile.available !== false)
+)
+
+const slotHasExplicitAnchor = computed(() => selectedDeviceProfilesRaw.value.some((p) => Boolean(p.cellularAnchor)))
+
+function isTemporarilyBorrowedProfile(profile: EsimProfile): boolean {
+  if (profile.state !== 'enabled' || profile.cellularAnchor || !slotHasExplicitAnchor.value) return false
+  const st = profileVoWiFiState(profile)
+  return Boolean(st && (st.status === 'authenticating' || st.status === 'connecting'))
+}
+
+function profileEffectiveCellularRank(profile: EsimProfile): number {
+  if (isSlotBorrowingCard.value && slotHasExplicitAnchor.value) {
+    if (profile.cellularAnchor) return 0
+    if (profile.state === 'enabled' && !isTemporarilyBorrowedProfile(profile)) return 1
+    return 2
+  }
+  return profile.state === 'enabled' ? 0 : 1
+}
+
 const selectedDeviceProfiles = computed(() =>
-  props.profiles
-    .filter((profile) => profile.deviceId === selectedDeviceId.value && profile.available !== false)
-    .sort((a, b) => {
-      const aEnabled = a.state === 'enabled' ? 0 : 1
-      const bEnabled = b.state === 'enabled' ? 0 : 1
-      if (aEnabled !== bEnabled) return aEnabled - bEnabled
-      const aHasMeta = a.country || a.phoneNumber ? 0 : 1
-      const bHasMeta = b.country || b.phoneNumber ? 0 : 1
-      if (aHasMeta !== bHasMeta) return aHasMeta - bHasMeta
-      return primaryProfileTitle(a).localeCompare(primaryProfileTitle(b), 'zh-CN')
-    })
+  [...selectedDeviceProfilesRaw.value].sort((a, b) => {
+    const aRank = profileEffectiveCellularRank(a)
+    const bRank = profileEffectiveCellularRank(b)
+    if (aRank !== bRank) return aRank - bRank
+    const aAnchor = a.cellularAnchor ? 0 : 1
+    const bAnchor = b.cellularAnchor ? 0 : 1
+    if (aAnchor !== bAnchor) return aAnchor - bAnchor
+    const aVw = profileVoWiFiState(a)?.active ? 0 : 1
+    const bVw = profileVoWiFiState(b)?.active ? 0 : 1
+    if (aVw !== bVw) return aVw - bVw
+    const aHasMeta = a.country || a.phoneNumber ? 0 : 1
+    const bHasMeta = b.country || b.phoneNumber ? 0 : 1
+    if (aHasMeta !== bHasMeta) return aHasMeta - bHasMeta
+    return primaryProfileTitle(a).localeCompare(primaryProfileTitle(b), 'zh-CN')
+  })
 )
 
 const enabledProfileCount = computed(() => selectedDeviceProfiles.value.filter((p) => p.state === 'enabled').length)
+const vowifiOnlineProfileCount = computed(
+  () => selectedDeviceProfiles.value.filter((p) => Boolean(profileVoWiFiState(p)?.active)).length
+)
+const vowifiFilterMatchCount = computed(
+  () =>
+    selectedDeviceProfiles.value.filter(
+      (p) =>
+        Boolean(profileVoWiFiState(p)?.active) ||
+        isProfileVoWiFiHandshaking(p) ||
+        isProfileVoWiFiEnabledInactive(p)
+    ).length
+)
 const standbyProfileCount = computed(() => selectedDeviceProfiles.value.filter((p) => p.state !== 'enabled').length)
 
 const visibleProfiles = computed(() => {
   const kw = profileSearch.value.trim().toLowerCase()
   return selectedDeviceProfiles.value.filter((profile) => {
-    if (profileStateFilter.value === 'enabled' && profile.state !== 'enabled') return false
-    if (profileStateFilter.value === 'standby' && profile.state === 'enabled') return false
+    if (profileStateFilter.value === 'enabled' && profile.state !== 'enabled' && !(isSlotBorrowingCard.value && profile.cellularAnchor)) {
+      return false
+    }
+    if (
+      profileStateFilter.value === 'vowifi' &&
+      !profileVoWiFiState(profile)?.active &&
+      !isProfileVoWiFiHandshaking(profile) &&
+      !isProfileVoWiFiEnabledInactive(profile)
+    ) {
+      return false
+    }
+    if (profileStateFilter.value === 'standby' && profile.state === 'enabled' && !isTemporarilyBorrowedProfile(profile)) {
+      return false
+    }
     if (!kw) return true
     const haystack = [
       profile.nickname,
@@ -294,11 +423,13 @@ function esimTaskHistory(task: EsimOperationTask) {
 }
 
 function profileHasActiveCommand(profile: EsimProfile) {
+  const targetNorm = normalizeIccidKey(profile.iccid)
   return commands.value.some(
     (command) =>
       command.deviceId === profile.deviceId &&
       ['pending', 'claimed'].includes(command.status) &&
-      command.payload?.iccid === profile.iccid
+      targetNorm !== '' &&
+      normalizeIccidKey(String(command.payload?.iccid || '')) === targetNorm
   )
 }
 
@@ -327,7 +458,11 @@ function effectiveSmscDisplay(profile: EsimProfile): { text: string; isCustomOrR
   if (profile.smsc) {
     return { text: `${profile.smsc} (自定义)`, isCustomOrRead: true }
   }
-  if (selectedEsimDevice.value?.iccid && selectedEsimDevice.value.iccid === profile.iccid && selectedEsimDevice.value.smsc) {
+  if (
+    selectedEsimDevice.value?.iccid &&
+    normalizeIccidKey(selectedEsimDevice.value.iccid) === normalizeIccidKey(profile.iccid) &&
+    selectedEsimDevice.value.smsc
+  ) {
     return { text: `${selectedEsimDevice.value.smsc} (当前生效)`, isCustomOrRead: true }
   }
   const byProvider = inferProviderSmsc(profile)
@@ -585,7 +720,8 @@ async function createEsimTask() {
           v-if="!isPhysicalSimSlot"
           class="btn small"
           type="button"
-          :disabled="!selectedEsimDevice || selectedEsimDevice.status !== 'online' || profileRefreshBusy"
+          :disabled="!selectedEsimDevice || selectedEsimDevice.status !== 'online' || profileRefreshBusy || isSlotBorrowingCard"
+          :title="isSlotBorrowingCard ? '正在临时借卡完成 VoWiFi 鉴权，请稍候...' : undefined"
           @click="refreshTerminalProfiles"
         >
           <AppIcon name="refresh" :size="13" :class="{ 'is-spinning': profileRefreshBusy }" />
@@ -595,8 +731,8 @@ async function createEsimTask() {
           v-if="!isPhysicalSimSlot"
           class="btn small primary"
           type="button"
-          :disabled="!selectedEsimDevice || !esimCapabilities.profileDownload || selectedEsimDevice.status !== 'online'"
-          :title="!esimCapabilities.profileDownload ? esimCapabilities.reason : (selectedEsimDevice?.status !== 'online' ? '需模组在线才可下载新 eSIM' : '下载安装新 eSIM')"
+          :disabled="!selectedEsimDevice || !esimCapabilities.profileDownload || selectedEsimDevice.status !== 'online' || isSlotBorrowingCard"
+          :title="!esimCapabilities.profileDownload ? esimCapabilities.reason : (isSlotBorrowingCard ? '正在临时借卡完成 VoWiFi 鉴权，归位后可下载新 eSIM' : (selectedEsimDevice?.status !== 'online' ? '需模组在线才可下载新 eSIM' : '下载安装新 eSIM'))"
           @click="showEsimTaskDialog = true"
         >
           <AppIcon name="plus" :size="14" />
@@ -641,13 +777,39 @@ async function createEsimTask() {
       </div>
     </section>
 
+    <!-- Live VoWiFi Time-Shared Card Borrowing Banner -->
+    <section v-if="selectedEsimDevice && slotBorrowingState" class="card esim-live-task-banner top-gap">
+      <div class="card-head">
+        <div class="toolbar">
+          <span class="tools-pulse"></span>
+          <b>
+            正在分时借用 eUICC 芯片进行 VoWiFi 双向鉴权（{{ slotBorrowingState.profileName || slotBorrowingState.iccid }}）
+          </b>
+        </div>
+        <div class="toolbar">
+          <small class="muted">鉴权注册完成后将自动释放读卡通道并切回蜂窝主卡</small>
+          <button
+            v-if="slotBorrowingState.iccid"
+            class="btn small"
+            type="button"
+            @click="emit('disconnectVoWiFi', selectedEsimDevice.id, slotBorrowingState.iccid)"
+          >
+            取消借卡
+          </button>
+        </div>
+      </div>
+    </section>
+
     <!-- Full-Width Responsive SIM Card Grid (Zero Blank Void!) -->
     <section v-if="selectedEsimDevice" class="card esim-profiles-panel top-gap">
       <div class="card-head esim-grid-head">
         <div class="toolbar">
           <b>卡内 Profile 列表（{{ selectedDeviceProfiles.length }}）</b>
           <span v-if="activeEsimProfile" class="status ok">
-            ● 驻网：{{ primaryProfileTitle(activeEsimProfile) }}
+            ● 蜂窝驻网：{{ primaryProfileTitle(activeEsimProfile) }}
+          </span>
+          <span v-if="vowifiOnlineProfileCount > 0" class="status info">
+            ● VoWiFi 常驻在线：{{ vowifiOnlineProfileCount }} 号
           </span>
           <span v-if="selectedEsimDevice.status !== 'online'" class="status gray">离线快照</span>
         </div>
@@ -658,10 +820,18 @@ async function createEsimTask() {
               全部 ({{ selectedDeviceProfiles.length }})
             </button>
             <button :class="['pill-btn', { active: profileStateFilter === 'enabled' }]" type="button" @click="profileStateFilter = 'enabled'">
-              启用中 ({{ enabledProfileCount }})
+              蜂窝启用 ({{ enabledProfileCount }})
+            </button>
+            <button
+              v-if="vowifiFilterMatchCount > 0 || profileStateFilter === 'vowifi'"
+              :class="['pill-btn', { active: profileStateFilter === 'vowifi' }]"
+              type="button"
+              @click="profileStateFilter = 'vowifi'"
+            >
+              VoWiFi 线路 ({{ vowifiFilterMatchCount }})
             </button>
             <button :class="['pill-btn', { active: profileStateFilter === 'standby' }]" type="button" @click="profileStateFilter = 'standby'">
-              待机 ({{ standbyProfileCount }})
+              芯片待机 ({{ standbyProfileCount }})
             </button>
           </div>
 
@@ -696,8 +866,34 @@ async function createEsimTask() {
 
             <div class="sim-card-pills">
               <span v-if="profile.country" class="slot-tag">{{ profile.country }}</span>
-              <span :class="['status', statusClass(profile.state)]">
-                {{ profile.state === 'enabled' ? '● 当前启用' : '待机' }}
+              <span
+                v-if="profile.cellularAnchor"
+                class="status info"
+                title="蜂窝归位主卡：其他号码临时借卡完成 VoWiFi 鉴权后将自动切回此卡驻留 4G 基站"
+              >
+                ★ 蜂窝主卡
+              </span>
+              <span
+                v-if="profileVoWiFiBadgeLabel(profile)"
+                :class="['status', statusClass(profileVoWiFiState(profile)?.status || 'idle')]"
+                :title="
+                  profileVoWiFiState(profile)?.active
+                    ? `内网 IP: ${profileVoWiFiState(profile)?.innerIp || 'IPSec'}（已释放读卡占用，可免切卡收发短信与接打电话）`
+                    : profileVoWiFiState(profile)?.lastError || 'Wi-Fi Calling 状态'
+                "
+              >
+                {{ profileVoWiFiBadgeLabel(profile) }}
+              </span>
+              <span
+                :class="['status', isTemporarilyBorrowedProfile(profile) ? 'warn' : statusClass(profile.state)]"
+              >
+                {{
+                  isTemporarilyBorrowedProfile(profile)
+                    ? '● 临时借卡中'
+                    : profile.state === 'enabled'
+                      ? '● 蜂窝启用'
+                      : '芯片待机'
+                }}
               </span>
             </div>
           </div>
@@ -803,22 +999,111 @@ async function createEsimTask() {
                 <AppIcon name="calendar" :size="12" />
                 <span>{{ profileSubscription(profile) ? '改保号' : '配保号' }}</span>
               </button>
-              <template v-if="profile.state === 'enabled'">
+              <span>·</span>
+              <button
+                class="icon-inline-btn"
+                type="button"
+                :title="
+                  profile.cellularAnchor
+                    ? '取消蜂窝归位主卡锁定'
+                    : '设为蜂窝归位主卡：其他号码借卡完成 VoWiFi 鉴权后自动切回此卡驻留基站'
+                "
+                @click="emit('toggleAnchor', profile)"
+              >
+                <span>{{ profile.cellularAnchor ? '★ 取消主卡' : '☆ 设为主卡' }}</span>
+              </button>
+              <span>·</span>
+              <button
+                class="icon-inline-btn"
+                type="button"
+                title="配置此号码的独立代理与 VoWiFi 常驻参数"
+                @click="emit('openDialer', selectedEsimDevice.id, profile.iccid, true)"
+              >
+                <AppIcon name="wifi" :size="12" />
+                <span>{{ profileVoWiFiConfig(profile)?.proxyUrl ? 'VoWiFi(代理)' : 'VoWiFi设置' }}</span>
+              </button>
+              <template v-if="profile.state === 'enabled' || profileVoWiFiState(profile)?.active">
                 <span>·</span>
-                <button class="icon-inline-btn" type="button" @click="emit('openCompose', selectedEsimDevice.id)">
+                <button
+                  class="icon-inline-btn"
+                  type="button"
+                  title="使用此号码直接发送短信"
+                  @click="emit('openCompose', selectedEsimDevice.id, undefined, profile.iccid)"
+                >
                   <AppIcon name="send" :size="12" />
                   <span>发信</span>
+                </button>
+              </template>
+              <template v-if="profileVoWiFiState(profile)?.active">
+                <span>·</span>
+                <button
+                  class="icon-inline-btn"
+                  type="button"
+                  title="使用此号码的 Wi-Fi Calling 拨打电话"
+                  @click="emit('openDialer', selectedEsimDevice.id, profile.iccid, false)"
+                >
+                  <AppIcon name="phone" :size="12" />
+                  <span>拨号</span>
                 </button>
               </template>
             </div>
 
             <div class="sim-card-btns">
               <button
+                v-if="profileVoWiFiState(profile)?.active"
+                class="btn small"
+                type="button"
+                :disabled="isProfileVoWiFiBusy(profile)"
+                title="断开此号码的后台 Wi-Fi Calling 常驻隧道"
+                @click="emit('disconnectVoWiFi', selectedEsimDevice.id, profile.iccid)"
+              >
+                断开 VoWiFi
+              </button>
+              <button
+                v-else-if="isProfileVoWiFiHandshaking(profile)"
+                class="btn small"
+                type="button"
+                :disabled="isProfileVoWiFiBusy(profile)"
+                title="取消排队或中断当前 VoWiFi 借卡握手，停止自动重连"
+                @click="emit('disconnectVoWiFi', selectedEsimDevice.id, profile.iccid)"
+              >
+                取消连接
+              </button>
+              <template v-else-if="selectedEsimDevice?.capabilities?.vowifi !== false">
+                <button
+                  class="btn small"
+                  type="button"
+                  :disabled="isProfileVoWiFiBusy(profile) || selectedEsimDevice?.status !== 'online'"
+                  :title="
+                    selectedEsimDevice?.status !== 'online'
+                      ? '需模组在线以借用 eSIM 完成 AKA 鉴权'
+                      : profile.state === 'enabled'
+                        ? '连接此号码的 Wi-Fi Calling 并保持常驻在线'
+                        : '自动临时借卡完成 2 次鉴权后后台常驻在线（不影响其他已在线 VoWiFi 号码）'
+                  "
+                  @click="emit('connectVoWiFi', selectedEsimDevice.id, profile.iccid)"
+                >
+                  <AppIcon name="wifi" :size="13" />
+                  <span>{{ isProfileVoWiFiEnabledInactive(profile) ? '重试 VoWiFi' : '常驻 VoWiFi' }}</span>
+                </button>
+                <button
+                  v-if="isProfileVoWiFiEnabledInactive(profile)"
+                  class="btn small"
+                  type="button"
+                  :disabled="isProfileVoWiFiBusy(profile)"
+                  title="关闭该号码的 VoWiFi 自动重连配置"
+                  @click="emit('disconnectVoWiFi', selectedEsimDevice.id, profile.iccid)"
+                >
+                  停止重连
+                </button>
+              </template>
+
+              <button
                 v-if="profile.state !== 'enabled'"
                 class="btn small primary"
                 type="button"
-                :disabled="profileCommandBusy[profile.id] || profileHasActiveCommand(profile) || selectedEsimDevice?.status !== 'online'"
-                :title="selectedEsimDevice?.status !== 'online' ? '需模组在线后才可切卡' : '启用该 Profile'"
+                :disabled="profileCommandBusy[profile.id] || profileHasActiveCommand(profile) || isSlotBorrowingCard || selectedEsimDevice?.status !== 'online'"
+                :title="isSlotBorrowingCard ? '正在临时借卡进行 VoWiFi 鉴权，完成后将自动归位' : (selectedEsimDevice?.status !== 'online' ? '需模组在线后才可切卡' : '切换为当前 4G 蜂窝基站驻网 Profile')"
                 @click="emit('profileCommand', profile, 'esim_enable_profile')"
               >
                 {{ profileCommandLabel(profile) }}
@@ -827,16 +1112,17 @@ async function createEsimTask() {
                 v-else
                 class="btn small"
                 type="button"
-                :disabled="profileCommandBusy[profile.id] || profileHasActiveCommand(profile) || selectedEsimDevice?.status !== 'online'"
+                :disabled="profileCommandBusy[profile.id] || profileHasActiveCommand(profile) || isSlotBorrowingCard || selectedEsimDevice?.status !== 'online'"
+                :title="isSlotBorrowingCard ? '正在临时借卡进行 VoWiFi 鉴权，完成后将自动归位' : undefined"
                 @click="emit('profileCommand', profile, 'esim_disable_profile')"
               >
-                停用
+                停用蜂窝
               </button>
               <button
                 class="btn small ghost-danger"
                 type="button"
-                :disabled="profileCommandBusy[profile.id] || profileHasActiveCommand(profile) || selectedEsimDevice?.status !== 'online'"
-                title="从芯片删除该 Profile"
+                :disabled="profileCommandBusy[profile.id] || profileHasActiveCommand(profile) || isSlotBorrowingCard || selectedEsimDevice?.status !== 'online'"
+                :title="isSlotBorrowingCard ? '借卡鉴权进行中，暂不可删除 Profile' : '从芯片删除该 Profile'"
                 @click="emit('profileCommand', profile, 'esim_delete_profile')"
               >
                 <AppIcon name="trash" :size="13" />

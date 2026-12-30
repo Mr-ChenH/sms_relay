@@ -29,7 +29,9 @@ type VoWiFiController interface {
 	States() []model.VoWiFiStateSnapshot
 	UpdateConfig(ctx context.Context, cfg model.VoWiFiConfig) (model.VoWiFiConfig, model.VoWiFiStateSnapshot, error)
 	Connect(ctx context.Context, deviceID string) (model.VoWiFiStateSnapshot, error)
+	ConnectLine(ctx context.Context, deviceID, iccid string) (model.VoWiFiStateSnapshot, error)
 	Disconnect(ctx context.Context, deviceID string) (model.VoWiFiStateSnapshot, error)
+	DisconnectLine(ctx context.Context, deviceID, iccid string) (model.VoWiFiStateSnapshot, error)
 	Calls(deviceID string) []model.CallRecord
 	Dial(ctx context.Context, req model.DialCallRequest) (model.CallRecord, error)
 	Answer(ctx context.Context, callID string) (model.CallRecord, error)

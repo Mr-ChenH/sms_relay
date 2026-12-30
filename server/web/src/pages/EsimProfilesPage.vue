@@ -1,7 +1,14 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import type { Device, EsimProfile, EsimSubscription } from '../types'
-import { activeSimCarrierLabel, formatTime, shortDeviceName, statusClass, trustedDetectedPhone } from '../utils/ui'
+import {
+  activeSimCarrierLabel,
+  formatTime,
+  normalizeIccidKey,
+  shortDeviceName,
+  statusClass,
+  trustedDetectedPhone
+} from '../utils/ui'
 
 const props = defineProps<{
   profiles: EsimProfile[]
@@ -169,7 +176,9 @@ function subscriptionFor(profile: EsimProfile) {
 function effectiveSmscLabel(profile: EsimProfile): string {
   if (profile.smsc) return `${profile.smsc} (自定义)`
   const dev = deviceFor(profile)
-  if (dev?.iccid && dev.iccid === profile.iccid && dev.smsc) return `${dev.smsc} (当前生效)`
+  if (dev?.iccid && normalizeIccidKey(dev.iccid) === normalizeIccidKey(profile.iccid) && dev.smsc) {
+    return `${dev.smsc} (当前生效)`
+  }
   const hint = `${profile.provider || ''} ${profile.profileName || ''} ${profile.nickname || ''}`.toLowerCase()
   if (hint.includes('giffgaff')) return '+447802002606 (字典)'
   if (hint.includes('educom') || hint.includes('drei')) return '+4366000660 (字典)'

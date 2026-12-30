@@ -328,7 +328,7 @@ func (s *Store) bulkInsertCurrentStateTx(ctx context.Context, tx *sql.Tx) error 
 	}
 	for _, item := range s.vowifiConfigs {
 		raw, _ := json.Marshal(item)
-		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO vowifi_configs(device_id, payload) VALUES (?, ?)`, item.DeviceID, string(raw)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO vowifi_configs(device_id, payload) VALUES (?, ?)`, vowifiConfigDBKey(item), string(raw)); err != nil {
 			return err
 		}
 	}
@@ -475,7 +475,7 @@ func (s *Store) dbDeleteDeviceCascadeLocked(devID string) {
 	_, _ = s.db.Exec(`DELETE FROM devices WHERE id = ?`, devID)
 	_, _ = s.db.Exec(`DELETE FROM esim_profiles WHERE device_id = ?`, devID)
 	_, _ = s.db.Exec(`DELETE FROM esim_subscriptions WHERE device_id = ?`, devID)
-	_, _ = s.db.Exec(`DELETE FROM vowifi_configs WHERE device_id = ?`, devID)
+	_, _ = s.db.Exec(`DELETE FROM vowifi_configs WHERE device_id = ? OR device_id LIKE ?`, devID, devID+"::%")
 	_, _ = s.db.Exec(`DELETE FROM device_commands WHERE device_id = ?`, devID)
 	_, _ = s.db.Exec(`DELETE FROM esim_tasks WHERE device_id = ?`, devID)
 	_, _ = s.db.Exec(`DELETE FROM keepalive_runs WHERE device_id = ?`, devID)
@@ -724,6 +724,14 @@ func (s *Store) dbUpsertKeepaliveRunLocked(item model.EsimKeepaliveRun) {
 		item.ID, item.SubscriptionID, item.DeviceID, item.CreatedAt.UnixNano(), string(raw))
 }
 
+func vowifiConfigDBKey(item model.VoWiFiConfig) string {
+	norm := normalizeICCID(item.ICCID)
+	if norm == "" {
+		return item.DeviceID
+	}
+	return item.DeviceID + "::" + norm
+}
+
 func (s *Store) dbUpsertVoWiFiConfigLocked(item model.VoWiFiConfig) {
 	if s.db == nil {
 		return
@@ -734,7 +742,14 @@ func (s *Store) dbUpsertVoWiFiConfigLocked(item model.VoWiFiConfig) {
 	}
 	_, _ = s.db.Exec(`INSERT INTO vowifi_configs(device_id, payload) VALUES (?, ?)
 		ON CONFLICT(device_id) DO UPDATE SET payload=excluded.payload`,
-		item.DeviceID, string(raw))
+		vowifiConfigDBKey(item), string(raw))
+}
+
+func (s *Store) dbDeleteVoWiFiConfigKeyLocked(key string) {
+	if s.db == nil || key == "" {
+		return
+	}
+	_, _ = s.db.Exec(`DELETE FROM vowifi_configs WHERE device_id = ?`, key)
 }
 
 func (s *Store) dbUpsertCallRecordLocked(item model.CallRecord) {

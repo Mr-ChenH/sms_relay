@@ -213,9 +213,12 @@ func runSubscriptionReminders(ctx context.Context, s *store.Store, notifier *not
 					body = fmt.Sprintf("已完成蜂窝流量 Ping 保活，并自动切回原 Profile %s。结果：%s", run.OriginalICCID, run.SMSResult)
 				}
 			} else {
-				body = fmt.Sprintf("保活短信已发送到 %s，并已恢复原 Profile %s。结果：%s", run.Phone, run.OriginalICCID, run.SMSResult)
-				if run.OriginalICCID == run.TargetICCID {
+				if run.VoWiFiShortcut {
+					body = fmt.Sprintf("保活短信已通过常驻 VoWiFi 免切卡发送到 %s。结果：%s", run.Phone, run.SMSResult)
+				} else if run.OriginalICCID == run.TargetICCID {
 					body = fmt.Sprintf("保活短信已通过当前 Profile 发送到 %s。结果：%s", run.Phone, run.SMSResult)
+				} else {
+					body = fmt.Sprintf("保活短信已发送到 %s，并已恢复原 Profile %s。结果：%s", run.Phone, run.OriginalICCID, run.SMSResult)
 				}
 			}
 			if !success {
@@ -230,6 +233,13 @@ func runSubscriptionReminders(ctx context.Context, s *store.Store, notifier *not
 			}
 			s.CompleteEsimSubscriptionReminder(run.SubscriptionID, success && (notified || attempted == 0))
 		}
+	}
+	// Allow USB bridges and Resident VoWiFi tunnels to finish initial cold-boot registration
+	// before evaluating due keepalives so VoWiFi-backed lines run zero-switch over IMS.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(25 * time.Second):
 	}
 	check()
 	for {

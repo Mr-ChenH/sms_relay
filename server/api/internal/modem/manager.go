@@ -39,17 +39,20 @@ type Manager struct {
 	classifyPortFn func(name string) serialmux.PortKind
 	usbDeviceKeyFn func(name string) string
 
-	mu                sync.RWMutex
-	runCtx            context.Context
-	bridges           map[string]*managedBridge // keyed by OS portName
-	sessions          map[string]*SlotSession   // keyed by terminal DeviceID (e.g. "c3-xxx-slot1" or "usb-xxx-slot1")
-	probing           map[string]struct{}
-	probingUSBKeys    map[string]struct{}
-	probeBackoff      map[string]time.Time
-	rescanCh          chan struct{}
-	onCellularCall    func(CellularCallEvent)
-	imsSMSSender      func(ctx context.Context, deviceID, phone, body string, preferIMS bool) (string, bool, error)
-	onProfileSwitched func(deviceID, iccid string)
+	mu                  sync.RWMutex
+	runCtx              context.Context
+	bridges             map[string]*managedBridge // keyed by OS portName
+	sessions            map[string]*SlotSession   // keyed by terminal DeviceID (e.g. "c3-xxx-slot1" or "usb-xxx-slot1")
+	probing             map[string]struct{}
+	probingUSBKeys      map[string]struct{}
+	probeBackoff        map[string]time.Time
+	rescanCh            chan struct{}
+	onCellularCall      func(CellularCallEvent)
+	imsSMSSender        func(ctx context.Context, deviceID, phone, body string, preferIMS bool) (string, bool, error)
+	imsSMSLineSender    func(ctx context.Context, deviceID, targetICCID, phone, body string, preferIMS bool) (string, bool, error)
+	imsSMSLineAvailable func(deviceID, targetICCID string) bool
+	onProfileSwitched   func(deviceID, iccid string)
+	onProfileSwitchedEx func(deviceID, iccid string, manual bool)
 }
 
 func NewManager(store StoreBackend, cfg Config) *Manager {
@@ -327,6 +330,8 @@ func (m *Manager) PowerSlot(ctx context.Context, bridgeID string, slot int, powe
 func (m *Manager) DispatchCommand(command model.DeviceCommand, device model.Device) {
 	m.mu.RLock()
 	session := m.sessions[device.DeviceID]
+	lineSMSFn := m.imsSMSLineSender
+	availFn := m.imsSMSLineAvailable
 	var bridgeSlot *SlotSession
 	if session == nil || !session.IsActive() {
 		for _, mb := range m.bridges {
@@ -343,6 +348,32 @@ func (m *Manager) DispatchCommand(command model.DeviceCommand, device model.Devi
 	}
 	m.mu.RUnlock()
 
+	if command.Type == "send_sms" && lineSMSFn != nil {
+		targetICCID := ""
+		if command.Payload != nil {
+			if raw, ok := command.Payload["iccid"].(string); ok {
+				targetICCID = strings.TrimSpace(raw)
+			}
+		}
+		wantNorm := normalizeSessionICCID(targetICCID)
+		if session != nil && session.IsActive() && !session.IsIdentityProvisional() {
+			slotNorm := normalizeSessionICCID(session.ICCID())
+			if wantNorm != "" && slotNorm != "" && wantNorm != slotNorm {
+				// Background resident VoWiFi number: send over IMS directly without waiting on UART opMu.
+				go m.executeDirectIMSSMSCommand(device.DeviceID, command, targetICCID, lineSMSFn)
+				return
+			}
+		} else if availFn != nil && availFn(device.ID, targetICCID) {
+			// Physical USB slot is offline/unplugged while Resident VoWiFi tunnel remains registered in memory!
+			go m.executeDirectIMSSMSCommand(device.DeviceID, command, targetICCID, lineSMSFn)
+			return
+		} else if wantNorm != "" && normalizeSessionICCID(device.ICCID) != "" && wantNorm != normalizeSessionICCID(device.ICCID) {
+			// Standby eSIM profile with VoWiFi disconnected: fail closed immediately instead of leaving command stuck pending.
+			go m.executeDirectIMSSMSCommand(device.DeviceID, command, targetICCID, lineSMSFn)
+			return
+		}
+	}
+
 	if session != nil && session.IsActive() && !session.IsIdentityProvisional() {
 		session.EnqueueCommand(command)
 		return
@@ -351,6 +382,57 @@ func (m *Manager) DispatchCommand(command model.DeviceCommand, device model.Devi
 	if bridgeSlot != nil && (command.Type == "modem_poweron" || command.Type == "modem_poweroff") {
 		go m.executeOfflineSlotPowerCommand(bridgeSlot, command)
 	}
+}
+
+func (m *Manager) executeDirectIMSSMSCommand(
+	terminalDeviceID string,
+	cmd model.DeviceCommand,
+	targetICCID string,
+	lineSMSFn func(ctx context.Context, deviceID, targetICCID, phone, body string, preferIMS bool) (string, bool, error),
+) {
+	_, _ = m.store.UpdateCommandStatus(cmd.ID, model.TerminalCommandResultRequest{
+		DeviceID: terminalDeviceID,
+		Status:   "claimed",
+	})
+	phone := ""
+	body := ""
+	if cmd.Payload != nil {
+		if p, ok := cmd.Payload["phone"].(string); ok {
+			phone = strings.TrimSpace(p)
+		}
+		if b, ok := cmd.Payload["body"].(string); ok {
+			body = b
+		}
+	}
+	var status, result string
+	if phone == "" || strings.TrimSpace(body) == "" {
+		status = "failed"
+		result = "missing phone or body"
+	} else {
+		imsMsg, used, imsErr := lineSMSFn(m.baseContext(), terminalDeviceID, targetICCID, phone, body, true)
+		if !used {
+			status = "failed"
+			result = "目标后台 eSIM 号码当前未连接 Wi-Fi Calling，请先连接该号码的 Wi-Fi Calling 或切换至蜂窝启用状态"
+		} else if imsErr == nil {
+			status = "succeeded"
+			result = imsMsg
+			_ = m.store.StoreTerminalLogs(model.TerminalLogRequest{
+				DeviceID: terminalDeviceID,
+				Logs:     []model.LogInput{{Level: "info", Message: imsMsg}},
+			})
+		} else if isUnconfirmedSMSError(imsErr) {
+			status = "submitted_unconfirmed"
+			result = imsErr.Error() + "；IMS 短信已尝试提交，但未收到运营商确认，请勿立即重复发送"
+		} else {
+			status = "failed"
+			result = imsErr.Error()
+		}
+	}
+	_, _ = m.store.CompleteCommand(cmd.ID, model.TerminalCommandResultRequest{
+		DeviceID: terminalDeviceID,
+		Status:   status,
+		Result:   result,
+	})
 }
 
 func (m *Manager) executeOfflineSlotPowerCommand(ss *SlotSession, cmd model.DeviceCommand) {
@@ -479,6 +561,22 @@ func (m *Manager) SetIMSSMSSender(fn func(ctx context.Context, deviceID, phone, 
 	}
 }
 
+func (m *Manager) SetIMSSMSLineSender(fn func(ctx context.Context, deviceID, targetICCID, phone, body string, preferIMS bool) (string, bool, error)) {
+	m.mu.Lock()
+	m.imsSMSLineSender = fn
+	sessions := m.allBridgeSlotsLocked()
+	m.mu.Unlock()
+	for _, s := range sessions {
+		s.SetIMSSMSLineSender(fn)
+	}
+}
+
+func (m *Manager) SetIMSSMSAvailabilityChecker(fn func(deviceID, targetICCID string) bool) {
+	m.mu.Lock()
+	m.imsSMSLineAvailable = fn
+	m.mu.Unlock()
+}
+
 func (m *Manager) SetProfileSwitchedHandler(fn func(deviceID, iccid string)) {
 	m.mu.Lock()
 	m.onProfileSwitched = fn
@@ -486,6 +584,16 @@ func (m *Manager) SetProfileSwitchedHandler(fn func(deviceID, iccid string)) {
 	m.mu.Unlock()
 	for _, s := range sessions {
 		s.SetProfileSwitchedHandler(fn)
+	}
+}
+
+func (m *Manager) SetProfileSwitchedExHandler(fn func(deviceID, iccid string, manual bool)) {
+	m.mu.Lock()
+	m.onProfileSwitchedEx = fn
+	sessions := m.allBridgeSlotsLocked()
+	m.mu.Unlock()
+	for _, s := range sessions {
+		s.SetProfileSwitchedExHandler(fn)
 	}
 }
 
@@ -675,7 +783,9 @@ func (m *Manager) attachConnectedBridge(ctx context.Context, portName string, br
 	m.mu.RLock()
 	callFn := m.onCellularCall
 	smsFn := m.imsSMSSender
+	lineSMSFn := m.imsSMSLineSender
 	profFn := m.onProfileSwitched
+	profExFn := m.onProfileSwitchedEx
 	m.mu.RUnlock()
 
 	slots := make([]*SlotSession, 0, 2)
@@ -694,8 +804,14 @@ func (m *Manager) attachConnectedBridge(ctx context.Context, portName string, br
 		if smsFn != nil {
 			ss.SetIMSSMSSender(smsFn)
 		}
+		if lineSMSFn != nil {
+			ss.SetIMSSMSLineSender(lineSMSFn)
+		}
 		if profFn != nil {
 			ss.SetProfileSwitchedHandler(profFn)
+		}
+		if profExFn != nil {
+			ss.SetProfileSwitchedExHandler(profExFn)
 		}
 		ss.SetIdentityPromoteResolver(func(promoted *SlotSession, oldID, imei string) (string, bool) {
 			return m.promoteProvisionalSession(promoted, oldID, imei)

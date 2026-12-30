@@ -50,6 +50,7 @@ type searchSMSInput struct {
 
 type sendSMSInput struct {
 	DeviceID string `json:"deviceId" jsonschema:"required,Device ID returned by list_devices"`
+	ICCID    string `json:"iccid,omitempty" jsonschema:"Optional target eSIM profile ICCID when sending via a background resident VoWiFi number on the same terminal"`
 	Phone    string `json:"phone" jsonschema:"required,Destination phone number including country code when applicable"`
 	Body     string `json:"body" jsonschema:"required,SMS message body"`
 }
@@ -73,6 +74,7 @@ type switchProfileInput struct {
 
 type sendUSSDInput struct {
 	DeviceID string `json:"deviceId" jsonschema:"required,Device ID returned by list_devices"`
+	ICCID    string `json:"iccid,omitempty" jsonschema:"Optional target eSIM profile ICCID when sending IMS USSD via a background resident VoWiFi number"`
 	Code     string `json:"code" jsonschema:"required,USSD code such as *100# or *#62#"`
 	Channel  string `json:"channel,omitempty" jsonschema:"Optional transport: auto, vowifi, or cellular"`
 }
@@ -278,12 +280,13 @@ func (s *Server) sendSMS(_ context.Context, _ *mcp.CallToolRequest, input sendSM
 
 func (s *Server) sendSMSResult(input sendSMSInput) (*mcp.CallToolResult, model.CommandResult, error) {
 	deviceID := strings.TrimSpace(input.DeviceID)
+	iccid := strings.TrimSpace(input.ICCID)
 	phone := strings.TrimSpace(input.Phone)
 	body := strings.TrimSpace(input.Body)
 	if deviceID == "" || phone == "" || body == "" {
 		return nil, model.CommandResult{}, mcpError("deviceId, phone, and body are required")
 	}
-	result, err := s.store.CreateSendSMSTask(model.SendSMSRequest{DeviceID: deviceID, Phone: phone, Body: body})
+	result, err := s.store.CreateSendSMSTask(model.SendSMSRequest{DeviceID: deviceID, ICCID: iccid, Phone: phone, Body: body})
 	return nil, result, err
 }
 
@@ -351,6 +354,7 @@ func (s *Server) sendUSSD(ctx context.Context, _ *mcp.CallToolRequest, input sen
 	}
 	res, err := s.ussd.SendUSSD(ctx, model.USSDRequest{
 		DeviceID: deviceID,
+		ICCID:    strings.TrimSpace(input.ICCID),
 		Channel:  channel,
 		Code:     code,
 	})

@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -76,12 +78,40 @@ func (s *Server) updateVoWiFiConfig(w http.ResponseWriter, r *http.Request) {
 	}})
 }
 
+func parseOptionalVoWiFiActionICCID(r *http.Request) (string, error) {
+	iccid := strings.TrimSpace(r.URL.Query().Get("iccid"))
+	if r.Body == nil || r.ContentLength == 0 {
+		return iccid, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	if err != nil {
+		return "", err
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return iccid, nil
+	}
+	var payload model.VoWiFiActionRequest
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(payload.ICCID) != "" {
+		iccid = strings.TrimSpace(payload.ICCID)
+	}
+	return iccid, nil
+}
+
 func (s *Server) connectVoWiFi(w http.ResponseWriter, r *http.Request) {
 	if s.vowifi == nil {
 		writeJSON(w, http.StatusServiceUnavailable, model.APIResponse{Success: false, Error: "VoWiFi 引擎未初始化"})
 		return
 	}
-	state, err := s.vowifi.Connect(r.Context(), strings.TrimSpace(r.PathValue("deviceId")))
+	iccid, parseErr := parseOptionalVoWiFiActionICCID(r)
+	if parseErr != nil {
+		writeJSON(w, http.StatusBadRequest, model.APIResponse{Success: false, Error: "invalid JSON body"})
+		return
+	}
+	state, err := s.vowifi.ConnectLine(r.Context(), strings.TrimSpace(r.PathValue("deviceId")), iccid)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, model.APIResponse{Success: false, Error: err.Error()})
 		return
@@ -95,7 +125,12 @@ func (s *Server) disconnectVoWiFi(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, model.APIResponse{Success: false, Error: "VoWiFi 引擎未初始化"})
 		return
 	}
-	state, err := s.vowifi.Disconnect(r.Context(), strings.TrimSpace(r.PathValue("deviceId")))
+	iccid, parseErr := parseOptionalVoWiFiActionICCID(r)
+	if parseErr != nil {
+		writeJSON(w, http.StatusBadRequest, model.APIResponse{Success: false, Error: "invalid JSON body"})
+		return
+	}
+	state, err := s.vowifi.DisconnectLine(r.Context(), strings.TrimSpace(r.PathValue("deviceId")), iccid)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, model.APIResponse{Success: false, Error: err.Error()})
 		return

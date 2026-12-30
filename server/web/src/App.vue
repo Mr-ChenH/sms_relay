@@ -61,6 +61,7 @@ import {
   formatDeviceSlotLabel,
   formatLogTime,
   getCallAnswerSupport,
+  normalizeIccidKey,
   primaryNavPage,
   sanitizeCsvCell,
   shortDeviceName,
@@ -167,7 +168,7 @@ const smsCategoryFilter = ref('all')
 const smsPage = ref(1)
 const smsPageSize = ref(10)
 const selectedSmsId = ref('')
-// Session-scoped SMS quick-reply drafts keyed by (deviceId::sender), surviving top-level page switches and cleared on logout
+// Session-scoped SMS quick-reply drafts keyed by (deviceId::normIccid::sender), surviving top-level page switches and cleared on logout
 const smsDrafts = reactive<Record<string, SmsDraft>>({})
 const ussdResponses = reactive<Record<string, USSDResponse>>({})
 
@@ -178,6 +179,7 @@ function clearSessionDrafts() {
   for (const key of Object.keys(ussdResponses)) {
     delete ussdResponses[key]
   }
+  sendForm.value.iccid = ''
   sendForm.value.phone = ''
   sendForm.value.body = ''
   sendResult.value = null
@@ -187,19 +189,34 @@ function clearSessionDrafts() {
   auditQuery.value = ''
 }
 
-const sendForm = ref({ deviceId: '', phone: '', body: '' })
+const sendForm = ref({ deviceId: '', iccid: '', phone: '', body: '' })
 const sendSubmitting = ref(false)
 const quickReplySubmitting = ref(false)
 const sendResult = ref<CommandResult | null>(null)
 
 const vowifiConfigs = ref<VoWiFiConfig[]>([])
 const vowifiStates = ref<VoWiFiStateSnapshot[]>([])
+let vowifiBootstrapped = false
+const selectedVoWiFiIccid = ref('')
 const calls = ref<CallRecord[]>([])
 const dialNumber = ref('')
 const dialChannel = ref<'auto' | 'vowifi' | 'cellular'>('auto')
 const dialBusy = ref(false)
-const vowifiBusy = ref(false)
+const vowifiBusyMap = reactive<Record<string, boolean>>({})
 const ussdBusy = ref(false)
+
+function vowifiBusyKey(deviceId: string, iccid?: string): string {
+  return `${deviceId}::${normalizeIccidKey(iccid) || '__slot__'}`
+}
+
+const currentDialerVoWiFiBusy = computed(() => {
+  const devId = selectedDeviceId.value
+  if (!devId) return false
+  if (vowifiBusyMap[vowifiBusyKey(devId, selectedVoWiFiIccid.value)]) return true
+  const dev = devices.value.find((d) => d.id === devId)
+  if (!selectedVoWiFiIccid.value && dev?.iccid && vowifiBusyMap[vowifiBusyKey(devId, dev.iccid)]) return true
+  return Boolean(vowifiBusyMap[vowifiBusyKey(devId, '')])
+})
 const callTranslationConfig = ref<CallTranslationConfig>({
   enabled: false,
   autoStart: true,
@@ -230,14 +247,20 @@ const activeCall = computed<CallRecord | null>(
 )
 const callNowMs = ref(syncedNowMs())
 let callClockTimer: number | null = null
+let activeCallSyncTicks = 0
 watch(
   () => (activeCall.value ? `${activeCall.value.id}:${activeCall.value.state}` : ''),
   (key) => {
     callNowMs.value = syncedNowMs()
+    activeCallSyncTicks = 0
     if (key) {
       if (callClockTimer === null) {
         callClockTimer = window.setInterval(() => {
           callNowMs.value = syncedNowMs()
+          activeCallSyncTicks += 1
+          if (activeCallSyncTicks % 4 === 0 && !document.hidden && !showLoginModal.value) {
+            void pollCallsQuietly()
+          }
         }, 1000)
       }
     } else if (callClockTimer !== null) {
@@ -281,6 +304,7 @@ const activeCallStatusLabel = computed(() => {
 const toolDeviceId = ref('')
 const toolATCommand = ref('AT+CSQ')
 const toolUssdCode = ref('*100#')
+const toolUssdIccid = ref('')
 const toolResult = ref('')
 const activeToolCommandId = ref('')
 const lastDispatchedCommandId = ref('')
@@ -312,11 +336,14 @@ const SINGLE_SLOT_PAGES: Page[] = ['dialer', 'dialer-settings', 'esim', 'tools']
 const activePrimaryWorkspace = computed(() => primaryNavPage(page.value))
 const allowAllScopeOnPage = computed(() => !SINGLE_SLOT_PAGES.includes(page.value))
 const showDevicePickerOnPage = computed(() => !['routes', 'mcp', 'backup'].includes(page.value))
-const scopedProfileTabCount = computed(() =>
-  globalDeviceScope.value === 'all'
+const scopedProfileTabCount = computed(() => {
+  if (!allowAllScopeOnPage.value && selectedDeviceId.value) {
+    return profiles.value.filter((p) => p.deviceId === selectedDeviceId.value && p.available !== false).length
+  }
+  return globalDeviceScope.value === 'all'
     ? profiles.value.length
     : profiles.value.filter((p) => p.deviceId === globalDeviceScope.value).length
-)
+})
 const scopedSubscriptionTabCount = computed(() =>
   globalDeviceScope.value === 'all'
     ? esimSubscriptions.value.length
@@ -410,20 +437,22 @@ function scheduleSmsRefresh() {
   smsRefreshDebounce = window.setTimeout(() => {
     smsRefreshDebounce = null
     if (page.value === 'sms') {
-      void searchSms(smsPage.value, { useCommittedQuery: true }).catch(() => undefined)
+      void searchSms(smsPage.value, { useCommittedQuery: true, background: true }).catch(() => undefined)
     }
   }, 220)
 }
 
 let vowifiStateRefreshDebounce: number | null = null
-function scheduleVoWiFiStatesRefresh() {
+function scheduleVoWiFiStatesRefresh(force = false) {
   if (vowifiStateRefreshDebounce !== null) return
   vowifiStateRefreshDebounce = window.setTimeout(async () => {
     vowifiStateRefreshDebounce = null
-    if (page.value !== 'dialer') return
+    if (!force && !['dialer', 'dialer-settings', 'esim', 'sms', 'tools'].includes(page.value)) return
     try {
       const vw = await api.get<VoWiFiOverview>('/api/admin/vowifi')
+      vowifiConfigs.value = vw.configs || []
       vowifiStates.value = vw.states || []
+      vowifiBootstrapped = true
     } catch {
       // ignore background refresh error
     }
@@ -483,7 +512,7 @@ function handleWsEvent(event: WsEventEnvelope) {
       }
       applyDeviceDefaults()
       syncDashboardCountsFromDevices()
-      if (page.value === 'dialer' && dev.vowifiStatus !== prevVowifiStatus) {
+      if (['dialer', 'dialer-settings', 'esim', 'sms'].includes(page.value) && dev.vowifiStatus !== prevVowifiStatus) {
         scheduleVoWiFiStatesRefresh()
       }
       break
@@ -491,7 +520,14 @@ function handleWsEvent(event: WsEventEnvelope) {
     case 'device.deleted': {
       const payload = event.payload as { id?: string } | undefined
       if (!payload?.id) return
-      devices.value = devices.value.filter((item) => item.id !== payload.id)
+      const removedId = payload.id
+      devices.value = devices.value.filter((item) => item.id !== removedId)
+      vowifiStates.value = vowifiStates.value.filter((item) => item.deviceId !== removedId)
+      vowifiConfigs.value = vowifiConfigs.value.filter((item) => item.deviceId !== removedId)
+      profiles.value = profiles.value.filter((item) => item.deviceId !== removedId)
+      esimSubscriptions.value = esimSubscriptions.value.filter((item) => item.deviceId !== removedId)
+      esimTasks.value = esimTasks.value.filter((item) => item.deviceId !== removedId)
+      delete ussdResponses[removedId]
       applyDeviceDefaults()
       syncDashboardCountsFromDevices()
       break
@@ -647,15 +683,50 @@ function handleWsEvent(event: WsEventEnvelope) {
     case 'vowifi.state_updated': {
       const st = event.payload as VoWiFiStateSnapshot | undefined
       if (!st?.deviceId) return
-      const idx = vowifiStates.value.findIndex((item) => item.deviceId === st.deviceId)
+      const stNorm = normalizeIccidKey(st.iccid)
+      // Evict any empty-ICCID placeholder snapshot on this device once a real ICCID state arrives
+      const baseList = stNorm
+        ? vowifiStates.value.filter((item) => !(item.deviceId === st.deviceId && !normalizeIccidKey(item.iccid)))
+        : [...vowifiStates.value]
+      const idx = baseList.findIndex((item) => {
+        if (st.lineKey && item.lineKey) return item.lineKey === st.lineKey
+        return item.deviceId === st.deviceId && normalizeIccidKey(item.iccid) === stNorm
+      })
       if (idx >= 0) {
-        const next = [...vowifiStates.value]
-        next[idx] = st
-        vowifiStates.value = next
+        baseList[idx] = st
+        vowifiStates.value = baseList
       } else {
-        vowifiStates.value = [st, ...vowifiStates.value]
+        vowifiStates.value = [st, ...baseList]
       }
-      devices.value = devices.value.map((d) => (d.id === st.deviceId ? { ...d, vowifiStatus: st.status } : d))
+      if (!vowifiBootstrapped) {
+        scheduleVoWiFiStatesRefresh(true)
+      } else {
+        const cfgMatch = vowifiConfigs.value.find(
+          (c) => c.deviceId === st.deviceId && normalizeIccidKey(c.iccid) === stNorm
+        )
+        if (!cfgMatch || cfgMatch.enabled !== st.enabled) {
+          scheduleVoWiFiStatesRefresh(false)
+        }
+      }
+      const devStates = vowifiStates.value.filter((item) => item.deviceId === st.deviceId)
+      const computeAggStatus = (): string => {
+        if (devStates.some((item) => item.active || item.status === 'registered')) return 'registered'
+        if (devStates.some((item) => item.authQueued || ['authenticating', 'connecting', 'reconnecting'].includes(item.status))) {
+          return 'authenticating'
+        }
+        const errItem = devStates.find((item) => ['action_required', 'switch_limited', 'failed'].includes(item.status))
+        if (errItem) return errItem.status
+        return st.status
+      }
+      const aggStatus = computeAggStatus()
+      devices.value = devices.value.map((d) => {
+        if (d.id !== st.deviceId) return d
+        // Never downgrade a known 'registered' device summary before vowifiStates has been bootstrapped
+        if (!vowifiBootstrapped && d.vowifiStatus === 'registered' && aggStatus !== 'registered') {
+          return d
+        }
+        return { ...d, vowifiStatus: aggStatus }
+      })
       break
     }
     case 'log.appended': {
@@ -695,11 +766,26 @@ const { connected: wsConnected, connect: connectWs, disconnect: disconnectWs, re
   probeAuthOnWsFailure
 )
 
+let wsEverConnected = false
+watch(wsConnected, (connected) => {
+  if (connected) {
+    if (wsEverConnected && !showLoginModal.value) {
+      void pollCallsQuietly()
+    }
+    wsEverConnected = true
+  }
+})
+
 function hasUnsentComposeDraft(): boolean {
   return Boolean(sendForm.value.phone.trim() || sendForm.value.body.trim())
 }
 
-function openComposeDrawer(deviceId?: string, phone?: string) {
+function openComposeDrawer(deviceId?: string, phone?: string, iccid?: string) {
+  const prevDevId = sendForm.value.deviceId
+  const hadDraft = hasUnsentComposeDraft()
+  if (!hadDraft) {
+    sendResult.value = null
+  }
   if (deviceId) {
     selectedDeviceId.value = deviceId
     sendForm.value.deviceId = deviceId
@@ -712,19 +798,35 @@ function openComposeDrawer(deviceId?: string, phone?: string) {
     const currentDeviceValid = Boolean(
       sendForm.value.deviceId && devices.value.some((d) => d.id === sendForm.value.deviceId)
     )
-    if (activeTarget && (!currentDeviceValid || !hasUnsentComposeDraft())) {
+    if (activeTarget && (!currentDeviceValid || !hadDraft)) {
       sendForm.value.deviceId = activeTarget
     }
   }
+  if (iccid !== undefined) {
+    sendForm.value.iccid = iccid
+  } else if (sendForm.value.deviceId !== prevDevId || !hadDraft) {
+    sendForm.value.iccid = ''
+  }
   if (phone !== undefined) {
     sendForm.value.phone = phone
+  } else if (!sendForm.value.body.trim()) {
+    sendForm.value.phone = ''
   }
   showComposeDrawer.value = true
-  // Ensure recent send commands are populated
+  void ensureProfilesLoaded()
+  // Ensure recent send commands and VoWiFi line states are populated
   void api
     .get<DeviceCommand[]>('/api/admin/commands')
     .then((rows) => {
       commands.value = rows
+    })
+    .catch(() => undefined)
+  void api
+    .get<VoWiFiOverview>('/api/admin/vowifi')
+    .then((vw) => {
+      vowifiConfigs.value = vw.configs || []
+      vowifiStates.value = vw.states || []
+      vowifiBootstrapped = true
     })
     .catch(() => undefined)
 }
@@ -734,11 +836,16 @@ function navigateTo(target: Page, deviceId?: string) {
     openComposeDrawer(deviceId)
     return
   }
+  if (target === 'dialer') {
+    dialChannel.value = 'auto'
+    selectedVoWiFiIccid.value = ''
+  }
   if (deviceId) {
     selectedDeviceId.value = deviceId
     toolDeviceId.value = deviceId
     if (!hasUnsentComposeDraft()) {
       sendForm.value.deviceId = deviceId
+      sendForm.value.iccid = ''
     }
     if (!SINGLE_SLOT_PAGES.includes(target) || globalDeviceScope.value !== 'all') {
       globalDeviceScope.value = deviceId
@@ -793,12 +900,18 @@ function openDeviceTools(deviceId: string) {
 }
 
 function openToolsWithUssd(code: string) {
+  const capturedIccid = selectedVoWiFiIccid.value
+  const capturedChannel = dialChannel.value
   if (code.trim()) {
     toolUssdCode.value = code.trim()
   }
+  toolUssdIccid.value = capturedIccid || ''
   page.value = 'tools'
   if (code.trim()) {
-    void sendUssdAction(code.trim(), false, false)
+    void sendUssdAction(code.trim(), false, false, {
+      iccid: capturedIccid || undefined,
+      channel: capturedChannel
+    })
   }
 }
 
@@ -841,6 +954,12 @@ async function deleteDeviceRecord(device: Device) {
   try {
     await api.delete(`/api/admin/devices/${device.id}`)
     devices.value = devices.value.filter((item) => item.id !== device.id)
+    vowifiStates.value = vowifiStates.value.filter((item) => item.deviceId !== device.id)
+    vowifiConfigs.value = vowifiConfigs.value.filter((item) => item.deviceId !== device.id)
+    profiles.value = profiles.value.filter((item) => item.deviceId !== device.id)
+    esimSubscriptions.value = esimSubscriptions.value.filter((item) => item.deviceId !== device.id)
+    esimTasks.value = esimTasks.value.filter((item) => item.deviceId !== device.id)
+    delete ussdResponses[device.id]
     applyDeviceDefaults()
     toastSuccess(`已移除离线终端「${device.name}」`)
   } catch (err) {
@@ -854,21 +973,36 @@ async function loadOverview() {
   const queriedScope =
     globalDeviceScope.value && globalDeviceScope.value !== 'all' ? globalDeviceScope.value : 'all'
   const scopeParam = queriedScope !== 'all' ? `?deviceId=${encodeURIComponent(queriedScope)}` : ''
-  const [dash, devs] = await Promise.all([
+  const [dash, devs, vw] = await Promise.all([
     api.get<Dashboard>(`/api/admin/dashboard${scopeParam}`),
-    api.get<Device[]>('/api/admin/devices')
+    api.get<Device[]>('/api/admin/devices'),
+    api.get<VoWiFiOverview>('/api/admin/vowifi').catch(() => ({ configs: vowifiConfigs.value, states: vowifiStates.value }))
   ])
   syncServerClock(dash)
   dashboard.value = dash
   dashboardLoadedScope.value = queriedScope
   globalDeliveryFailures.value = dash.globalDeliveryFailures ?? dash.deliveryFailures ?? 0
   devices.value = devs
+  vowifiConfigs.value = vw.configs || []
+  vowifiStates.value = vw.states || []
+  vowifiBootstrapped = true
   applyDeviceDefaults(devs)
 }
 
 async function loadSmsPage() {
-  const devs = await api.get<Device[]>('/api/admin/devices')
+  const [devs, vw, esimProfiles] = await Promise.all([
+    api.get<Device[]>('/api/admin/devices'),
+    api.get<VoWiFiOverview>('/api/admin/vowifi').catch(() => ({ configs: vowifiConfigs.value, states: vowifiStates.value })),
+    api.get<EsimProfile[]>('/api/admin/esim/profiles').catch(() => profiles.value)
+  ])
   devices.value = devs
+  vowifiConfigs.value = vw.configs || []
+  vowifiStates.value = vw.states || []
+  vowifiBootstrapped = true
+  profiles.value = esimProfiles
+  if (esimProfiles.length > 0) {
+    profilesBootstrapped = true
+  }
   applyDeviceDefaults(devs)
   await searchSms(smsPage.value, { useCommittedQuery: loadedPages.value.has('sms') })
 }
@@ -891,7 +1025,7 @@ async function loadRoutesPage() {
 }
 
 async function loadEsimPage() {
-  const [devs, esimProfiles, tasks, subscriptions, logRows, commandRows, capabilities, targets] = await Promise.all([
+  const [devs, esimProfiles, tasks, subscriptions, logRows, commandRows, capabilities, targets, vw] = await Promise.all([
     api.get<Device[]>('/api/admin/devices'),
     api.get<EsimProfile[]>('/api/admin/esim/profiles'),
     api.get<EsimTask[]>('/api/admin/esim/tasks'),
@@ -899,7 +1033,8 @@ async function loadEsimPage() {
     api.get<LogEntry[]>('/api/admin/logs'),
     api.get<DeviceCommand[]>('/api/admin/commands'),
     api.get<EsimCapabilities>('/api/admin/esim/capabilities'),
-    api.get<AppriseTarget[]>('/api/admin/apprise-targets')
+    api.get<AppriseTarget[]>('/api/admin/apprise-targets'),
+    api.get<VoWiFiOverview>('/api/admin/vowifi').catch(() => ({ configs: vowifiConfigs.value, states: vowifiStates.value }))
   ])
   devices.value = devs
   applyDeviceDefaults(devs)
@@ -910,6 +1045,9 @@ async function loadEsimPage() {
   commands.value = commandRows
   esimCapabilities.value = capabilities
   channels.value = targets
+  vowifiConfigs.value = vw.configs || []
+  vowifiStates.value = vw.states || []
+  vowifiBootstrapped = true
 }
 
 async function loadProfileManagementPage() {
@@ -945,6 +1083,39 @@ async function saveProfileMetadata(profile: EsimProfile, country: string, phoneN
   }
 }
 
+async function toggleProfileAnchor(profile: EsimProfile) {
+  profileSavingId.value = profile.id
+  const nextAnchor = !profile.cellularAnchor
+  const label = profile.nickname || profile.profileName || profile.provider || profile.iccid
+  try {
+    await api.put<EsimProfile>(`/api/admin/esim/profiles/${profile.id}`, {
+      country: profile.country || '',
+      phoneNumber: profile.phoneNumber || '',
+      smsc: profile.smsc || '',
+      cellularAnchor: nextAnchor
+    })
+    profiles.value = await api.get<EsimProfile[]>('/api/admin/esim/profiles')
+    toastSuccess(
+      nextAnchor
+        ? `已将「${label}」固定为蜂窝主卡（后台 VoWiFi 借卡鉴权后将自动归还此卡）`
+        : `已取消「${label}」的蜂窝主卡固定标记`
+    )
+  } catch (err) {
+    toastError(err instanceof Error ? err.message : '更新蜂窝主卡设置失败')
+  } finally {
+    profileSavingId.value = ''
+  }
+}
+
+function openDialerForProfile(deviceId: string, iccid: string, settingsMode = false) {
+  selectedDeviceId.value = deviceId
+  selectedVoWiFiIccid.value = iccid
+  if (!settingsMode) {
+    dialChannel.value = 'vowifi'
+  }
+  page.value = settingsMode ? 'dialer-settings' : 'dialer'
+}
+
 async function deleteEsimProfileRecord(profile: EsimProfile) {
   const hasSub = esimSubscriptions.value.some((sub) => sub.profileId === profile.id)
   const label = profile.nickname || profile.profileName || profile.provider || profile.iccid || profile.id
@@ -960,8 +1131,17 @@ async function deleteEsimProfileRecord(profile: EsimProfile) {
   profileDeletingId.value = profile.id
   try {
     await api.delete(`/api/admin/esim/profiles/${profile.id}`)
+    const removedNorm = normalizeIccidKey(profile.iccid)
     profiles.value = profiles.value.filter((item) => item.id !== profile.id)
     esimSubscriptions.value = esimSubscriptions.value.filter((sub) => sub.profileId !== profile.id)
+    if (removedNorm) {
+      vowifiStates.value = vowifiStates.value.filter(
+        (s) => !(s.deviceId === profile.deviceId && normalizeIccidKey(s.iccid) === removedNorm)
+      )
+      vowifiConfigs.value = vowifiConfigs.value.filter(
+        (c) => !(c.deviceId === profile.deviceId && normalizeIccidKey(c.iccid) === removedNorm)
+      )
+    }
     toastSuccess('已移除该 eSIM 台账记录')
   } catch (err) {
     toastError(err instanceof Error ? err.message : '删除台账记录失败')
@@ -1004,13 +1184,22 @@ function syncSendResult(commandRows = commands.value) {
 }
 
 async function loadCommandsPage() {
-  const [devs, commandRows, logRows, auditRows] = await Promise.all([
+  const [devs, commandRows, logRows, auditRows, vw, esimProfiles] = await Promise.all([
     api.get<Device[]>('/api/admin/devices'),
     api.get<DeviceCommand[]>('/api/admin/commands'),
     api.get<LogEntry[]>('/api/admin/logs').catch(() => logs.value),
-    api.get<AuditLog[]>('/api/admin/audit').catch(() => audit.value)
+    api.get<AuditLog[]>('/api/admin/audit').catch(() => audit.value),
+    api.get<VoWiFiOverview>('/api/admin/vowifi').catch(() => ({ configs: vowifiConfigs.value, states: vowifiStates.value })),
+    api.get<EsimProfile[]>('/api/admin/esim/profiles').catch(() => profiles.value)
   ])
   devices.value = devs
+  profiles.value = esimProfiles
+  if (esimProfiles.length > 0) {
+    profilesBootstrapped = true
+  }
+  vowifiConfigs.value = vw.configs || []
+  vowifiStates.value = vw.states || []
+  vowifiBootstrapped = true
   applyDeviceDefaults(devs)
   commands.value = commandRows
   logs.value = logRows
@@ -1019,29 +1208,40 @@ async function loadCommandsPage() {
 }
 
 async function loadDialerPage() {
-  const [devs, vw, callRows, trCfg] = await Promise.all([
+  const [devs, vw, callRows, trCfg, esimProfiles] = await Promise.all([
     api.get<Device[]>('/api/admin/devices'),
     api.get<VoWiFiOverview>('/api/admin/vowifi'),
     api.get<CallRecord[]>('/api/admin/calls'),
-    api.get<CallTranslationConfig>('/api/admin/call-translation').catch(() => callTranslationConfig.value)
+    api.get<CallTranslationConfig>('/api/admin/call-translation').catch(() => callTranslationConfig.value),
+    api.get<EsimProfile[]>('/api/admin/esim/profiles').catch(() => profiles.value)
   ])
   devices.value = devs
+  profiles.value = esimProfiles
+  if (esimProfiles.length > 0) {
+    profilesBootstrapped = true
+  }
   applyDeviceDefaults(devs)
   vowifiConfigs.value = vw.configs || []
   vowifiStates.value = vw.states || []
+  vowifiBootstrapped = true
   calls.value = callRows || []
   if (trCfg) {
     callTranslationConfig.value = trCfg
   }
 }
 
+let pollCallsInFlight = false
 async function pollCallsQuietly() {
+  if (pollCallsInFlight || showLoginModal.value) return
+  pollCallsInFlight = true
   try {
     const rows = await api.get<CallRecord[]>('/api/admin/calls')
     const prevById = new Map(calls.value.map((c) => [c.id, c]))
     calls.value = rows.map((row) => mergeCallLiveSegments(row, prevById.get(row.id)))
   } catch {
     // ignore transient poll error
+  } finally {
+    pollCallsInFlight = false
   }
 }
 
@@ -1051,6 +1251,7 @@ async function dialCallAction() {
   try {
     const rec = await api.post<CallRecord>('/api/admin/calls/dial', {
       deviceId: selectedDeviceId.value,
+      iccid: selectedVoWiFiIccid.value || undefined,
       channel: dialChannel.value,
       number: dialNumber.value.trim()
     })
@@ -1073,6 +1274,7 @@ async function answerCallAction(callId: string) {
       void callAudio.attachCall(rec.id, true)
     }
   } catch (err) {
+    void pollCallsQuietly()
     toastError(err instanceof Error ? err.message : '接听来电失败')
   }
 }
@@ -1083,6 +1285,7 @@ async function hangupCallAction(callId: string) {
     calls.value = calls.value.map((item) => (item.id === rec.id ? rec : item))
     callAudio.detachCall()
   } catch (err) {
+    void pollCallsQuietly()
     toastError(err instanceof Error ? err.message : '挂断通话失败')
   }
 }
@@ -1162,57 +1365,100 @@ async function deleteCallRecordAction(callId: string) {
   }
 }
 
+async function refreshVoWiFiOverview() {
+  const [vw, devs] = await Promise.all([
+    api.get<VoWiFiOverview>('/api/admin/vowifi'),
+    api.get<Device[]>('/api/admin/devices').catch(() => devices.value)
+  ])
+  vowifiConfigs.value = vw.configs || []
+  vowifiStates.value = vw.states || []
+  vowifiBootstrapped = true
+  devices.value = devs
+}
+
 async function saveVoWiFiConfigAction(cfg: VoWiFiConfig) {
-  vowifiBusy.value = true
+  const busyKey = vowifiBusyKey(cfg.deviceId, cfg.iccid)
+  vowifiBusyMap[busyKey] = true
   try {
     await api.put(`/api/admin/vowifi/${cfg.deviceId}`, cfg)
-    await loadDialerPage()
+    await refreshVoWiFiOverview()
     toastSuccess('Wi-Fi Calling 配置已保存')
   } catch (err) {
     toastError(err instanceof Error ? err.message : '保存 Wi-Fi Calling 配置失败')
   } finally {
-    vowifiBusy.value = false
+    delete vowifiBusyMap[busyKey]
   }
 }
 
-async function connectVoWiFiAction(deviceId: string) {
-  vowifiBusy.value = true
+async function connectVoWiFiAction(deviceId: string, iccid?: string) {
+  const busyKey = vowifiBusyKey(deviceId, iccid)
+  if (vowifiBusyMap[busyKey]) return
+  vowifiBusyMap[busyKey] = true
   try {
-    await api.post(`/api/admin/vowifi/${deviceId}/connect`, {})
-    await loadDialerPage()
-    toastInfo('已发起 Wi-Fi Calling 隧道握手')
+    const dev = devices.value.find((d) => d.id === deviceId)
+    const isStandbyBorrow = Boolean(
+      iccid && dev?.iccid && normalizeIccidKey(iccid) !== normalizeIccidKey(dev.iccid)
+    )
+    await api.post(`/api/admin/vowifi/${deviceId}/connect`, iccid ? { iccid } : {})
+    await refreshVoWiFiOverview()
+    toastInfo(
+      isStandbyBorrow
+        ? '已加入分时借卡鉴权队列，IMS 注册成功后将自动释放 SIM 并切回蜂窝主卡'
+        : '已发起 Wi-Fi Calling 隧道握手'
+    )
   } catch (err) {
     toastError(err instanceof Error ? err.message : '启动 Wi-Fi Calling 失败')
   } finally {
-    vowifiBusy.value = false
+    delete vowifiBusyMap[busyKey]
   }
 }
 
-async function disconnectVoWiFiAction(deviceId: string) {
-  vowifiBusy.value = true
+async function disconnectVoWiFiAction(deviceId: string, iccid?: string) {
+  const busyKey = vowifiBusyKey(deviceId, iccid)
+  if (vowifiBusyMap[busyKey]) return
+  vowifiBusyMap[busyKey] = true
   try {
-    await api.post(`/api/admin/vowifi/${deviceId}/disconnect`, {})
-    await loadDialerPage()
-    toastSuccess('已断开 Wi-Fi Calling 隧道')
+    await api.post(`/api/admin/vowifi/${deviceId}/disconnect`, iccid ? { iccid } : {})
+    await refreshVoWiFiOverview()
+    toastSuccess('已停止并断开该号码的 Wi-Fi Calling 连接')
   } catch (err) {
     toastError(err instanceof Error ? err.message : '断开 Wi-Fi Calling 失败')
   } finally {
-    vowifiBusy.value = false
+    delete vowifiBusyMap[busyKey]
   }
 }
 
-async function sendUssdAction(code: string, reply: boolean, cancel: boolean) {
+async function sendUssdAction(
+  code: string,
+  reply: boolean,
+  cancel: boolean,
+  opts?: { iccid?: string; channel?: 'auto' | 'vowifi' | 'cellular' }
+) {
   if (!selectedDeviceId.value || ussdBusy.value) return
   const targetDeviceId = selectedDeviceId.value
+  const prevRes = ussdResponses[targetDeviceId]
+  const lineIccid =
+    opts?.iccid ??
+    ((reply || cancel) && prevRes?.waitingReply && prevRes.iccid ? prevRes.iccid : undefined) ??
+    (toolUssdIccid.value || undefined)
+  const channel =
+    opts?.channel ??
+    ((reply || cancel) && prevRes?.waitingReply && (prevRes.channel === 'vowifi' || prevRes.channel === 'cellular')
+      ? prevRes.channel
+      : 'auto')
   ussdBusy.value = true
   try {
     const res = await api.post<USSDResponse>('/api/admin/ussd', {
       deviceId: targetDeviceId,
-      channel: dialChannel.value,
+      iccid: lineIccid,
+      channel,
       code,
       reply,
       cancel
     })
+    if (res.iccid) {
+      toolUssdIccid.value = res.iccid
+    }
     ussdResponses[targetDeviceId] = { ...res, deviceId: res.deviceId || targetDeviceId }
   } catch (err) {
     toastError(err instanceof Error ? err.message : 'USSD 查询失败')
@@ -1329,15 +1575,39 @@ function resetCachedAppState() {
   rules.value = []
   vowifiConfigs.value = []
   vowifiStates.value = []
+  vowifiBootstrapped = false
+  selectedVoWiFiIccid.value = ''
+  toolUssdIccid.value = ''
+  callTranslationTestResult.value = null
   loadedPages.value = new Set()
   profilesBootstrapped = false
   applyDeviceDefaults([])
 }
 
+let lastBackupRestoreMs = 0
 async function onBackupRestored() {
+  const now = Date.now()
+  if (now - lastBackupRestoreMs < 1500) return
+  lastBackupRestoreMs = now
+  if (smsRefreshDebounce !== null) {
+    window.clearTimeout(smsRefreshDebounce)
+    smsRefreshDebounce = null
+  }
+  if (profileRefreshDebounce !== null) {
+    window.clearTimeout(profileRefreshDebounce)
+    profileRefreshDebounce = null
+  }
+  if (vowifiStateRefreshDebounce !== null) {
+    window.clearTimeout(vowifiStateRefreshDebounce)
+    vowifiStateRefreshDebounce = null
+  }
   clearSessionDrafts()
+  const stayOnBackup = page.value === 'backup'
   resetCachedAppState()
-  await loadAll({ background: false })
+  if (stayOnBackup) {
+    loadedPages.value = new Set(['backup'])
+  }
+  await loadAll({ background: stayOnBackup })
   await Promise.all([
     page.value === 'overview' ? Promise.resolve() : loadOverview().catch(() => undefined),
     page.value === 'dialer' ? Promise.resolve() : pollCallsQuietly()
@@ -1438,7 +1708,7 @@ async function loadAll(options: { background?: boolean } = {}) {
 
 let smsSearchSeq = 0
 let smsSearchAbort: AbortController | null = null
-async function searchSms(pageNumber = 1, options: { useCommittedQuery?: boolean } = {}) {
+async function searchSms(pageNumber = 1, options: { useCommittedQuery?: boolean; background?: boolean } = {}) {
   if (!options.useCommittedQuery) {
     smsCommittedQuery.value = smsQuery.value.trim()
   }
@@ -1474,7 +1744,7 @@ async function searchSms(pageNumber = 1, options: { useCommittedQuery?: boolean 
     smsPage.value = res.page || 1
     sms.value = res
     smsLoadedScope.value = queriedScope
-    if (!selectedSmsId.value || !sms.value.items.some((item) => item.id === selectedSmsId.value)) {
+    if (!selectedSmsId.value || (!options.background && !sms.value.items.some((item) => item.id === selectedSmsId.value))) {
       selectedSmsId.value = sms.value.items[0]?.id || ''
     }
   } catch (err) {
@@ -1580,11 +1850,16 @@ async function createSendTask() {
   }
 }
 
-async function quickSendSms(deviceId: string, phone: string, body: string, onSuccess?: () => void) {
+async function quickSendSms(deviceId: string, phone: string, body: string, iccid?: string, onSuccess?: () => void) {
   if (quickReplySubmitting.value) return
   quickReplySubmitting.value = true
   try {
-    const res = await api.post<CommandResult>('/api/admin/outbound-sms', { deviceId, phone, body })
+    const res = await api.post<CommandResult>('/api/admin/outbound-sms', {
+      deviceId,
+      iccid: iccid || undefined,
+      phone,
+      body
+    })
     sendResult.value = res
     onSuccess?.()
     toastSuccess(`快捷回复已提交发送队列（${res.commandId}）`)
@@ -2030,6 +2305,7 @@ function onVisibilityChange() {
       if (!wsConnected.value) {
         connectWs()
       }
+      void pollCallsQuietly()
       void loadAll({ background: true })
     }
   }
@@ -2125,6 +2401,7 @@ onBeforeUnmount(() => {
     v-model:device-scope="globalDeviceScope"
     :devices="devices"
     :profiles="profiles"
+    :vowifi-states="vowifiStates"
     :allow-all-scope="allowAllScopeOnPage"
     :show-device-picker="showDevicePickerOnPage"
     :locked="showLoginModal"
@@ -2238,6 +2515,7 @@ onBeforeUnmount(() => {
       v-else-if="page === 'dialer' || page === 'dialer-settings'"
       :mode="page === 'dialer-settings' ? 'settings' : 'call'"
       v-model:selected-device-id="selectedDeviceId"
+      v-model:selected-iccid="selectedVoWiFiIccid"
       v-model:dial-number="dialNumber"
       v-model:dial-channel="dialChannel"
       :devices="devices"
@@ -2248,9 +2526,7 @@ onBeforeUnmount(() => {
       :active-call="activeCall"
       :audio-status="audioStatus"
       :dial-busy="dialBusy"
-      :vowifi-busy="vowifiBusy"
-      :ussd-busy="ussdBusy"
-      :ussd-response="currentUssdResponse"
+      :vowifi-busy="currentDialerVoWiFiBusy"
       :translation-config="callTranslationConfig"
       :translation-busy="callTranslationBusy"
       :translation-toggling="callTranslationToggling"
@@ -2268,8 +2544,7 @@ onBeforeUnmount(() => {
       @save-vo-wi-fi="saveVoWiFiConfigAction"
       @connect-vo-wi-fi="connectVoWiFiAction"
       @disconnect-vo-wi-fi="disconnectVoWiFiAction"
-      @send-ussd="sendUssdAction"
-      @jump-sms="(devId, phone) => openComposeDrawer(devId, phone)"
+      @jump-sms="(devId, phone, iccid) => openComposeDrawer(devId, phone, iccid)"
       @open-settings="page = 'dialer-settings'"
       @open-tools-ussd="openToolsWithUssd"
     />
@@ -2283,6 +2558,7 @@ onBeforeUnmount(() => {
       :sms="sms"
       :devices="devices"
       :profiles="profiles"
+      :vowifi-states="vowifiStates"
       :drafts="smsDrafts"
       :deleting-id="smsDeletingId"
       :last-deleted-sms="lastDeletedSms"
@@ -2291,8 +2567,9 @@ onBeforeUnmount(() => {
       @search="searchSms"
       @page-size-change="changeSmsPageSize"
       @export-csv="exportCurrentSms"
-      @open-compose="(devId, phone) => openComposeDrawer(devId, phone)"
+      @open-compose="(devId, phone, iccid) => openComposeDrawer(devId, phone, iccid)"
       @quick-send="quickSendSms"
+      @connect-vo-wi-fi="connectVoWiFiAction"
       @open-device-tools="openDeviceTools"
       @delete-sms="deleteSmsMessage"
     />
@@ -2316,13 +2593,20 @@ onBeforeUnmount(() => {
       v-model:commands="commands"
       :devices="devices"
       :profiles="profiles"
+      :vowifi-states="vowifiStates"
+      :vowifi-configs="vowifiConfigs"
+      :vowifi-busy-map="vowifiBusyMap"
       :subscriptions="esimSubscriptions"
       :logs="logs"
       :esim-capabilities="esimCapabilities"
       :profile-command-busy="profileCommandBusy"
       :saving-profile-id="profileSavingId"
       @navigate="navigateTo"
-      @open-compose="(devId) => openComposeDrawer(devId)"
+      @open-compose="(devId, phone, iccid) => openComposeDrawer(devId, phone, iccid)"
+      @open-dialer="openDialerForProfile"
+      @connect-vo-wi-fi="connectVoWiFiAction"
+      @disconnect-vo-wi-fi="disconnectVoWiFiAction"
+      @toggle-anchor="toggleProfileAnchor"
       @open-tools="openDeviceTools"
       @edit-profile-meta="jumpToEditProfile"
       @save-profile-meta="saveProfileMetadata"
@@ -2366,9 +2650,12 @@ onBeforeUnmount(() => {
     <ToolsPage
       v-else-if="page === 'tools'"
       v-model:device-id="selectedDeviceId"
+      v-model:ussd-iccid="toolUssdIccid"
       v-model:at-command="toolATCommand"
       v-model:active-command-id="activeToolCommandId"
       :devices="devices"
+      :profiles="profiles"
+      :vowifi-states="vowifiStates"
       :commands="commands"
       :result="toolResult"
       :last-dispatched-command-id="lastDispatchedCommandId"
@@ -2421,12 +2708,14 @@ onBeforeUnmount(() => {
       :open="showComposeDrawer"
       :devices="devices"
       :profiles="profiles"
+      :vowifi-states="vowifiStates"
       :commands="commands"
       :send-result="sendResult"
       :submitting="sendSubmitting"
       @close="showComposeDrawer = false"
       @create-send-task="createSendTask"
       @navigate="navigateTo"
+      @connect-vo-wi-fi="connectVoWiFiAction"
     />
 
     <SubscriptionModal
@@ -2507,7 +2796,9 @@ onBeforeUnmount(() => {
           <span :class="['global-call-dot', `is-${activeCall.state}`]"></span>
           <span class="global-call-direction">{{ activeCall.direction === 'incoming' ? '↙ 来电呼叫' : '↗ 呼出通话' }}</span>
           <span class="global-call-sep">·</span>
-          <span class="global-call-device" :title="activeCall.deviceName">{{ shortDeviceName(activeCall.deviceName, 14) }}</span>
+          <span class="global-call-device" :title="activeCall.lineLabel || activeCall.deviceName">
+            {{ shortDeviceName(activeCall.lineLabel || activeCall.deviceName, 16) }}
+          </span>
         </div>
         <span :class="['status', activeCall.channel === 'vowifi' ? 'info' : 'gray']">
           {{ activeCall.channel === 'vowifi' ? 'VoWiFi' : '蜂窝' }}
@@ -2542,7 +2833,17 @@ onBeforeUnmount(() => {
         >
           接听
         </button>
-        <button class="btn" type="button" @click="page = 'dialer'">拨号台</button>
+        <button
+          class="btn"
+          type="button"
+          @click="
+            selectedDeviceId = activeCall.deviceId;
+            if (activeCall.iccid) selectedVoWiFiIccid = activeCall.iccid;
+            page = 'dialer'
+          "
+        >
+          拨号台
+        </button>
         <button class="btn danger" type="button" @click="hangupCallAction(activeCall.id)">
           {{ activeCall.direction === 'incoming' && activeCall.state === 'ringing' ? '拒接' : '挂断' }}
         </button>

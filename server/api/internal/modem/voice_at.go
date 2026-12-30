@@ -96,6 +96,71 @@ func (s *SlotSession) HangupCellular(ctx context.Context) error {
 	return err
 }
 
+// HasIncomingOrActiveCellularCall queries 3GPP AT+CLCC to determine whether any live cellular
+// voice call (active/held/dialing/alerting/incoming/waiting, stat 0..5) still exists on the modem.
+// When AT+CLCC succeeds with OK and no stat 0..5 entry is present, supported=true and hasCall=false,
+// proving that an unanswered ringing call has already been released by the network/caller.
+func (s *SlotSession) HasIncomingOrActiveCellularCall(ctx context.Context) (hasCall bool, supported bool) {
+	if s == nil || !s.IsActive() || s.IsAPDUExclusive() {
+		return false, false
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if !s.IsActive() || s.IsAPDUExclusive() {
+		return false, false
+	}
+	resp, err := s.wire.ExecAT(ctx, "AT+CLCC", 2500*time.Millisecond)
+	if err != nil {
+		return false, false
+	}
+	done, ok := hasCompleteATFinalResponse(resp)
+	if !done || !ok {
+		return false, false
+	}
+	return parseCLCCActiveOrIncoming(resp), true
+}
+
+func parseCLCCActiveOrIncoming(resp string) bool {
+	for _, rawLine := range strings.Split(resp, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if len(line) < 6 || !strings.HasPrefix(strings.ToUpper(line), "+CLCC:") {
+			continue
+		}
+		rest := strings.TrimSpace(line[len("+CLCC:"):])
+		parts := strings.Split(rest, ",")
+		if len(parts) < 3 {
+			continue
+		}
+		switch strings.TrimSpace(parts[2]) {
+		case "0", "1", "2", "3", "4", "5":
+			return true
+		}
+	}
+	return false
+}
+
+func isCellularCallEndURC(trimmed string) bool {
+	switch trimmed {
+	case "NO CARRIER", "BUSY", "NO ANSWER", "NO DIALTONE":
+		return true
+	}
+	upper := strings.ToUpper(trimmed)
+	switch {
+	case strings.HasPrefix(upper, "VOICE CALL: END"):
+		return true
+	case strings.HasPrefix(upper, "^CEND"):
+		return true
+	case strings.HasPrefix(upper, "MISSED_CALL"):
+		return true
+	case strings.HasPrefix(upper, "+MCALL: 0"):
+		return true
+	case upper == `+CIEV: "CALL",0` || upper == "+CIEV: CALL,0":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *SlotSession) SendDTMFCellular(ctx context.Context, digits string) error {
 	if !s.IsActive() {
 		return errors.New("模组插槽当前离线")

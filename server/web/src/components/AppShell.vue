@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getServerDateParts, useServerClock } from '../composables/useServerClock'
 import { useTheme } from '../composables/useTheme'
-import type { Device, EsimProfile, Page } from '../types'
+import type { Device, EsimProfile, Page, VoWiFiStateSnapshot } from '../types'
 import {
   activeSimCarrierLabel,
   activeSimPhone,
@@ -25,6 +25,7 @@ const deviceScope = defineModel<string>('deviceScope', { default: 'all' })
 const props = defineProps<{
   devices: Device[]
   profiles?: EsimProfile[]
+  vowifiStates?: VoWiFiStateSnapshot[]
   allowAllScope?: boolean
   showDevicePicker?: boolean
   locked?: boolean
@@ -113,7 +114,11 @@ let previousFocusEl: HTMLElement | null = null
 
 const sortedDevices = computed(() => sortDevices(props.devices))
 const onlineCount = computed(() => props.devices.filter((d) => d.status === 'online').length)
-const vowifiReadyCount = computed(() => props.devices.filter((d) => d.vowifiStatus === 'registered').length)
+const vowifiReadyCount = computed(() => {
+  const activeLines = props.vowifiStates?.filter((s) => s.active).length ?? 0
+  if (activeLines > 0) return activeLines
+  return props.devices.filter((d) => d.vowifiStatus === 'registered').length
+})
 const concreteDeviceOptions = computed(() => toDeviceSelectOptions(props.devices, props.profiles))
 const pickerOptions = computed<DeviceSelectOptionItem[]>(() => {
   if (!props.allowAllScope || props.devices.length <= 1) {
@@ -293,7 +298,10 @@ function navBadge(target: Page): { text: string; tone: 'ok' | 'warn' | 'neutral'
       return { text: '通话中', tone: 'warn' }
     }
     if (vowifiReadyCount.value > 0) {
-      return { text: `VoWiFi`, tone: 'ok' }
+      return {
+        text: vowifiReadyCount.value > 1 ? `VoWiFi ×${vowifiReadyCount.value}` : 'VoWiFi',
+        tone: 'ok'
+      }
     }
   }
   if (target === 'routes' && props.unreadFailureCount && props.unreadFailureCount > 0) {

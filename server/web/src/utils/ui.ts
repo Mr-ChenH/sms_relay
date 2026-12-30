@@ -159,8 +159,22 @@ export function profileDisplayPhone(profile?: EsimProfile | null): string {
   return (profile.phoneNumber || '').trim() || trustedDetectedPhone(profile)
 }
 
-function normalizeIccidKey(iccid?: string): string {
+export function normalizeIccidKey(iccid?: string): string {
   return (iccid || '').trim().replace(/f+$/i, '').toLowerCase()
+}
+
+export function findEsimProfileByIccid(
+  deviceId?: string,
+  iccid?: string,
+  profiles?: EsimProfile[]
+): EsimProfile | null {
+  const norm = normalizeIccidKey(iccid)
+  if (!norm || !profiles?.length) return null
+  if (deviceId) {
+    const exact = profiles.find((p) => p.deviceId === deviceId && normalizeIccidKey(p.iccid) === norm)
+    if (exact) return exact
+  }
+  return profiles.find((p) => normalizeIccidKey(p.iccid) === norm) ?? null
 }
 
 export function findActiveEsimProfile(device?: Device | null, profiles?: EsimProfile[]): EsimProfile | null {
@@ -284,7 +298,7 @@ export function sanitizeCsvCell(value: unknown): string {
 
 export function statusClass(status: string) {
   if (['online', 'success', 'enabled', 'succeeded', 'completed', 'registered', 'active'].includes(status)) return 'ok'
-  if (['retrying', 'running', 'pending', 'claimed', 'submitted_unconfirmed', 'connecting', 'authenticating', 'reconnecting', 'ringing', 'dialing', 'early_media', 'action_required'].includes(status)) return 'warn'
+  if (['retrying', 'running', 'pending', 'claimed', 'submitted_unconfirmed', 'connecting', 'authenticating', 'reconnecting', 'ringing', 'dialing', 'early_media', 'action_required', 'switch_limited'].includes(status)) return 'warn'
   if (['offline', 'failed', 'timed_out', 'error', 'missed'].includes(status)) return 'danger'
   return 'gray'
 }

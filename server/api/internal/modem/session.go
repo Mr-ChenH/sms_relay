@@ -62,7 +62,7 @@ func (e *cmgsRejectedError) Error() string {
 }
 
 const (
-	apduExclusiveWatchdog   = 60 * time.Second
+	apduExclusiveWatchdog   = 10 * time.Minute
 	orphanSegmentMaxAge     = 5 * time.Minute
 	multipartClusterMaxSpan = 30 * time.Minute
 )
@@ -85,6 +85,8 @@ type SlotSession struct {
 	reservedSIMCh atomic.Int32
 
 	active                atomic.Bool
+	authSwitchInProgress  atomic.Bool
+	activeAuthCardHolds   atomic.Int32
 	concatSeq             atomic.Uint32
 	forceDualSMSScan      atomic.Bool
 	smsScanSeq            atomic.Uint32
@@ -99,36 +101,38 @@ type SlotSession struct {
 	lifecycleMu           sync.Mutex
 	done                  chan struct{}
 
-	stateMu           sync.RWMutex
-	modemModel        string
-	driver            ModemDriver
-	imei              string
-	imeiProbed        bool
-	simAbsent         bool
-	iccid             string
-	imsi              string
-	eid               string
-	esimInfo          esim.EUICCInfo
-	operator          string
-	activeProfileHint string
-	csca              string
-	detectedPhone     string
-	lastCLIP          string
-	csq               int
-	rssi              int
-	atFailStreak      int
-	esimSupported     bool
-	simAPDUState      model.CapabilityState
-	esimState         model.CapabilityState
-	smsSendReady      bool
-	smsRecvReady      bool
-	smsStorage        string
-	smsStorages       []string
-	smsReadyNote      string
-	onIdentityPromote func(ss *SlotSession, oldDeviceID, imei string) (string, bool)
-	onCellularCall    func(CellularCallEvent)
-	imsSMSSender      func(ctx context.Context, deviceID, phone, body string, preferIMS bool) (string, bool, error)
-	onProfileSwitched func(deviceID, iccid string)
+	stateMu             sync.RWMutex
+	modemModel          string
+	driver              ModemDriver
+	imei                string
+	imeiProbed          bool
+	simAbsent           bool
+	iccid               string
+	imsi                string
+	eid                 string
+	esimInfo            esim.EUICCInfo
+	operator            string
+	activeProfileHint   string
+	csca                string
+	detectedPhone       string
+	lastCLIP            string
+	csq                 int
+	rssi                int
+	atFailStreak        int
+	esimSupported       bool
+	simAPDUState        model.CapabilityState
+	esimState           model.CapabilityState
+	smsSendReady        bool
+	smsRecvReady        bool
+	smsStorage          string
+	smsStorages         []string
+	smsReadyNote        string
+	onIdentityPromote   func(ss *SlotSession, oldDeviceID, imei string) (string, bool)
+	onCellularCall      func(CellularCallEvent)
+	imsSMSSender        func(ctx context.Context, deviceID, phone, body string, preferIMS bool) (string, bool, error)
+	imsSMSLineSender    func(ctx context.Context, deviceID, targetICCID, phone, body string, preferIMS bool) (string, bool, error)
+	onProfileSwitched   func(deviceID, iccid string)
+	onProfileSwitchedEx func(deviceID, iccid string, manual bool)
 }
 
 type wireEngine struct {
@@ -563,10 +567,56 @@ func (s *SlotSession) SetIMSSMSSender(fn func(ctx context.Context, deviceID, pho
 	s.stateMu.Unlock()
 }
 
+func (s *SlotSession) SetIMSSMSLineSender(fn func(ctx context.Context, deviceID, targetICCID, phone, body string, preferIMS bool) (string, bool, error)) {
+	s.stateMu.Lock()
+	s.imsSMSLineSender = fn
+	s.stateMu.Unlock()
+}
+
 func (s *SlotSession) SetProfileSwitchedHandler(fn func(deviceID, iccid string)) {
 	s.stateMu.Lock()
 	s.onProfileSwitched = fn
 	s.stateMu.Unlock()
+}
+
+func (s *SlotSession) SetProfileSwitchedExHandler(fn func(deviceID, iccid string, manual bool)) {
+	s.stateMu.Lock()
+	s.onProfileSwitchedEx = fn
+	s.stateMu.Unlock()
+}
+
+func normalizeSessionICCID(raw string) string {
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "Ff"))
+}
+
+func (s *SlotSession) notifyProfileSwitched(devID, iccid string, manual bool) {
+	s.stateMu.RLock()
+	exFn := s.onProfileSwitchedEx
+	baseFn := s.onProfileSwitched
+	s.stateMu.RUnlock()
+	if exFn != nil {
+		exFn(devID, iccid, manual)
+		return
+	}
+	if baseFn != nil {
+		baseFn(devID, iccid)
+	}
+}
+
+func (s *SlotSession) invokeIMSSMSSender(ctx context.Context, deviceID, targetICCID, phone, body string, preferIMS bool) (string, bool, bool, error) {
+	s.stateMu.RLock()
+	lineFn := s.imsSMSLineSender
+	baseFn := s.imsSMSSender
+	s.stateMu.RUnlock()
+	if lineFn != nil {
+		msg, used, err := lineFn(ctx, deviceID, targetICCID, phone, body, preferIMS)
+		return msg, used, true, err
+	}
+	if baseFn != nil {
+		msg, used, err := baseFn(ctx, deviceID, phone, body, preferIMS)
+		return msg, used, true, err
+	}
+	return "", false, false, nil
 }
 
 // Start probes whether a physical 4G modem is attached to this UART slot,
@@ -734,6 +784,16 @@ func (s *SlotSession) Stop() {
 	if doneCh != nil {
 		close(doneCh)
 	}
+	if wasActive {
+		s.stateMu.Lock()
+		s.lastCLIP = ""
+		cb := s.onCellularCall
+		devID := s.deviceID
+		s.stateMu.Unlock()
+		if cb != nil && devID != "" && !s.IsIdentityProvisional() {
+			cb(CellularCallEvent{DeviceID: devID, State: "ended", Cause: "终端离线"})
+		}
+	}
 	if wasActive && !s.IsIdentityProvisional() {
 		_ = s.store.MarkTerminalOffline(s.DeviceID())
 	}
@@ -764,6 +824,26 @@ func (s *SlotSession) EnqueueCommand(cmd model.DeviceCommand) bool {
 		}
 		return false
 	}
+}
+
+// AcquireAuthCardHold marks an active VoWiFi EAP-AKA card lease on this slot so conflicting
+// manual card/power commands do not reset the modem mid-authentication.
+func (s *SlotSession) AcquireAuthCardHold() {
+	if s != nil {
+		s.activeAuthCardHolds.Add(1)
+	}
+}
+
+func (s *SlotSession) ReleaseAuthCardHold() {
+	if s != nil {
+		if s.activeAuthCardHolds.Add(-1) < 0 {
+			s.activeAuthCardHolds.Store(0)
+		}
+	}
+}
+
+func (s *SlotSession) HasActiveAuthCardHold() bool {
+	return s != nil && s.activeAuthCardHolds.Load() > 0
 }
 
 // IsAPDUExclusive returns true while an LPA eSIM download session is active,
@@ -876,7 +956,7 @@ func (s *SlotSession) handleURCLine(line string) {
 		if cb != nil {
 			cb(CellularCallEvent{DeviceID: s.deviceID, State: "active", Direction: "outgoing"})
 		}
-	case trimmed == "NO CARRIER" || trimmed == "BUSY" || trimmed == "NO ANSWER":
+	case isCellularCallEndURC(trimmed):
 		s.stateMu.Lock()
 		s.lastCLIP = ""
 		cb := s.onCellularCall
@@ -1296,6 +1376,7 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 	needIMEI := s.imei == "" && !s.imeiProbed
 	s.imeiProbed = true
 	esimActive := s.esimSupported
+	esimUnknown := s.esimState == "" || s.esimState == model.CapabilityUnknown
 	expectedEsimICCID := strings.TrimRight(strings.TrimSpace(s.iccid), "Ff")
 	s.stateMu.Unlock()
 
@@ -1328,6 +1409,15 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 	}
 	// On an eUICC, switching to an invalid/expired/uninitialized profile can leave AT+CPIN? non-READY
 	// while the modem still serves stale ICCID / AT+CNUM values from the previous profile.
+	// Retry eSIM capability & profile sync if initial cold-boot probe hit a transient SIM-busy state.
+	if !esimActive && esimUnknown && !simRemoved && cpinReady {
+		if s.syncEsimProfilesLocked(ctx) == nil {
+			s.stateMu.RLock()
+			esimActive = s.esimSupported
+			expectedEsimICCID = strings.TrimRight(strings.TrimSpace(s.iccid), "Ff")
+			s.stateMu.RUnlock()
+		}
+	}
 	esimSimUnavailable := esimActive && !cpinReady && !simRemoved
 
 	iccid := ""
@@ -1416,7 +1506,6 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 	s.csq = csq
 	s.rssi = rssi
 	nextICCID := strings.TrimRight(strings.TrimSpace(s.iccid), "Ff")
-	switchedHook := s.onProfileSwitched
 	devID := s.deviceID
 	rawNextICCID := s.iccid
 	s.stateMu.Unlock()
@@ -1430,8 +1519,8 @@ func (s *SlotSession) refreshIdentityLocked(ctx context.Context) bool {
 			}
 		}
 	}
-	if switchedHook != nil && prevICCID != "" && !strings.EqualFold(prevICCID, nextICCID) {
-		switchedHook(devID, rawNextICCID)
+	if prevICCID != "" && !strings.EqualFold(prevICCID, nextICCID) && !s.authSwitchInProgress.Load() {
+		s.notifyProfileSwitched(devID, rawNextICCID, true)
 	}
 	return true
 }
@@ -2276,29 +2365,48 @@ func (s *SlotSession) executeSendSMSCommandLocked(ctx context.Context, cmd model
 	if phone == "" || strings.TrimSpace(body) == "" {
 		return "failed", "missing phone or body"
 	}
-	s.stateMu.RLock()
-	imsSender := s.imsSMSSender
-	s.stateMu.RUnlock()
-	if imsSender != nil {
-		if imsMsg, used, imsErr := imsSender(ctx, s.DeviceID(), phone, body, true); used {
-			if imsErr == nil {
-				s.logInfo(imsMsg)
-				return "succeeded", imsMsg
-			}
-			if !allowSMSChannelFallback(imsErr) {
-				s.logWarn("Wi-Fi Calling 优先发信结果未知，禁止自动回退蜂窝通道: " + imsErr.Error())
-				if isUnconfirmedSMSError(imsErr) {
-					return "submitted_unconfirmed", imsErr.Error() + "；IMS 短信已尝试提交，但未收到运营商确认，请勿立即重复发送"
-				}
-				return "failed", imsErr.Error()
-			}
-			s.logWarn("Wi-Fi Calling 优先发信被明确拒绝或未提交，回退蜂窝通道: " + imsErr.Error())
+	targetICCID := strArg("iccid")
+	wantNorm := normalizeSessionICCID(targetICCID)
+	slotICCID := s.ICCID()
+	slotNorm := normalizeSessionICCID(slotICCID)
+	standbyTarget := wantNorm != "" && wantNorm != slotNorm
+
+	if standbyTarget {
+		// Target is a background standby eSIM profile: send strictly over its Resident VoWiFi tunnel
+		// and NEVER fall back to the physically active cellular SIM (preventing wrong-number/wrong-card billing).
+		imsMsg, used, hasSender, imsErr := s.invokeIMSSMSSender(ctx, s.DeviceID(), targetICCID, phone, body, true)
+		if !hasSender || !used {
+			return "failed", "目标后台 eSIM 号码当前未连接 Wi-Fi Calling，请先连接该号码的 Wi-Fi Calling 或在 eSIM 页面切换至蜂窝启用状态"
 		}
+		if imsErr == nil {
+			s.logInfo(imsMsg)
+			return "succeeded", imsMsg
+		}
+		if isUnconfirmedSMSError(imsErr) {
+			return "submitted_unconfirmed", imsErr.Error() + "；IMS 短信已尝试提交，但未收到运营商确认，请勿立即重复发送"
+		}
+		return "failed", imsErr.Error()
+	}
+
+	effectiveICCID := firstNonEmptyText(targetICCID, slotICCID)
+	if imsMsg, used, hasSender, imsErr := s.invokeIMSSMSSender(ctx, s.DeviceID(), effectiveICCID, phone, body, true); hasSender && used {
+		if imsErr == nil {
+			s.logInfo(imsMsg)
+			return "succeeded", imsMsg
+		}
+		if !allowSMSChannelFallback(imsErr) {
+			s.logWarn("Wi-Fi Calling 优先发信结果未知，禁止自动回退蜂窝通道: " + imsErr.Error())
+			if isUnconfirmedSMSError(imsErr) {
+				return "submitted_unconfirmed", imsErr.Error() + "；IMS 短信已尝试提交，但未收到运营商确认，请勿立即重复发送"
+			}
+			return "failed", imsErr.Error()
+		}
+		s.logWarn("Wi-Fi Calling 优先发信被明确拒绝或未提交，回退蜂窝通道: " + imsErr.Error())
 	}
 	msg, err := s.sendSMSLocked(ctx, phone, body, strArg("smsc"))
 	if err != nil {
-		if imsSender != nil && allowSMSChannelFallback(err) {
-			if imsMsg, used, imsErr := imsSender(ctx, s.DeviceID(), phone, body, false); used {
+		if allowSMSChannelFallback(err) {
+			if imsMsg, used, hasSender, imsErr := s.invokeIMSSMSSender(ctx, s.DeviceID(), effectiveICCID, phone, body, false); hasSender && used {
 				if imsErr == nil {
 					s.logInfo(imsMsg)
 					return "succeeded", imsMsg
@@ -2328,6 +2436,14 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 			return strings.TrimSpace(sVal)
 		}
 		return ""
+	}
+
+	switch cmd.Type {
+	case "modem_poweroff", "modem_hardreset", "modem_airplane_toggle",
+		"esim_enable_profile", "esim_disable_profile", "esim_delete_profile":
+		if s.HasActiveAuthCardHold() {
+			return false, "当前插槽正在使用 SIM 卡完成 Wi-Fi Calling 鉴权，请等待几秒鉴权释放后再执行此操作"
+		}
 	}
 
 	switch cmd.Type {
@@ -2530,47 +2646,12 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 		if iccid == "" {
 			return false, "missing target iccid"
 		}
-		needsReset, err := s.esimClient.SwitchProfile(ctx, iccid)
+		isManual := strArg("keepaliveRunId") == ""
+		summary, err := s.enableEsimProfileLocked(ctx, iccid, isManual)
 		if err != nil {
-			if strings.Contains(err.Error(), "不是禁用状态") && s.verifyProfileEnabledLocked(ctx, iccid) {
-				_ = s.syncEsimProfilesLocked(ctx)
-				s.configureSMSModeLocked(ctx)
-				s.refreshIdentityLocked(ctx)
-				return true, "profile already enabled and verified"
-			}
-			return false, "profile enable failed: " + err.Error()
+			return false, err.Error()
 		}
-
-		time.Sleep(2 * time.Second)
-		if needsReset || !s.verifyProfileEnabledLocked(ctx, iccid) {
-			_ = s.probeAndInitLocked(ctx, true)
-			time.Sleep(1500 * time.Millisecond)
-			if !s.verifyProfileEnabledLocked(ctx, iccid) {
-				_ = s.syncEsimProfilesLocked(ctx)
-				return false, "profile switch accepted, but target profile is still not enabled after modem reset"
-			}
-		}
-
-		// Always re-apply PDU/CNMI mode and refresh CSCA/IMSI/operator after UICC refresh
-		s.configureSMSModeLocked(ctx)
-		s.stateMu.Lock()
-		s.csca = ""
-		s.imsi = ""
-		s.detectedPhone = ""
-		s.operator = ""
-		s.stateMu.Unlock()
-		_ = s.syncEsimProfilesLocked(ctx)
-		s.refreshIdentityLocked(ctx)
-		s.pushHeartbeat()
-		s.stateMu.RLock()
-		switchedHook := s.onProfileSwitched
-		newICCID := s.iccid
-		devID := s.deviceID
-		s.stateMu.RUnlock()
-		if switchedHook != nil {
-			switchedHook(devID, newICCID)
-		}
-		return true, "profile enabled and verified"
+		return true, summary
 
 	case "esim_disable_profile":
 		iccid := strArg("iccid")
@@ -2588,13 +2669,10 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 		s.refreshIdentityLocked(ctx)
 		s.pushHeartbeat()
 		s.stateMu.RLock()
-		switchedHook := s.onProfileSwitched
 		remICCID := s.iccid
 		devID := s.deviceID
 		s.stateMu.RUnlock()
-		if switchedHook != nil {
-			switchedHook(devID, remICCID)
-		}
+		s.notifyProfileSwitched(devID, remICCID, true)
 		return true, "profile disabled"
 
 	case "esim_delete_profile":
@@ -2608,12 +2686,11 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 		_ = s.syncEsimProfilesLocked(ctx)
 		s.pushHeartbeat()
 		s.stateMu.RLock()
-		switchedHook := s.onProfileSwitched
 		remICCID := s.iccid
 		devID := s.deviceID
 		s.stateMu.RUnlock()
-		if switchedHook != nil && remICCID == "" {
-			switchedHook(devID, "")
+		if remICCID == "" {
+			s.notifyProfileSwitched(devID, "", true)
 		}
 		return true, "profile deleted"
 
@@ -2622,13 +2699,113 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 	}
 }
 
+// SwitchProfileForAuth switches the physical eUICC profile under slot opMu so VoWiFi EAP-AKA
+// authentication can temporarily borrow a standby profile without disrupting resident tunnels.
+func (s *SlotSession) SwitchProfileForAuth(ctx context.Context, targetICCID string) error {
+	wantNorm := normalizeSessionICCID(targetICCID)
+	if wantNorm == "" {
+		return errors.New("目标 eSIM Profile ICCID 不能为空")
+	}
+	if !s.IsActive() {
+		return errors.New("目标模组插槽当前离线")
+	}
+	if s.IsAPDUExclusive() {
+		return errors.New("当前插槽正在下载 eSIM Profile，暂缓借卡切换")
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if !s.IsActive() {
+		return errors.New("目标模组插槽当前离线")
+	}
+	if s.IsAPDUExclusive() {
+		return errors.New("当前插槽正在下载 eSIM Profile，暂缓借卡切换")
+	}
+	if normalizeSessionICCID(s.ICCID()) == wantNorm && s.verifyProfileEnabledLocked(ctx, targetICCID) {
+		return nil
+	}
+	_, err := s.enableEsimProfileLocked(ctx, targetICCID, false)
+	return err
+}
+
+func (s *SlotSession) enableEsimProfileLocked(ctx context.Context, iccid string, manual bool) (string, error) {
+	s.authSwitchInProgress.Store(true)
+	defer s.authSwitchInProgress.Store(false)
+
+	targetID := strings.TrimSpace(iccid)
+	wantNorm := normalizeSessionICCID(targetID)
+	if profiles, listErr := s.esimClient.ListProfiles(ctx); listErr == nil && wantNorm != "" {
+		for _, p := range profiles {
+			if normalizeSessionICCID(p.ICCID) == wantNorm {
+				targetID = p.ICCID
+				if p.State == "enabled" {
+					_ = s.syncEsimProfilesLocked(ctx)
+					s.configureSMSModeLocked(ctx)
+					s.refreshIdentityLocked(ctx)
+					s.pushHeartbeat()
+					return "profile already enabled and verified", nil
+				}
+				break
+			}
+		}
+	}
+
+	needsReset, err := s.esimClient.SwitchProfile(ctx, targetID)
+	if err != nil {
+		if strings.Contains(err.Error(), "不是禁用状态") && s.verifyProfileEnabledLocked(ctx, targetID) {
+			_ = s.syncEsimProfilesLocked(ctx)
+			s.configureSMSModeLocked(ctx)
+			s.refreshIdentityLocked(ctx)
+			s.pushHeartbeat()
+			return "profile already enabled and verified", nil
+		}
+		return "", errors.New("profile enable failed: " + err.Error())
+	}
+
+	select {
+	case <-time.After(2 * time.Second):
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	if needsReset || !s.verifyProfileEnabledLocked(ctx, targetID) {
+		_ = s.probeAndInitLocked(ctx, true)
+		select {
+		case <-time.After(1500 * time.Millisecond):
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		if !s.verifyProfileEnabledLocked(ctx, targetID) {
+			_ = s.syncEsimProfilesLocked(ctx)
+			return "", errors.New("profile switch accepted, but target profile is still not enabled after modem reset")
+		}
+	}
+
+	// Always re-apply PDU/CNMI mode and refresh CSCA/IMSI/operator after UICC refresh
+	s.configureSMSModeLocked(ctx)
+	s.stateMu.Lock()
+	s.csca = ""
+	s.imsi = ""
+	s.detectedPhone = ""
+	s.operator = ""
+	s.stateMu.Unlock()
+	_ = s.syncEsimProfilesLocked(ctx)
+	s.refreshIdentityLocked(ctx)
+	s.pushHeartbeat()
+	s.stateMu.RLock()
+	newICCID := s.iccid
+	devID := s.deviceID
+	s.stateMu.RUnlock()
+	s.notifyProfileSwitched(devID, newICCID, manual)
+	return "profile enabled and verified", nil
+}
+
 func (s *SlotSession) verifyProfileEnabledLocked(ctx context.Context, id string) bool {
 	profiles, err := s.esimClient.ListProfiles(ctx)
 	if err != nil {
 		return false
 	}
+	wantNorm := normalizeSessionICCID(id)
 	for _, p := range profiles {
-		if p.ICCID == id || p.AID == id {
+		if p.ICCID == id || p.AID == id || (wantNorm != "" && normalizeSessionICCID(p.ICCID) == wantNorm) {
 			return p.State == "enabled"
 		}
 	}

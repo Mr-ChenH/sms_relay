@@ -248,15 +248,17 @@ type EsimProfile struct {
 	PhoneNumberConflict      string    `json:"phoneNumberConflict"`
 	ProfileName              string    `json:"profileName"`
 	State                    string    `json:"state"`
+	CellularAnchor           bool      `json:"cellularAnchor,omitempty"`
 	Available                bool      `json:"available"`
 	MissingSince             time.Time `json:"missingSince,omitempty"`
 	LastSeenAt               time.Time `json:"lastSeenAt"`
 }
 
 type UpdateEsimProfileRequest struct {
-	Country     string `json:"country"`
-	PhoneNumber string `json:"phoneNumber"`
-	SMSC        string `json:"smsc"`
+	Country        string `json:"country"`
+	PhoneNumber    string `json:"phoneNumber"`
+	SMSC           string `json:"smsc"`
+	CellularAnchor *bool  `json:"cellularAnchor,omitempty"`
 }
 
 type EsimTaskEvent struct {
@@ -319,6 +321,7 @@ type EsimKeepaliveRun struct {
 	Phone                string    `json:"phone"`
 	Message              string    `json:"message"`
 	TargetIDs            []string  `json:"targetIds"`
+	VoWiFiShortcut       bool      `json:"vowifiShortcut,omitempty"`
 	Stage                string    `json:"stage"`
 	CommandID            string    `json:"commandId"`
 	SMSResult            string    `json:"smsResult"`
@@ -397,6 +400,7 @@ type Alert struct {
 
 type SendSMSRequest struct {
 	DeviceID string `json:"deviceId"`
+	ICCID    string `json:"iccid,omitempty"`
 	Phone    string `json:"phone"`
 	Body     string `json:"body"`
 }
@@ -526,6 +530,8 @@ type TerminalCommandResultRequest struct {
 
 type VoWiFiConfig struct {
 	DeviceID           string    `json:"deviceId"`
+	ICCID              string    `json:"iccid,omitempty"`
+	Resident           bool      `json:"resident"`
 	Enabled            bool      `json:"enabled"`
 	AutoSMSOverIMS     bool      `json:"autoSmsOverIms"`
 	IMEI               string    `json:"imei,omitempty"`
@@ -543,10 +549,23 @@ type VoWiFiConfig struct {
 	UpdatedAt          time.Time `json:"updatedAt"`
 }
 
+type VoWiFiActionRequest struct {
+	ICCID string `json:"iccid,omitempty"`
+}
+
 type VoWiFiStateSnapshot struct {
+	LineKey        string    `json:"lineKey,omitempty"`
 	DeviceID       string    `json:"deviceId"`
 	DeviceName     string    `json:"deviceName"`
+	ProfileID      string    `json:"profileId,omitempty"`
+	ProfileName    string    `json:"profileName,omitempty"`
+	PhoneNumber    string    `json:"phoneNumber,omitempty"`
 	Enabled        bool      `json:"enabled"`
+	Resident       bool      `json:"resident"`
+	CardActive     bool      `json:"cardActive"`
+	DetachedCard   bool      `json:"detachedCard,omitempty"`
+	AuthQueued     bool      `json:"authQueued,omitempty"`
+	SwitchLimited  bool      `json:"switchLimited,omitempty"`
 	Status         string    `json:"status"`
 	Active         bool      `json:"active"`
 	ICCID          string    `json:"iccid,omitempty"`
@@ -584,6 +603,8 @@ type CallRecord struct {
 	ID               string                  `json:"id"`
 	DeviceID         string                  `json:"deviceId"`
 	DeviceName       string                  `json:"deviceName"`
+	ICCID            string                  `json:"iccid,omitempty"`
+	LineLabel        string                  `json:"lineLabel,omitempty"`
 	Channel          string                  `json:"channel"`
 	Direction        string                  `json:"direction"`
 	RemoteNumber     string                  `json:"remoteNumber"`
@@ -634,6 +655,7 @@ type CallTranslationTestResult struct {
 
 type DialCallRequest struct {
 	DeviceID string `json:"deviceId"`
+	ICCID    string `json:"iccid,omitempty"`
 	Channel  string `json:"channel"`
 	Number   string `json:"number"`
 }
@@ -644,6 +666,7 @@ type CallDTMFRequest struct {
 
 type USSDRequest struct {
 	DeviceID string `json:"deviceId"`
+	ICCID    string `json:"iccid,omitempty"`
 	Channel  string `json:"channel"`
 	Code     string `json:"code"`
 	Reply    bool   `json:"reply,omitempty"`
@@ -652,6 +675,8 @@ type USSDRequest struct {
 
 type USSDResponse struct {
 	DeviceID     string    `json:"deviceId"`
+	ICCID        string    `json:"iccid,omitempty"`
+	LineLabel    string    `json:"lineLabel,omitempty"`
 	Channel      string    `json:"channel"`
 	Text         string    `json:"text"`
 	Closed       bool      `json:"closed"`

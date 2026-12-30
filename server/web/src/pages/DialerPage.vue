@@ -9,7 +9,6 @@ import type {
   CallTranslationTestResult,
   Device,
   EsimProfile,
-  USSDResponse,
   VoWiFiConfig,
   VoWiFiStateSnapshot
 } from '../types'
@@ -25,11 +24,14 @@ import {
   formatTime,
   getCallAnswerSupport,
   getDeviceCellularVoiceState,
+  normalizeIccidKey,
+  profileDisplayPhone,
   shortDeviceName,
   statusClass
 } from '../utils/ui'
 
 const selectedDeviceId = defineModel<string>('selectedDeviceId', { required: true })
+const selectedIccid = defineModel<string>('selectedIccid', { default: '' })
 const dialNumber = defineModel<string>('dialNumber', { required: true })
 const dialChannel = defineModel<'auto' | 'vowifi' | 'cellular'>('dialChannel', { required: true })
 
@@ -74,8 +76,6 @@ const props = defineProps<{
   audioStatus: AudioBridgeStatus
   dialBusy: boolean
   vowifiBusy: boolean
-  ussdBusy: boolean
-  ussdResponse: USSDResponse | null
   translationConfig: CallTranslationConfig
   translationBusy: boolean
   translationToggling: boolean
@@ -94,10 +94,9 @@ const emit = defineEmits<{
   keypadPress: [key: string]
   deleteCall: [callId: string]
   saveVoWiFi: [config: VoWiFiConfig]
-  connectVoWiFi: [deviceId: string]
-  disconnectVoWiFi: [deviceId: string]
-  sendUssd: [code: string, reply: boolean, cancel: boolean]
-  jumpSms: [deviceId: string, phone: string]
+  connectVoWiFi: [deviceId: string, iccid?: string]
+  disconnectVoWiFi: [deviceId: string, iccid?: string]
+  jumpSms: [deviceId: string, phone: string, iccid?: string]
   openSettings: []
   openToolsUssd: [code: string]
 }>()
@@ -354,10 +353,227 @@ async function copyCallTranscript(call: CallRecord) {
   }
 }
 
+interface SlotLineOption {
+  iccid: string
+  normIccid: string
+  title: string
+  phone: string
+  isCardActive: boolean
+  badgeLabel: string
+  dotTone: 'vowifi' | 'cellular' | 'busy' | 'idle'
+  profile: EsimProfile | null
+  vowifiState: VoWiFiStateSnapshot | null
+  vowifiConfig: VoWiFiConfig | null
+}
+
 const currentDevice = computed(() => props.devices.find((d) => d.id === selectedDeviceId.value) ?? props.devices[0] ?? null)
-const currentState = computed<VoWiFiStateSnapshot | null>(
-  () => props.vowifiStates.find((s) => s.deviceId === currentDevice.value?.id) ?? null
+const cellularVoiceState = computed<'supported' | 'unsupported' | 'unknown'>(() => getDeviceCellularVoiceState(currentDevice.value))
+const isDataOnlyCellularModem = computed(() => cellularVoiceState.value === 'unsupported')
+const isCellularVoiceUnknown = computed(() => cellularVoiceState.value === 'unknown')
+
+const slotLines = computed<SlotLineOption[]>(() => {
+  const dev = currentDevice.value
+  if (!dev) return []
+  const devNorm = normalizeIccidKey(dev.iccid)
+  const seen = new Set<string>()
+  const out: SlotLineOption[] = []
+
+  const buildOption = (iccidRaw: string, profile: EsimProfile | null, fallbackState?: VoWiFiStateSnapshot): SlotLineOption | null => {
+    const norm = normalizeIccidKey(iccidRaw)
+    if (!norm || seen.has(norm)) return null
+    seen.add(norm)
+    const isCardActive = Boolean(devNorm && norm === devNorm)
+    const vwState =
+      props.vowifiStates.find((s) => s.deviceId === dev.id && normalizeIccidKey(s.iccid) === norm) ??
+      fallbackState ??
+      null
+    const vwCfg =
+      props.vowifiConfigs.find((c) => c.deviceId === dev.id && normalizeIccidKey(c.iccid) === norm) ?? null
+    const title =
+      profile?.nickname ||
+      profile?.profileName ||
+      profile?.provider ||
+      vwState?.profileName ||
+      (isCardActive ? dev.operator || '当前激活卡' : `卡号 …${iccidRaw.slice(-4)}`)
+    const phone =
+      (profile ? profileDisplayPhone(profile) : '') ||
+      vwState?.phoneNumber ||
+      (isCardActive ? dev.phoneNumber || '' : '')
+
+    let badgeLabel = '待机'
+    let dotTone: SlotLineOption['dotTone'] = 'idle'
+    if (vwState?.active && isCardActive) {
+      badgeLabel = '蜂窝 + VoWiFi'
+      dotTone = 'vowifi'
+    } else if (vwState?.active) {
+      badgeLabel = 'VoWiFi 常驻'
+      dotTone = 'vowifi'
+    } else if (vwState?.switchLimited || vwState?.status === 'switch_limited') {
+      badgeLabel = '护卡熔断'
+      dotTone = 'busy'
+    } else if (vwState?.authQueued) {
+      badgeLabel = '排队借卡'
+      dotTone = 'busy'
+    } else if (['connecting', 'authenticating', 'reconnecting'].includes(vwState?.status || '')) {
+      badgeLabel = vwState?.status === 'authenticating' ? '借卡鉴权中' : '握手中'
+      dotTone = 'busy'
+    } else if (isCardActive) {
+      badgeLabel = '4G 蜂窝驻网'
+      dotTone = 'cellular'
+    } else if (vwCfg?.enabled) {
+      badgeLabel = '待连接'
+    }
+
+    return {
+      iccid: iccidRaw,
+      normIccid: norm,
+      title,
+      phone,
+      isCardActive,
+      badgeLabel,
+      dotTone,
+      profile,
+      vowifiState: vwState,
+      vowifiConfig: vwCfg
+    }
+  }
+
+  const unavailableNorms = new Set<string>()
+  for (const p of props.profiles || []) {
+    if (p.deviceId === dev.id && p.available === false) {
+      const n = normalizeIccidKey(p.iccid)
+      if (n) unavailableNorms.add(n)
+    }
+  }
+
+  for (const p of props.profiles || []) {
+    if (p.deviceId === dev.id && p.available !== false && p.iccid) {
+      const opt = buildOption(p.iccid, p)
+      if (opt) out.push(opt)
+    }
+  }
+  for (const st of props.vowifiStates) {
+    if (st.deviceId === dev.id && st.iccid && !unavailableNorms.has(normalizeIccidKey(st.iccid))) {
+      const opt = buildOption(st.iccid, null, st)
+      if (opt) out.push(opt)
+    }
+  }
+  if (dev.iccid && !unavailableNorms.has(normalizeIccidKey(dev.iccid))) {
+    const opt = buildOption(dev.iccid, null)
+    if (opt) out.push(opt)
+  }
+  return out
+})
+
+const lastWatchedDialerDevId = ref('')
+const lastWatchedSelectedIccid = ref('')
+
+watch(
+  [() => currentDevice.value?.id, slotLines],
+  ([devId, lines]) => {
+    if (!devId) return
+    const devSwitched = lastWatchedDialerDevId.value !== '' && lastWatchedDialerDevId.value !== devId
+    const callerExplicitlyChangedIccid = selectedIccid.value !== lastWatchedSelectedIccid.value
+    lastWatchedDialerDevId.value = devId
+
+    if (devSwitched && !callerExplicitlyChangedIccid) {
+      // User switched physical device in topbar picker: reset channel to 'auto' and select the new slot's preferred line
+      if (dialChannel.value !== 'auto') {
+        dialChannel.value = 'auto'
+      }
+      const preferred =
+        lines.find((l) => l.vowifiState?.active && l.isCardActive) ||
+        (isDataOnlyCellularModem.value
+          ? lines.find((l) => l.vowifiState?.active) || lines.find((l) => l.isCardActive)
+          : lines.find((l) => l.isCardActive) || lines.find((l) => l.vowifiState?.active)) ||
+        lines[0]
+      selectedIccid.value = preferred?.iccid || currentDevice.value?.iccid || ''
+      lastWatchedSelectedIccid.value = selectedIccid.value
+      return
+    }
+
+    if (lines.length === 0) {
+      if (!selectedIccid.value && currentDevice.value?.iccid) {
+        selectedIccid.value = currentDevice.value.iccid
+      }
+      lastWatchedSelectedIccid.value = selectedIccid.value
+      return
+    }
+    const curNorm = normalizeIccidKey(selectedIccid.value)
+    if (curNorm && lines.some((l) => l.normIccid === curNorm)) {
+      lastWatchedSelectedIccid.value = selectedIccid.value
+      return
+    }
+    // Preserve explicit standby iccid (e.g. from openDialerForProfile) while eSIM profiles for this slot are still loading
+    const hasLoadedDeviceProfiles = (props.profiles || []).some((p) => p.deviceId === devId)
+    if (curNorm && !hasLoadedDeviceProfiles && (props.profiles || []).length === 0) {
+      lastWatchedSelectedIccid.value = selectedIccid.value
+      return
+    }
+    const preferred =
+      lines.find((l) => l.vowifiState?.active && l.isCardActive) ||
+      (isDataOnlyCellularModem.value
+        ? lines.find((l) => l.vowifiState?.active) || lines.find((l) => l.isCardActive)
+        : lines.find((l) => l.isCardActive) || lines.find((l) => l.vowifiState?.active)) ||
+      lines[0]
+    if (preferred) {
+      selectedIccid.value = preferred.iccid
+    }
+    lastWatchedSelectedIccid.value = selectedIccid.value
+  },
+  { immediate: true }
 )
+
+const selectedLine = computed<SlotLineOption | null>(() => {
+  const lines = slotLines.value
+  if (lines.length === 0) return null
+  const curNorm = normalizeIccidKey(selectedIccid.value)
+  if (curNorm) {
+    const matched = lines.find((l) => l.normIccid === curNorm)
+    if (matched) return matched
+  }
+  return lines[0]
+})
+
+const effectiveLineIccid = computed(() => selectedLine.value?.iccid || selectedIccid.value || currentDevice.value?.iccid || '')
+
+const activeSlotVoWiFiCount = computed(() =>
+  props.vowifiStates.filter((s) => s.deviceId === currentDevice.value?.id && s.active).length
+)
+
+const currentState = computed<VoWiFiStateSnapshot | null>(() => {
+  const devId = currentDevice.value?.id
+  if (!devId) return null
+  const norm = normalizeIccidKey(effectiveLineIccid.value)
+  if (norm) {
+    const exact = props.vowifiStates.find((s) => s.deviceId === devId && normalizeIccidKey(s.iccid) === norm)
+    if (exact) return exact
+  }
+  if (slotLines.value.length <= 1) {
+    return props.vowifiStates.find((s) => s.deviceId === devId) ?? null
+  }
+  return null
+})
+
+const isStandbySelectedLine = computed(() =>
+  Boolean(selectedLine.value && !selectedLine.value.isCardActive && slotLines.value.length > 1)
+)
+
+const isCurrentVoWiFiHandshaking = computed(() =>
+  Boolean(
+    currentState.value?.authQueued ||
+      ['authenticating', 'connecting', 'reconnecting'].includes(currentState.value?.status || '')
+  )
+)
+
+const isCurrentVoWiFiEnabledInactive = computed(() =>
+  Boolean(
+    !currentState.value?.active &&
+      !isCurrentVoWiFiHandshaking.value &&
+      (currentState.value?.enabled || ['action_required', 'switch_limited'].includes(currentState.value?.status || ''))
+  )
+)
+
 const safeActionUrl = computed(() => {
   const raw = (currentState.value?.actionUrl || '').trim()
   if (!raw) return ''
@@ -368,19 +584,27 @@ const safeActionUrl = computed(() => {
     return ''
   }
 })
-const cellularVoiceState = computed<'supported' | 'unsupported' | 'unknown'>(() => getDeviceCellularVoiceState(currentDevice.value))
-const isDataOnlyCellularModem = computed(() => cellularVoiceState.value === 'unsupported')
-const isCellularVoiceUnknown = computed(() => cellularVoiceState.value === 'unknown')
 const activeCallAnswerSupport = computed(() => getCallAnswerSupport(props.activeCall, props.devices))
+const canDialOverResidentVoWiFi = computed(() => Boolean(currentState.value?.active && dialChannel.value !== 'cellular'))
 const dialBlockedByDataOnly = computed(() => {
   if (isUssdPattern.value) return false
+  if (isStandbySelectedLine.value) {
+    if (dialChannel.value === 'cellular') return true
+    return !currentState.value?.active
+  }
   if (dialChannel.value === 'vowifi') return !currentState.value?.active
   if (dialChannel.value === 'cellular') return isDataOnlyCellularModem.value
   return isDataOnlyCellularModem.value && !currentState.value?.active
 })
 const dialBlockedReason = computed(() => {
+  if (isStandbySelectedLine.value && dialChannel.value === 'cellular') {
+    return '该号码当前处于后台待机，无法使用蜂窝直拨（会误用主卡号码），请切换为 Wi-Fi Calling'
+  }
+  if (isStandbySelectedLine.value && !currentState.value?.active) {
+    return '该待机号码尚未连接 Wi-Fi Calling，请先点击上方「连接 Wi-Fi Calling」借卡鉴权上线'
+  }
   if (dialChannel.value === 'vowifi' && !currentState.value?.active) {
-    return '当前插槽尚未连接 Wi-Fi Calling，请先连接或前往配置'
+    return '当前号码尚未连接 Wi-Fi Calling，请先连接或前往配置'
   }
   if (isDataOnlyCellularModem.value && !currentState.value?.active) {
     return '当前插槽为数传模组，不支持蜂窝语音，请先连接 Wi-Fi Calling'
@@ -427,7 +651,9 @@ function openWebsheetAction() {
 
 const configForm = ref<VoWiFiConfig>({
   deviceId: '',
+  iccid: '',
   enabled: false,
+  resident: true,
   autoSmsOverIms: true,
   imei: '',
   epdg: '',
@@ -442,14 +668,16 @@ const configForm = ref<VoWiFiConfig>({
   geolocationCountry: ''
 })
 
-const lastSyncedDeviceId = ref('')
+const lastSyncedConfigKey = ref('')
 const lastSyncedConfigJson = ref('')
 
-function buildConfigForm(devId: string, existing?: VoWiFiConfig): VoWiFiConfig {
+function buildConfigForm(devId: string, lineIccid: string, defaultResident: boolean, existing?: VoWiFiConfig): VoWiFiConfig {
   if (existing) {
     return {
       deviceId: devId,
+      iccid: lineIccid || existing.iccid || '',
       enabled: existing.enabled,
+      resident: existing.resident ?? defaultResident,
       autoSmsOverIms: existing.autoSmsOverIms,
       imei: existing.imei || '',
       epdg: existing.epdg || '',
@@ -466,7 +694,9 @@ function buildConfigForm(devId: string, existing?: VoWiFiConfig): VoWiFiConfig {
   }
   return {
     deviceId: devId,
+    iccid: lineIccid,
     enabled: false,
+    resident: defaultResident,
     autoSmsOverIms: true,
     imei: '',
     epdg: '',
@@ -483,17 +713,25 @@ function buildConfigForm(devId: string, existing?: VoWiFiConfig): VoWiFiConfig {
 }
 
 watch(
-  [() => currentDevice.value?.id, () => props.vowifiConfigs],
-  ([devId]) => {
+  [() => currentDevice.value?.id, () => effectiveLineIccid.value, () => props.vowifiConfigs],
+  ([devId, lineIccid]) => {
     if (!devId) return
-    const existing = props.vowifiConfigs.find((c) => c.deviceId === devId)
-    const next = buildConfigForm(devId, existing)
+    const normLine = normalizeIccidKey(lineIccid)
+    const configKey = `${devId}::${normLine}`
+    const exact = normLine
+      ? props.vowifiConfigs.find((c) => c.deviceId === devId && normalizeIccidKey(c.iccid) === normLine)
+      : undefined
+    const legacyFallback = !exact && slotLines.value.length <= 1
+      ? props.vowifiConfigs.find((c) => c.deviceId === devId && !normalizeIccidKey(c.iccid))
+      : undefined
+    const defaultResident = slotLines.value.length > 1 || Boolean(selectedLine.value?.profile)
+    const next = buildConfigForm(devId, lineIccid || '', defaultResident, exact ?? legacyFallback)
     const nextJson = JSON.stringify(next)
-    const deviceSwitched = devId !== lastSyncedDeviceId.value
-    const isDirty = lastSyncedDeviceId.value === devId && JSON.stringify(configForm.value) !== lastSyncedConfigJson.value
-    if (deviceSwitched || !isDirty) {
+    const keySwitched = configKey !== lastSyncedConfigKey.value
+    const isDirty = lastSyncedConfigKey.value === configKey && JSON.stringify(configForm.value) !== lastSyncedConfigJson.value
+    if (keySwitched || !isDirty) {
       configForm.value = next
-      lastSyncedDeviceId.value = devId
+      lastSyncedConfigKey.value = configKey
       lastSyncedConfigJson.value = nextJson
     }
   },
@@ -513,6 +751,7 @@ function vowifiStatusLabel(status?: string): string {
     registered: 'IMS 已注册',
     reconnecting: '断线重连中',
     action_required: '需登记 E911 地址',
+    switch_limited: '护卡熔断暂停',
     failed: '连接失败',
     offline: '终端离线',
     closed: '已关闭'
@@ -581,6 +820,14 @@ function appendPlus() {
 
 function redial(call: CallRecord) {
   selectedDeviceId.value = call.deviceId
+  if (call.iccid) {
+    selectedIccid.value = call.iccid
+  } else {
+    const targetDev = props.devices.find((d) => d.id === call.deviceId)
+    selectedIccid.value = targetDev?.iccid || ''
+  }
+  lastWatchedDialerDevId.value = call.deviceId
+  lastWatchedSelectedIccid.value = selectedIccid.value
   dialNumber.value = call.remoteNumber
   if (call.channel === 'vowifi' || call.channel === 'cellular') {
     dialChannel.value = call.channel
@@ -598,7 +845,10 @@ watch(
 )
 
 function generatePhoneImei() {
-  const seed = currentDevice.value?.deviceId || 'smshub'
+  const norm = normalizeIccidKey(effectiveLineIccid.value)
+  const seed = norm
+    ? `${currentDevice.value?.deviceId || 'smshub'}:${norm}`
+    : (currentDevice.value?.deviceId || 'smshub')
   let hash = 2166136261
   for (let i = 0; i < seed.length; i++) {
     hash ^= seed.charCodeAt(i)
@@ -623,14 +873,17 @@ function generatePhoneImei() {
 
 function submitSaveConfig() {
   if (!currentDevice.value) return
+  const lineIccid = effectiveLineIccid.value
   const payload: VoWiFiConfig = {
     ...configForm.value,
     deviceId: currentDevice.value.id,
+    iccid: lineIccid || undefined,
+    resident: Boolean(configForm.value.resident),
     ikePort: Number(configForm.value.ikePort || 0),
     sipPort: Number(configForm.value.sipPort || 0)
   }
-  lastSyncedDeviceId.value = currentDevice.value.id
-  lastSyncedConfigJson.value = JSON.stringify(payload)
+  lastSyncedConfigKey.value = `${currentDevice.value.id}::${normalizeIccidKey(lineIccid)}`
+  lastSyncedConfigJson.value = JSON.stringify({ ...payload, iccid: lineIccid || '' })
   emit('saveVoWiFi', payload)
 }
 
@@ -656,39 +909,106 @@ function submitDialOrUssd() {
         <div class="toolbar">
           <span :class="['quiet-dot', currentDevice.status === 'online' ? 'ok' : '']"></span>
           <b>{{ shortDeviceName(currentDevice.name, 18) }}</b>
-          <span v-if="activeSimCarrierLabel(currentDevice, profiles)" class="slot-tag">
-            {{ activeSimCarrierLabel(currentDevice, profiles) }}
+          <span v-if="selectedLine?.title || activeSimCarrierLabel(currentDevice, profiles)" class="slot-tag">
+            {{ selectedLine?.title || activeSimCarrierLabel(currentDevice, profiles) }}
           </span>
-          <span class="muted mono" style="font-size: 12px">{{ activeSimPhone(currentDevice, profiles) || '' }}</span>
+          <span class="muted mono" style="font-size: 12px">
+            {{ selectedLine ? selectedLine.phone : (activeSimPhone(currentDevice, profiles) || '') }}
+          </span>
           <span :class="['status', statusClass(currentState?.status || 'idle')]">
-            VoWiFi · {{ vowifiStatusLabel(currentState?.status) }}
+            VoWiFi · {{ currentState?.authQueued ? '排队借卡中' : vowifiStatusLabel(currentState?.status) }}
+          </span>
+          <span
+            v-if="currentState?.active && currentState?.detachedCard"
+            class="status info"
+            title="已完成 SIM 鉴权并释放逻辑通道，物理 eSIM 卡可自由切回蜂窝主卡或其他号码"
+          >
+            已脱卡常驻
+          </span>
+          <span v-if="activeSlotVoWiFiCount > 1" class="status ok">
+            同卡 {{ activeSlotVoWiFiCount }} 号在线
           </span>
         </div>
         <div class="toolbar">
           <button
-            v-if="!currentState?.active"
-            class="btn small primary"
-            type="button"
-            :disabled="vowifiBusy || currentDevice.status !== 'online'"
-            :title="currentDevice.status !== 'online' ? '需模组在线以读取 SIM 卡 EAP-AKA 鉴权参数' : '建立 IPSec 隧道并注册 IMS'"
-            @click="emit('connectVoWiFi', currentDevice.id)"
-          >
-            <AppIcon name="wifi" :size="14" />
-            <span>{{ vowifiBusy ? '握手中...' : '连接 Wi-Fi Calling' }}</span>
-          </button>
-          <button
-            v-else
+            v-if="currentState?.active"
             class="btn small"
             type="button"
             :disabled="vowifiBusy"
-            @click="emit('disconnectVoWiFi', currentDevice.id)"
+            @click="emit('disconnectVoWiFi', currentDevice.id, effectiveLineIccid || undefined)"
           >
-            断开 Wi-Fi Calling
+            断开此号 VoWiFi
           </button>
+          <button
+            v-else-if="isCurrentVoWiFiHandshaking"
+            class="btn small"
+            type="button"
+            :disabled="vowifiBusy"
+            title="取消排队或中断当前 VoWiFi 借卡握手"
+            @click="emit('disconnectVoWiFi', currentDevice.id, effectiveLineIccid || undefined)"
+          >
+            取消连接
+          </button>
+          <template v-else-if="currentDevice.capabilities?.vowifi !== false">
+            <button
+              class="btn small primary"
+              type="button"
+              :disabled="vowifiBusy || currentDevice.status !== 'online'"
+              :title="currentDevice.status !== 'online' ? '需模组在线以借用 SIM 卡完成 EAP-AKA 鉴权' : '借用 SIM 卡建立 IPSec 隧道并常驻注册 IMS'"
+              @click="emit('connectVoWiFi', currentDevice.id, effectiveLineIccid || undefined)"
+            >
+              <AppIcon name="wifi" :size="14" />
+              <span>
+                {{
+                  vowifiBusy
+                    ? '握手中...'
+                    : isCurrentVoWiFiEnabledInactive
+                      ? '重试连接 VoWiFi'
+                      : isStandbySelectedLine
+                        ? '后台借卡连 VoWiFi'
+                        : '连接 Wi-Fi Calling'
+                }}
+              </span>
+            </button>
+            <button
+              v-if="isCurrentVoWiFiEnabledInactive"
+              class="btn small"
+              type="button"
+              :disabled="vowifiBusy"
+              title="关闭此号码的自动重连"
+              @click="emit('disconnectVoWiFi', currentDevice.id, effectiveLineIccid || undefined)"
+            >
+              停止重连
+            </button>
+          </template>
           <button v-if="!isSettingsMode" class="btn small" type="button" @click="emit('openSettings')">
             VoWiFi 与翻译设置
           </button>
         </div>
+      </div>
+
+      <!-- Multi-Profile Line Switcher on Single Physical eUICC -->
+      <div v-if="slotLines.length > 1" class="vowifi-line-bar top-gap" role="tablist" aria-label="同卡多号线路选择">
+        <div class="vowifi-line-pills">
+          <button
+            v-for="line in slotLines"
+            :key="line.normIccid"
+            type="button"
+            role="tab"
+            :aria-selected="line.normIccid === selectedLine?.normIccid"
+            :class="['vowifi-line-pill', { active: line.normIccid === selectedLine?.normIccid, 'is-online': line.vowifiState?.active }]"
+            @click="selectedIccid = line.iccid"
+          >
+            <span :class="['vowifi-line-dot', `is-${line.dotTone}`]"></span>
+            <span class="vowifi-line-copy">
+              <b>{{ line.title }}</b>
+              <small>
+                <span v-if="line.phone" class="mono">{{ line.phone }} · </span>{{ line.badgeLabel }}
+              </small>
+            </span>
+          </button>
+        </div>
+        <small class="vowifi-line-hint">单卡多号：鉴权后自动释放 SIM 通道并切回蜂窝主卡，多路号码可同时在线</small>
       </div>
 
       <!-- SETTINGS MODE: Dedicated VoWiFi + Live Call Translation Config -->
@@ -697,10 +1017,14 @@ function submitDialOrUssd() {
           <div class="card-head">
             <div>
               <b>Wi-Fi Calling (IMS) 隧道配置</b>
-              <small>针对当前插槽 {{ currentDevice ? shortDeviceName(currentDevice.name, 16) : '' }} 配置 IPSec ePDG 鉴权与 IMS 参数</small>
+              <small>
+                针对当前线路
+                <b>{{ selectedLine ? `${selectedLine.title}${selectedLine.phone ? ` (${selectedLine.phone})` : ''}` : (currentDevice ? shortDeviceName(currentDevice.name, 16) : '') }}</b>
+                独立配置 ePDG 代理、IMEI 与后台常驻策略
+              </small>
             </div>
             <span :class="['status', statusClass(currentState?.status || 'idle')]">
-              {{ vowifiStatusLabel(currentState?.status) }}
+              {{ currentState?.authQueued ? '排队借卡中' : vowifiStatusLabel(currentState?.status) }}
             </span>
           </div>
           <div class="vowifi-body">
@@ -772,8 +1096,8 @@ function submitDialOrUssd() {
               <div class="hermes-switch-list">
                 <label class="hermes-switch-row">
                   <div>
-                    <b>启用当前插槽 Wi-Fi Calling</b>
-                    <small>服务启动或切卡后自动建立 IPSec 隧道并注册 IMS</small>
+                    <b>启用此号码 Wi-Fi Calling 自动上线</b>
+                    <small>服务启动或模组就绪后，按分时借卡队列自动建立 IPSec 隧道并注册 IMS</small>
                   </div>
                   <span class="ui-switch">
                     <input v-model="configForm.enabled" type="checkbox" />
@@ -783,8 +1107,19 @@ function submitDialOrUssd() {
 
                 <label class="hermes-switch-row">
                   <div>
+                    <b>切卡后保持后台 VoWiFi 常驻（同卡多号同时在线）</b>
+                    <small>鉴权注册成功后立即释放 SIM 逻辑通道并自动归还蜂窝主卡，不占物理卡槽持续收发短信与接打电话</small>
+                  </div>
+                  <span class="ui-switch">
+                    <input v-model="configForm.resident" type="checkbox" />
+                    <span class="ui-switch-track"></span>
+                  </span>
+                </label>
+
+                <label class="hermes-switch-row">
+                  <div>
                     <b>优先走 Wi-Fi Calling 发送短信</b>
-                    <small>关闭时仅在蜂窝发信失败时自动回退到 IMS</small>
+                    <small>待机常驻号码固定走专属 IMS 隧道；当前蜂窝驻网卡关闭此项时仅在蜂窝发信失败后回退 IMS</small>
                   </div>
                   <span class="ui-switch">
                     <input v-model="configForm.autoSmsOverIms" type="checkbox" />
@@ -824,9 +1159,9 @@ function submitDialOrUssd() {
                   <div class="form-section">
                     <div class="toolbar" style="justify-content: space-between; min-height: 20px">
                       <label style="margin: 0">覆盖终端 IMEI（15 位）</label>
-                      <button class="btn-link" type="button" @click="generatePhoneImei">生成手机认证 IMEI</button>
+                      <button class="btn-link" type="button" @click="generatePhoneImei">生成此号专属 IMEI</button>
                     </div>
-                    <input v-model="configForm.imei" class="field mono" :placeholder="currentDevice?.imei || '留空默认使用模组真实 IMEI'" />
+                    <input v-model="configForm.imei" class="field mono" :placeholder="currentState?.imei || currentDevice?.imei || '留空自动按 ICCID 派生独立合法 IMEI'" />
                   </div>
                   <div class="form-section">
                     <label>SIP 传输协议</label>
@@ -854,15 +1189,34 @@ function submitDialOrUssd() {
               </details>
 
               <div class="toolbar vowifi-submit-bar">
-                <button class="btn primary" type="submit" :disabled="vowifiBusy">保存配置</button>
+                <button class="btn primary" type="submit" :disabled="vowifiBusy">保存此号配置</button>
                 <button
+                  v-if="isCurrentVoWiFiHandshaking"
+                  class="btn"
+                  type="button"
+                  :disabled="vowifiBusy"
+                  @click="currentDevice && emit('disconnectVoWiFi', currentDevice.id, effectiveLineIccid || undefined)"
+                >
+                  取消连接
+                </button>
+                <button
+                  v-else
                   class="btn"
                   type="button"
                   :disabled="vowifiBusy || currentDevice?.status !== 'online'"
-                  :title="currentDevice?.status !== 'online' ? '需模组在线后才可发起握手' : ''"
-                  @click="currentDevice && emit('connectVoWiFi', currentDevice.id)"
+                  :title="currentDevice?.status !== 'online' ? '需模组在线后才可借卡发起握手' : ''"
+                  @click="currentDevice && emit('connectVoWiFi', currentDevice.id, effectiveLineIccid || undefined)"
                 >
-                  {{ currentState?.active ? '重新握手注册' : '立即连接测试' }}
+                  {{ currentState?.active ? '重新握手注册' : (isStandbySelectedLine ? '后台借卡连接测试' : '立即连接测试') }}
+                </button>
+                <button
+                  v-if="isCurrentVoWiFiEnabledInactive"
+                  class="btn"
+                  type="button"
+                  :disabled="vowifiBusy"
+                  @click="currentDevice && emit('disconnectVoWiFi', currentDevice.id, effectiveLineIccid || undefined)"
+                >
+                  停止自动重连
                 </button>
                 <small v-if="currentDevice?.status !== 'online'" class="muted">插槽上线后可发起隧道测试</small>
               </div>
@@ -1101,6 +1455,7 @@ function submitDialOrUssd() {
                   <span :class="['status', activeCall.channel === 'vowifi' ? 'info' : 'gray']">
                     {{ activeCall.channel === 'vowifi' ? 'Wi-Fi Calling' : '蜂窝直拨' }}
                   </span>
+                  <span v-if="activeCall.lineLabel" class="status info">{{ activeCall.lineLabel }}</span>
                   <span v-if="activeCall.codec" class="status ok">{{ activeCall.codec }}</span>
                   <span class="status warn">{{ activeCall.direction === 'incoming' ? '↙ 来电' : '↗ 呼出' }}</span>
                 </div>
@@ -1108,8 +1463,17 @@ function submitDialOrUssd() {
               </div>
 
               <div v-if="activeCall.deviceId && currentDevice && activeCall.deviceId !== currentDevice.id" class="incall-slot-mismatch">
-                <span>当前通话位于：<b>{{ shortDeviceName(activeCall.deviceName, 16) }}</b></span>
-                <button class="link-btn" type="button" @click="selectedDeviceId = activeCall.deviceId">切回通话卡</button>
+                <span>当前通话位于：<b>{{ shortDeviceName(activeCall.lineLabel || activeCall.deviceName, 18) }}</b></span>
+                <button
+                  class="link-btn"
+                  type="button"
+                  @click="
+                    selectedDeviceId = activeCall.deviceId;
+                    if (activeCall.iccid) selectedIccid = activeCall.iccid
+                  "
+                >
+                  切回通话卡
+                </button>
               </div>
 
               <div class="incall-number-row">
@@ -1276,7 +1640,7 @@ function submitDialOrUssd() {
                 class="btn primary"
                 type="button"
                 style="min-height: 46px; border-radius: 12px"
-                :disabled="currentDevice?.status !== 'online'"
+                :disabled="currentDevice?.status !== 'online' && !canDialOverResidentVoWiFi"
                 @click="submitDialOrUssd"
               >
                 <AppIcon name="terminal" :size="15" />
@@ -1286,7 +1650,7 @@ function submitDialOrUssd() {
                 v-else
                 class="btn call-dial-btn"
                 type="button"
-                :disabled="dialBusy || !dialNumber.trim() || currentDevice?.status !== 'online' || dialBlockedByDataOnly"
+                :disabled="dialBusy || !dialNumber.trim() || (currentDevice?.status !== 'online' && !canDialOverResidentVoWiFi) || dialBlockedByDataOnly"
                 :title="dialBlockedReason || undefined"
                 @click="submitDialOrUssd"
               >
@@ -1306,7 +1670,7 @@ function submitDialOrUssd() {
                 class="btn"
                 type="button"
                 :disabled="!dialNumber.trim() || !currentDevice"
-                @click="currentDevice && emit('jumpSms', currentDevice.id, dialNumber.trim())"
+                @click="currentDevice && emit('jumpSms', currentDevice.id, dialNumber.trim(), effectiveLineIccid || undefined)"
               >
                 <AppIcon name="send" :size="14" />
                 <span>发短信</span>
@@ -1419,7 +1783,9 @@ function submitDialOrUssd() {
 
                 <div class="feed-row-bottom">
                   <small>
-                    {{ shortDeviceName(call.deviceName, 18) }} · {{ call.channel === 'vowifi' ? 'Wi-Fi Calling' : '蜂窝直拨' }}
+                    {{ shortDeviceName(call.deviceName, 18) }}
+                    <template v-if="call.lineLabel"> · <b>{{ call.lineLabel }}</b></template>
+                    · {{ call.channel === 'vowifi' ? 'Wi-Fi Calling' : '蜂窝直拨' }}
                     <template v-if="call.cause"> · {{ call.cause }}</template>
                     <template v-if="call.transcript?.length"> · {{ call.transcript.length }} 条双语文字稿</template>
                   </small>
@@ -1433,7 +1799,7 @@ function submitDialOrUssd() {
                       {{ copiedTranscriptCallId === call.id ? '已复制' : '复制文字稿' }}
                     </button>
                     <button class="btn small primary" type="button" @click="redial(call)">回拨</button>
-                    <button class="btn small" type="button" @click="emit('jumpSms', call.deviceId, call.remoteNumber)">发信</button>
+                    <button class="btn small" type="button" @click="emit('jumpSms', call.deviceId, call.remoteNumber, call.iccid || undefined)">发信</button>
                     <button
                       v-if="['ended', 'missed', 'failed'].includes(call.state)"
                       class="btn small ghost-danger"

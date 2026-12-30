@@ -4,16 +4,19 @@ import { api } from '../api'
 import AppIcon from '../components/AppIcon.vue'
 import PaginationBar from '../components/PaginationBar.vue'
 import { useToast } from '../composables/useToast'
-import type { Device, EsimProfile, SMSList, SMSMessage, SmsDraft } from '../types'
+import type { Device, EsimProfile, SMSList, SMSMessage, SmsDraft, VoWiFiStateSnapshot } from '../types'
 import { estimateSmsSegments } from '../utils/smsEncoding'
 import {
   activeSimCarrierLabel,
   activeSimPhone,
   copyText,
   extractVerificationCode,
+  findEsimProfileByIccid,
   formatFullTime,
   formatTime,
   localizedDeliveryLabel,
+  normalizeIccidKey,
+  profileDisplayPhone,
   shortDeviceName,
   statusClass
 } from '../utils/ui'
@@ -27,6 +30,7 @@ const props = defineProps<{
   sms: SMSList
   devices: Device[]
   profiles?: EsimProfile[]
+  vowifiStates?: VoWiFiStateSnapshot[]
   drafts: Record<string, SmsDraft>
   deletingId: string
   lastDeletedSms?: { id: string; seq: number }
@@ -38,8 +42,9 @@ const emit = defineEmits<{
   search: [page: number]
   pageSizeChange: [size: number]
   exportCsv: []
-  openCompose: [deviceId?: string, phone?: string]
-  quickSend: [deviceId: string, phone: string, body: string, onSuccess?: () => void]
+  openCompose: [deviceId?: string, phone?: string, iccid?: string]
+  quickSend: [deviceId: string, phone: string, body: string, iccid?: string, onSuccess?: () => void]
+  connectVoWiFi: [deviceId: string, iccid: string]
   openDeviceTools: [deviceId: string]
   deleteSms: [item: SMSMessage]
 }>()
@@ -93,7 +98,8 @@ const otpById = computed(() => {
 
 function makeThreadKey(item: SMSMessage): string {
   const sender = (item.sender || '未知发件人').trim()
-  return `${item.deviceId || 'unknown'}::${sender}`
+  const normIccid = normalizeIccidKey(item.iccid)
+  return `${item.deviceId || 'unknown'}::${normIccid || '__none__'}::${sender}`
 }
 
 function defaultReplyPhone(senderRaw: string): string {
@@ -105,22 +111,44 @@ function slotDisplayLabel(item: SMSMessage): string {
   const dev = deviceById.value.get(item.deviceId)
   const name = shortDeviceName(dev?.name || item.deviceName, 14)
   const port = dev?.serialPort ? `${dev.serialPort}${dev.slot ? `#${dev.slot}` : ''}` : ''
+  const matchedProfile = findEsimProfileByIccid(item.deviceId, item.iccid, props.profiles)
   const sameCard = Boolean(
     item.iccid &&
       dev?.iccid &&
-      item.iccid.replace(/f+$/i, '').toLowerCase() === dev.iccid.replace(/f+$/i, '').toLowerCase()
+      normalizeIccidKey(item.iccid) === normalizeIccidKey(dev.iccid)
   )
-  const phone = item.recipient || (sameCard ? activeSimPhone(dev, props.profiles) : '') || ''
-  const carrier = sameCard ? activeSimCarrierLabel(dev, props.profiles) : ''
-  if (phone) return `${name} · ${phone}`
-  if (carrier) return `${name} · ${carrier}`
-  if (port) return `${name} (${port})`
-  return name
+  const profCarrier = matchedProfile
+    ? (matchedProfile.nickname || matchedProfile.profileName || matchedProfile.provider || '').trim()
+    : ''
+  const phone = item.recipient || profileDisplayPhone(matchedProfile) || (sameCard ? activeSimPhone(dev, props.profiles) : '') || ''
+  const carrier = profCarrier || (sameCard ? activeSimCarrierLabel(dev, props.profiles) : '')
+  const channelSuffix = item.concatInfo === 'VoWiFi' ? ' [VoWiFi]' : ''
+  if (carrier && phone) return `${name} · ${carrier} (${phone})${channelSuffix}`
+  if (phone) return `${name} · ${phone}${channelSuffix}`
+  if (carrier) return `${name} · ${carrier}${channelSuffix}`
+  if (port) return `${name} (${port})${channelSuffix}`
+  return `${name}${channelSuffix}`
+}
+
+function replyChannelStatusText(item: SMSMessage | null): string {
+  if (!item) return ''
+  const dev = deviceById.value.get(item.deviceId)
+  const norm = normalizeIccidKey(item.iccid)
+  const slotNorm = normalizeIccidKey(dev?.iccid)
+  const vw = norm
+    ? props.vowifiStates?.find((s) => s.deviceId === item.deviceId && normalizeIccidKey(s.iccid) === norm)
+    : null
+  if (norm && slotNorm && norm !== slotNorm) {
+    return vw?.active ? 'VoWiFi 常驻在线（免切卡直发）' : '后台待机（需先连该号 VoWiFi）'
+  }
+  if (vw?.active) return 'VoWiFi 在线'
+  return dev?.status === 'online' ? '模组在线' : '离线入队'
 }
 
 interface SmsThread {
   key: string
   deviceId: string
+  iccid: string
   sender: string
   latest: SMSMessage
   messages: SMSMessage[]
@@ -128,7 +156,7 @@ interface SmsThread {
   latestOtp: string
 }
 
-// Group strictly by (deviceId + sender) so dual-slot SMS from the same sender (e.g. 10086) never cross-wire reply slots
+// Group strictly by (deviceId + iccid + sender) so multi-resident eSIM numbers on the same slot never cross-wire reply lines
 const threads = computed<SmsThread[]>(() => {
   const map = new Map<string, SMSMessage[]>()
   for (const item of props.sms.items) {
@@ -144,6 +172,7 @@ const threads = computed<SmsThread[]>(() => {
     result.push({
       key,
       deviceId: latest.deviceId,
+      iccid: (latest.iccid || '').trim(),
       sender: (latest.sender || '未知发件人').trim(),
       latest,
       messages: [...newestFirst].reverse(),
@@ -154,14 +183,61 @@ const threads = computed<SmsThread[]>(() => {
   return result.sort((a, b) => new Date(b.latest.timestamp).getTime() - new Date(a.latest.timestamp).getTime())
 })
 
-const selectedSms = computed(
-  () => props.sms.items.find((item) => item.id === selectedSmsId.value) ?? props.sms.items[0] ?? null
+function isAnchorStandbyWithoutVoWiFi(item: SMSMessage | null): boolean {
+  if (!item) return false
+  const dev = deviceById.value.get(item.deviceId)
+  const norm = normalizeIccidKey(item.iccid)
+  const slotNorm = normalizeIccidKey(dev?.iccid)
+  if (!norm || !slotNorm || norm === slotNorm) return false
+  const vw = props.vowifiStates?.find((s) => s.deviceId === item.deviceId && normalizeIccidKey(s.iccid) === norm)
+  return !vw?.active
+}
+
+// Keep a pinned anchor snapshot of the actively open conversation so incoming background SMS on page 1
+// pushing the selected item to page 2 NEVER hijacks the open conversation or quick-reply input mid-typing!
+const pinnedAnchorSms = ref<SMSMessage | null>(null)
+
+watch(
+  [() => selectedSmsId.value, () => props.sms.items],
+  ([id, items]) => {
+    if (!id) {
+      pinnedAnchorSms.value = null
+      return
+    }
+    const found = items.find((item) => item.id === id)
+    if (found) {
+      pinnedAnchorSms.value = found
+    }
+  },
+  { immediate: true }
 )
 
+const selectedSms = computed<SMSMessage | null>(() => {
+  const onPage = props.sms.items.find((item) => item.id === selectedSmsId.value)
+  if (onPage) return onPage
+  if (selectedSmsId.value && pinnedAnchorSms.value && pinnedAnchorSms.value.id === selectedSmsId.value) {
+    return pinnedAnchorSms.value
+  }
+  return props.sms.items[0] ?? null
+})
+
 const selectedThread = computed<SmsThread | null>(() => {
-  if (!selectedSms.value) return threads.value[0] ?? null
-  const key = makeThreadKey(selectedSms.value)
-  return threads.value.find((t) => t.key === key) ?? threads.value[0] ?? null
+  const cur = selectedSms.value
+  if (!cur) return threads.value[0] ?? null
+  const key = makeThreadKey(cur)
+  const onPageThread = threads.value.find((t) => t.key === key)
+  if (onPageThread) return onPageThread
+  // Selected conversation scrolled off page 1 due to incoming background SMS: synthesize stable thread from pinned anchor
+  return {
+    key,
+    deviceId: cur.deviceId,
+    iccid: (cur.iccid || '').trim(),
+    sender: (cur.sender || '未知发件人').trim(),
+    latest: cur,
+    messages: [cur],
+    hasFailure: cur.deliveryStatus === 'failed',
+    latestOtp: otpById.value[cur.id] || ''
+  }
 })
 
 const activeMessages = computed<SMSMessage[]>(() => {
@@ -192,6 +268,7 @@ function mergeMessagesAsc(base: SMSMessage[], incoming: SMSMessage[]): SMSMessag
 async function fetchConversationPage(thread: SmsThread, page: number, signal: AbortSignal): Promise<SMSList> {
   const params = new URLSearchParams({
     deviceId: thread.deviceId,
+    iccid: normalizeIccidKey(thread.iccid) ? thread.iccid : '__none__',
     sender: thread.sender,
     page: String(page),
     pageSize: String(THREAD_PAGE_SIZE)
@@ -395,6 +472,9 @@ watch(
   () => {
     const deletedId = props.lastDeletedSms?.id
     if (!deletedId) return
+    if (pinnedAnchorSms.value?.id === deletedId) {
+      pinnedAnchorSms.value = null
+    }
     if (fullThreadMessages.value.some((item) => item.id === deletedId)) {
       const next = fullThreadMessages.value.filter((item) => item.id !== deletedId)
       fullThreadMessages.value = next
@@ -447,6 +527,7 @@ watch(activeAnchorSms, (anchor) => {
 })
 
 watch(deviceFilter, () => {
+  pinnedAnchorSms.value = null
   mobileReaderOpen.value = false
 })
 
@@ -514,6 +595,7 @@ const quickReplyBody = computed({
 })
 
 const replyEstimate = computed(() => estimateSmsSegments(quickReplyBody.value))
+const isReplyStandbyUnreachable = computed(() => isAnchorStandbyWithoutVoWiFi(activeAnchorSms.value))
 
 function avatarTone(sender: string): string {
   let hash = 0
@@ -529,21 +611,25 @@ function avatarLabel(sender: string): string {
 }
 
 function selectMessage(item: SMSMessage) {
+  pinnedAnchorSms.value = item
   selectedSmsId.value = item.id
   mobileReaderOpen.value = true
 }
 
 function selectThread(thread: SmsThread) {
+  pinnedAnchorSms.value = thread.latest
   selectedSmsId.value = thread.latest.id
   mobileReaderOpen.value = true
 }
 
 function selectCategory(cat: string) {
+  pinnedAnchorSms.value = null
   categoryFilter.value = cat
   emit('search', 1)
 }
 
 function resetFilters() {
+  pinnedAnchorSms.value = null
   query.value = ''
   deviceFilter.value = 'all'
   categoryFilter.value = 'all'
@@ -564,9 +650,9 @@ function submitQuickReply() {
   const key = activeConversationKey.value
   const phone = quickReplyPhone.value.trim()
   const rawBody = quickReplyBody.value
-  if (!anchor || !key || !phone || !rawBody.trim()) return
+  if (!anchor || !key || !phone || !rawBody.trim() || isReplyStandbyUnreachable.value) return
 
-  emit('quickSend', anchor.deviceId, phone, rawBody, () => {
+  emit('quickSend', anchor.deviceId, phone, rawBody, anchor.iccid || '', () => {
     // Only clear draft AFTER server confirms 2xx and only if user hasn't typed something new in the meantime
     if (props.drafts[key] && props.drafts[key].body === rawBody) {
       props.drafts[key].body = ''
@@ -863,8 +949,17 @@ function submitQuickReply() {
         <form class="sms-quick-reply" @submit.prevent="submitQuickReply">
           <div class="sms-quick-reply-head">
             <span>
-              回复终端：<b>{{ slotDisplayLabel(activeAnchorSms) }}</b>
-              · {{ selectedSmsDevice?.status === 'online' ? '模组在线' : '离线入队' }}
+              回复线路：<b>{{ slotDisplayLabel(activeAnchorSms) }}</b>
+              · {{ replyChannelStatusText(activeAnchorSms) }}
+              <button
+                v-if="isReplyStandbyUnreachable && activeAnchorSms?.iccid"
+                class="link-btn"
+                type="button"
+                style="margin-left: 6px"
+                @click="emit('connectVoWiFi', activeAnchorSms.deviceId, activeAnchorSms.iccid)"
+              >
+                一键连该号 VoWiFi
+              </button>
             </span>
             <span v-if="replyEstimate.chars > 0" class="send-step">
               {{ replyEstimate.chars }} 字<template v-if="replyEstimate.units !== replyEstimate.chars"> ({{ replyEstimate.units }} 单元)</template> · {{ replyEstimate.segments }} 条 · {{ replyEstimate.encoding }}
@@ -881,13 +976,14 @@ function submitQuickReply() {
             <input
               v-model="quickReplyBody"
               class="field"
-              placeholder="输入回复内容，回车立即发送..."
+              :placeholder="isReplyStandbyUnreachable ? '该待机号码尚未连接 VoWiFi，请先点击上方连接...' : '输入回复内容，回车立即发送...'"
               required
             />
             <button
               class="btn primary"
               type="submit"
-              :disabled="quickSending || !quickReplyPhone.trim() || !quickReplyBody.trim()"
+              :disabled="quickSending || isReplyStandbyUnreachable || !quickReplyPhone.trim() || !quickReplyBody.trim()"
+              :title="isReplyStandbyUnreachable ? '该号码当前为后台待机且未连 VoWiFi，为防误用主卡发信已锁定' : undefined"
             >
               <AppIcon name="send" :size="14" />
               <span>{{ quickSending ? '发送中' : '发送' }}</span>

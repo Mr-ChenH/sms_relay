@@ -32,34 +32,36 @@ const (
 )
 
 type Store struct {
-	mu                sync.Mutex
-	db                *sql.DB
-	dbPath            string
-	devices           []model.Device
-	sms               []model.SMSMessage
-	smsDeliveries     []model.SMSDeliveryTask
-	appriseServices   []model.AppriseService
-	appriseTargets    []model.AppriseTarget
-	rules             []model.RoutingRule
-	esimProfiles      []model.EsimProfile
-	esimTasks         []model.EsimTask
-	esimSubscriptions []model.EsimSubscription
-	keepaliveRuns     []model.EsimKeepaliveRun
-	vowifiConfigs     []model.VoWiFiConfig
-	callRecords       []model.CallRecord
-	logs              []model.LogEntry
-	audit             []model.AuditLog
-	commands          []model.DeviceCommand
-	mcpSettings       model.MCPSettings
-	callTranslation   model.CallTranslationConfig
-	nextID            int
-	smsEpoch          string
-	smsVersion        uint64
-	lastDeviceDBSync  map[string]time.Time
-	dirtyDevices      map[string]struct{}
-	onCommandCreated  func(model.DeviceCommand, model.Device)
-	onSMSStored       func(model.SMSMessage)
-	onEvent           func(eventType string, payload interface{})
+	mu                    sync.Mutex
+	db                    *sql.DB
+	dbPath                string
+	devices               []model.Device
+	sms                   []model.SMSMessage
+	smsDeliveries         []model.SMSDeliveryTask
+	appriseServices       []model.AppriseService
+	appriseTargets        []model.AppriseTarget
+	rules                 []model.RoutingRule
+	esimProfiles          []model.EsimProfile
+	esimTasks             []model.EsimTask
+	esimSubscriptions     []model.EsimSubscription
+	keepaliveRuns         []model.EsimKeepaliveRun
+	vowifiConfigs         []model.VoWiFiConfig
+	callRecords           []model.CallRecord
+	logs                  []model.LogEntry
+	audit                 []model.AuditLog
+	commands              []model.DeviceCommand
+	mcpSettings           model.MCPSettings
+	callTranslation       model.CallTranslationConfig
+	nextID                int
+	smsEpoch              string
+	smsVersion            uint64
+	lastDeviceDBSync      map[string]time.Time
+	dirtyDevices          map[string]struct{}
+	onCommandCreated      func(model.DeviceCommand, model.Device)
+	onSMSStored           func(model.SMSMessage)
+	onEvent               func(eventType string, payload interface{})
+	isVoWiFiLineOnline    func(deviceID, iccid string) bool
+	isVoWiFiCardBorrowing func(deviceID string) bool
 }
 
 type snapshot struct {
@@ -156,9 +158,19 @@ func (s *Store) normalizeStateInMemoryLocked(persist bool) {
 	nowBoot := time.Now()
 	for i := range s.callRecords {
 		st := s.callRecords[i].State
-		if st == "dialing" || st == "ringing" || st == "early_media" || st == "answering" || st == "active" {
-			s.callRecords[i].State = "ended"
-			s.callRecords[i].Cause = "服务端重启结束通话"
+		if st == "dialing" || st == "ringing" || st == "early_media" || st == "answering" || st == "active" || st == "ending" {
+			if s.callRecords[i].Direction == "incoming" && s.callRecords[i].AnsweredAt == nil && st != "active" {
+				s.callRecords[i].State = "missed"
+				if strings.TrimSpace(s.callRecords[i].Cause) == "" {
+					s.callRecords[i].Cause = "超时未接听（服务端重启回收）"
+				}
+			} else {
+				s.callRecords[i].State = "ended"
+				if strings.TrimSpace(s.callRecords[i].Cause) == "" {
+					s.callRecords[i].Cause = "服务端重启结束通话"
+				}
+			}
+			s.callRecords[i].TranslateEnabled = false
 			s.callRecords[i].EndedAt = &nowBoot
 			if persist {
 				s.dbUpsertCallRecordLocked(s.callRecords[i])
@@ -187,6 +199,25 @@ func (s *Store) normalizeStateInMemoryLocked(persist bool) {
 				s.dbUpsertEsimTaskLocked(*task)
 			}
 		}
+	}
+	if len(s.vowifiConfigs) > 0 {
+		dedup := make([]model.VoWiFiConfig, 0, len(s.vowifiConfigs))
+		idxByKey := make(map[string]int, len(s.vowifiConfigs))
+		for _, cfg := range s.vowifiConfigs {
+			if dev, ok := s.findDeviceLocked(cfg.DeviceID); ok {
+				cfg.DeviceID = dev.ID
+			}
+			key := vowifiConfigDBKey(cfg)
+			if existingIdx, exists := idxByKey[key]; exists {
+				if cfg.UpdatedAt.After(dedup[existingIdx].UpdatedAt) || dedup[existingIdx].UpdatedAt.IsZero() {
+					dedup[existingIdx] = cfg
+				}
+				continue
+			}
+			idxByKey[key] = len(dedup)
+			dedup = append(dedup, cfg)
+		}
+		s.vowifiConfigs = dedup
 	}
 	if s.nextID < 100 {
 		s.nextID = 100
@@ -565,6 +596,10 @@ func (s *Store) smsVersionTokenLocked() string {
 }
 
 func (s *Store) SMSFilteredWithSender(query, deviceID, category, sender string, page, pageSize int) model.SMSList {
+	return s.SMSFilteredWithSenderAndICCID(query, deviceID, "", category, sender, page, pageSize)
+}
+
+func (s *Store) SMSFilteredWithSenderAndICCID(query, deviceID, iccid, category, sender string, page, pageSize int) model.SMSList {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -580,12 +615,24 @@ func (s *Store) SMSFilteredWithSender(query, deviceID, category, sender string, 
 			devFilter = dev.ID
 		}
 	}
+	rawICCID := strings.TrimSpace(iccid)
+	matchEmptyICCID := rawICCID == "__none__"
+	iccidFilter := ""
+	if !matchEmptyICCID && rawICCID != "" && !strings.EqualFold(rawICCID, "all") {
+		iccidFilter = normalizeICCID(rawICCID)
+	}
 	catFilter := strings.TrimSpace(category)
 	senderFilter := strings.TrimSpace(sender)
-	if q != "" || devFilter != "" || catFilter != "" || senderFilter != "" {
+	if q != "" || devFilter != "" || matchEmptyICCID || iccidFilter != "" || catFilter != "" || senderFilter != "" {
 		filtered := make([]model.SMSMessage, 0, len(items))
 		for _, item := range items {
 			if devFilter != "" && item.DeviceID != devFilter {
+				continue
+			}
+			if matchEmptyICCID && normalizeICCID(item.ICCID) != "" {
+				continue
+			}
+			if iccidFilter != "" && normalizeICCID(item.ICCID) != iccidFilter {
 				continue
 			}
 			if senderFilter != "" && !strings.EqualFold(strings.TrimSpace(item.Sender), senderFilter) {
@@ -1281,6 +1328,17 @@ func (s *Store) UpdateEsimProfile(id string, req model.UpdateEsimProfileRequest)
 		profile.Country = strings.TrimSpace(req.Country)
 		profile.PhoneNumber = strings.TrimSpace(req.PhoneNumber)
 		profile.SMSC = cleanedSMSC
+		if req.CellularAnchor != nil {
+			profile.CellularAnchor = *req.CellularAnchor
+			if *req.CellularAnchor {
+				for k := range s.esimProfiles {
+					if k != i && s.esimProfiles[k].DeviceID == profile.DeviceID && s.esimProfiles[k].CellularAnchor {
+						s.esimProfiles[k].CellularAnchor = false
+						s.dbUpsertEsimProfileLocked(s.esimProfiles[k])
+					}
+				}
+			}
+		}
 		if profile.PhoneNumber != "" {
 			profile.PhoneNumberSource = "manual"
 			profile.PhoneNumberConflict = ""
@@ -1386,6 +1444,15 @@ func (s *Store) DeleteEsimProfile(id string) error {
 
 	s.nextID = candidateNextID
 	s.esimProfiles = append(s.esimProfiles[:targetIdx], s.esimProfiles[targetIdx+1:]...)
+	if profNorm := normalizeICCID(profile.ICCID); profNorm != "" {
+		s.vowifiConfigs = slices.DeleteFunc(s.vowifiConfigs, func(c model.VoWiFiConfig) bool {
+			if c.DeviceID == profile.DeviceID && normalizeICCID(c.ICCID) == profNorm {
+				s.dbDeleteVoWiFiConfigKeyLocked(vowifiConfigDBKey(c))
+				return true
+			}
+			return false
+		})
+	}
 	s.esimSubscriptions = keptSubs
 	s.audit = keptAudit
 	s.emitEventLocked("esim.profiles_updated", map[string]string{"deviceId": profile.DeviceID, "deletedId": profile.ID})
@@ -1535,6 +1602,33 @@ func (s *Store) EsimTasks() []model.EsimTask {
 	return append([]model.EsimTask{}, s.esimTasks...)
 }
 
+func (s *Store) HasActiveEsimTask(deviceID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	targetID := strings.TrimSpace(deviceID)
+	if dev, ok := s.findDeviceLocked(targetID); ok {
+		targetID = dev.ID
+	}
+	now := time.Now()
+	for _, task := range s.esimTasks {
+		if task.DeviceID != targetID {
+			continue
+		}
+		if task.Status != "pending" && task.Status != "running" {
+			continue
+		}
+		ref := task.UpdatedAt
+		if ref.IsZero() {
+			ref = task.CreatedAt
+		}
+		if !ref.IsZero() && now.Sub(ref) > 12*time.Minute {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func (s *Store) CreateEsimTask(req model.CreateEsimTaskRequest) (model.EsimTask, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1545,6 +1639,9 @@ func (s *Store) CreateEsimTask(req model.CreateEsimTaskRequest) (model.EsimTask,
 	}
 	if deviceStatusAt(device, time.Now()) != "online" {
 		return model.EsimTask{}, wrapStoreErr(ErrConflict, "terminal is offline")
+	}
+	if s.isVoWiFiCardBorrowing != nil && s.isVoWiFiCardBorrowing(device.ID) {
+		return model.EsimTask{}, wrapStoreErr(ErrConflict, "该插槽正在临时借用 eUICC 芯片进行 Wi-Fi Calling 鉴权，请等待约 20 秒鉴权归位后再启动下载")
 	}
 	activationCode := strings.TrimSpace(req.ActivationCode)
 	if !strings.HasPrefix(strings.ToUpper(activationCode), "LPA:1$") {
@@ -1975,6 +2072,13 @@ func (s *Store) AdvanceKeepaliveRuns() []model.EsimKeepaliveRun {
 				run.Error = "当前终端模组不支持蜂窝流量 Ping 保活，已在切卡前终止任务以避免不必要断网"
 			} else if normalizeICCID(run.OriginalICCID) == normalizeICCID(run.TargetICCID) {
 				run.Stage = "ready_to_send"
+			} else if run.KeepaliveType == "sms_keepalive" && s.isVoWiFiLineOnline != nil && s.isVoWiFiLineOnline(device.ID, run.TargetICCID) {
+				// Target standby profile already has a live Resident VoWiFi IMS tunnel: send keepalive SMS directly over IMS without physical card switching!
+				run.VoWiFiShortcut = true
+				run.Stage = "ready_to_send"
+			} else if s.isVoWiFiCardBorrowing != nil && s.isVoWiFiCardBorrowing(device.ID) {
+				// Slot is temporarily borrowing eUICC for VoWiFi EAP-AKA; wait until anchor card is restored before switching!
+				continue
 			} else {
 				cmd := s.createKeepaliveCommandLocked(device, "esim_enable_profile", map[string]interface{}{"iccid": run.TargetICCID, "keepaliveRunId": run.ID})
 				run.CommandID, run.Stage = cmd.ID, "switching_to_target"
@@ -2011,7 +2115,12 @@ func (s *Store) AdvanceKeepaliveRuns() []model.EsimKeepaliveRun {
 				}
 				cmd = s.createKeepaliveCommandLocked(device, "data_keepalive", payload)
 			} else {
-				payload := map[string]interface{}{"phone": run.Phone, "body": run.Message, "keepaliveRunId": run.ID}
+				payload := map[string]interface{}{
+					"phone":          run.Phone,
+					"body":           run.Message,
+					"iccid":          run.TargetICCID,
+					"keepaliveRunId": run.ID,
+				}
 				if profile, found := s.findEsimProfileLocked(run.TargetProfileID); found && strings.TrimSpace(profile.SMSC) != "" {
 					payload["smsc"] = strings.TrimSpace(profile.SMSC)
 				}
@@ -2034,7 +2143,7 @@ func (s *Store) AdvanceKeepaliveRuns() []model.EsimKeepaliveRun {
 					run.Error = "保活短信发送失败：" + cmd.Result
 				}
 			}
-			if normalizeICCID(run.OriginalICCID) != normalizeICCID(run.TargetICCID) {
+			if !run.VoWiFiShortcut && device.ICCID != "" && normalizeICCID(device.ICCID) != normalizeICCID(run.OriginalICCID) {
 				run.CommandID, run.Stage = "", "ready_to_restore"
 			} else if run.Error == "" {
 				run.Stage = "completed"
@@ -2132,6 +2241,14 @@ func (s *Store) ClaimDueEsimSubscriptions(now time.Time) []model.EsimSubscriptio
 		}
 		if !sub.Enabled || sub.Status == "profile_missing" || sub.NextRunAt.IsZero() || sub.NextRunAt.After(now) {
 			continue
+		}
+		if sub.Type == "sms_keepalive" || sub.Type == "data_keepalive" {
+			canZeroSwitchVoWiFi := sub.Type == "sms_keepalive" && s.isVoWiFiLineOnline != nil && s.isVoWiFiLineOnline(sub.DeviceID, sub.ICCID)
+			if !canZeroSwitchVoWiFi && s.isVoWiFiCardBorrowing != nil && s.isVoWiFiCardBorrowing(sub.DeviceID) {
+				// Defer claiming until the ~25s VoWiFi card borrow restores the true cellular anchor ICCID,
+				// preventing StartKeepaliveRun from snapshotting a temporarily borrowed VoWiFi ICCID as OriginalICCID!
+				continue
+			}
 		}
 		due = append(due, *sub)
 		sub.LastRunAt = now
@@ -2412,7 +2529,15 @@ func (s *Store) createSendSMSTask(req model.SendSMSRequest, sourceEventID string
 		return model.CommandResult{}, wrapStoreErr(ErrValidation, "phone and body are required")
 	}
 	payload := map[string]interface{}{"phone": req.Phone, "body": req.Body}
-	if profileSMSC := s.activeProfileSMSCLocked(device); profileSMSC != "" {
+	targetICCID := strings.TrimSpace(req.ICCID)
+	if targetICCID != "" {
+		payload["iccid"] = targetICCID
+		devCopy := device
+		devCopy.ICCID = targetICCID
+		if profileSMSC := s.activeProfileSMSCLocked(devCopy); profileSMSC != "" {
+			payload["smsc"] = profileSMSC
+		}
+	} else if profileSMSC := s.activeProfileSMSCLocked(device); profileSMSC != "" {
 		payload["smsc"] = profileSMSC
 	}
 	cmd := model.DeviceCommand{
@@ -2759,11 +2884,22 @@ func (s *Store) StoreTerminalSMS(req model.TerminalSMSRequest) (model.SMSMessage
 	now := time.Now()
 	timestamp, _ := pdu.NormalizeSCTSTimestamp(req.Timestamp, now, time.Local)
 	iccid := firstNonEmpty(strings.TrimSpace(req.ICCID), strings.TrimSpace(device.ICCID))
-	recipient := firstNonEmpty(
-		strings.TrimSpace(req.Recipient),
-		s.trustedProfilePhoneByICCIDLocked(device.ID, iccid),
-		device.PhoneNumber,
-	)
+	normICCID := normalizeICCID(iccid)
+	trustedProfilePhone := s.trustedProfilePhoneByICCIDLocked(device.ID, iccid)
+	fallbackDevicePhone := ""
+	if normICCID == "" && !s.deviceHasEsimProfilesLocked(device.ID) {
+		fallbackDevicePhone = strings.TrimSpace(device.PhoneNumber)
+	} else if normICCID != "" && normalizeICCID(device.ICCID) == normICCID {
+		fallbackDevicePhone = strings.TrimSpace(device.PhoneNumber)
+	}
+	rawRecipient := strings.TrimSpace(req.Recipient)
+	var recipient string
+	if req.ConcatInfo == "VoWiFi" && trustedProfilePhone != "" && !strings.HasPrefix(rawRecipient, "+") {
+		// Prefer explicit/trusted eSIM profile phone number over bare-digit SIP To-URI tokens (e.g. 3GPP temporary IMSI IMPU).
+		recipient = trustedProfilePhone
+	} else {
+		recipient = firstNonEmpty(rawRecipient, trustedProfilePhone, fallbackDevicePhone)
+	}
 	candidateNextID := s.nextID + 1
 	message := model.SMSMessage{
 		ID:                fmt.Sprintf("sms-%d", candidateNextID),
@@ -3417,11 +3553,7 @@ func profileSubscriptionStatus(profile model.EsimProfile, enabled bool) string {
 }
 
 func normalizeICCID(value string) string {
-	value = strings.ToUpper(strings.TrimSpace(value))
-	if len(value)%2 == 0 && strings.HasSuffix(value, "F") {
-		value = strings.TrimSuffix(value, "F")
-	}
-	return value
+	return strings.ToUpper(strings.TrimRight(strings.TrimSpace(value), "Ff"))
 }
 
 func normalizeProfileState(value string) string {
@@ -3487,6 +3619,18 @@ func maskPhone(phone string) string {
 	return phone[:3] + "****" + phone[len(phone)-3:]
 }
 
+func (s *Store) SetVoWiFiLineOnlineChecker(fn func(deviceID, iccid string) bool) {
+	s.mu.Lock()
+	s.isVoWiFiLineOnline = fn
+	s.mu.Unlock()
+}
+
+func (s *Store) SetVoWiFiCardBorrowChecker(fn func(deviceID string) bool) {
+	s.mu.Lock()
+	s.isVoWiFiCardBorrowing = fn
+	s.mu.Unlock()
+}
+
 func (s *Store) VoWiFiConfigs() []model.VoWiFiConfig {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -3494,12 +3638,44 @@ func (s *Store) VoWiFiConfigs() []model.VoWiFiConfig {
 }
 
 func (s *Store) FindVoWiFiConfig(deviceID string) (model.VoWiFiConfig, bool) {
+	return s.FindVoWiFiLineConfig(deviceID, "")
+}
+
+func (s *Store) FindVoWiFiLineConfig(deviceID, iccid string) (model.VoWiFiConfig, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	dev, ok := s.findDeviceLocked(deviceID)
 	targetID := strings.TrimSpace(deviceID)
+	devNormICCID := ""
 	if ok {
 		targetID = dev.ID
+		devNormICCID = normalizeICCID(dev.ICCID)
+	}
+	wantNorm := normalizeICCID(iccid)
+	if wantNorm == "" {
+		wantNorm = devNormICCID
+	}
+	if wantNorm != "" {
+		for _, cfg := range s.vowifiConfigs {
+			if (cfg.DeviceID == targetID || cfg.DeviceID == deviceID) && normalizeICCID(cfg.ICCID) == wantNorm {
+				return cfg, true
+			}
+		}
+		// Backward-compatible fallback: legacy device-level config (ICCID == "") applies to the slot's active SIM
+		// when no profile-specific row has been created yet.
+		if devNormICCID != "" && wantNorm == devNormICCID {
+			for _, cfg := range s.vowifiConfigs {
+				if (cfg.DeviceID == targetID || cfg.DeviceID == deviceID) && normalizeICCID(cfg.ICCID) == "" {
+					return cfg, true
+				}
+			}
+		}
+		return model.VoWiFiConfig{DeviceID: targetID, ICCID: strings.TrimSpace(iccid)}, false
+	}
+	for _, cfg := range s.vowifiConfigs {
+		if (cfg.DeviceID == targetID || cfg.DeviceID == deviceID) && normalizeICCID(cfg.ICCID) == "" {
+			return cfg, true
+		}
 	}
 	for _, cfg := range s.vowifiConfigs {
 		if cfg.DeviceID == targetID || cfg.DeviceID == deviceID {
@@ -3518,6 +3694,11 @@ func (s *Store) UpsertVoWiFiConfig(req model.VoWiFiConfig) (model.VoWiFiConfig, 
 		return model.VoWiFiConfig{}, wrapStoreErr(ErrNotFound, "device not found")
 	}
 	req.DeviceID = dev.ID
+	req.ICCID = strings.TrimSpace(req.ICCID)
+	if req.ICCID == "" && strings.TrimSpace(dev.ICCID) != "" {
+		req.ICCID = strings.TrimSpace(dev.ICCID)
+	}
+	wantNorm := normalizeICCID(req.ICCID)
 	req.IMEI = strings.TrimSpace(req.IMEI)
 	req.EPDG = strings.TrimSpace(req.EPDG)
 	req.ProxyURL = strings.TrimSpace(req.ProxyURL)
@@ -3533,11 +3714,26 @@ func (s *Store) UpsertVoWiFiConfig(req model.VoWiFiConfig) (model.VoWiFiConfig, 
 	req.UpdatedAt = time.Now()
 
 	foundIdx := -1
+	legacyIdx := -1
 	for i := range s.vowifiConfigs {
-		if s.vowifiConfigs[i].DeviceID == dev.ID {
-			foundIdx = i
-			break
+		if s.vowifiConfigs[i].DeviceID != dev.ID {
+			continue
 		}
+		curNorm := normalizeICCID(s.vowifiConfigs[i].ICCID)
+		if curNorm == wantNorm {
+			foundIdx = i
+			continue
+		}
+		if curNorm == "" {
+			legacyIdx = i
+		}
+	}
+	var oldDBKeyToClean string
+	if foundIdx < 0 && wantNorm != "" && legacyIdx >= 0 &&
+		(normalizeICCID(dev.ICCID) == "" || normalizeICCID(dev.ICCID) == wantNorm) {
+		// Migrate legacy single-device config row cleanly into the card's ICCID-keyed row.
+		oldDBKeyToClean = vowifiConfigDBKey(s.vowifiConfigs[legacyIdx])
+		foundIdx = legacyIdx
 	}
 	if foundIdx >= 0 {
 		req.ProxyURL = preserveMaskedProxyPassword(req.ProxyURL, s.vowifiConfigs[foundIdx].ProxyURL)
@@ -3548,13 +3744,35 @@ func (s *Store) UpsertVoWiFiConfig(req model.VoWiFiConfig) (model.VoWiFiConfig, 
 	} else {
 		s.vowifiConfigs = append(s.vowifiConfigs, req)
 	}
+	if oldDBKeyToClean != "" && oldDBKeyToClean != vowifiConfigDBKey(req) {
+		s.dbDeleteVoWiFiConfigKeyLocked(oldDBKeyToClean)
+	}
+	// If an explicit ICCID row was updated/created and an orphan legacy ICCID=="" row still lingers on this device
+	// (either matching dev.ICCID or on a multi-profile eSIM device), clean up the orphan row so it never causes a 12s auto-connect loop.
+	if wantNorm != "" {
+		for i := len(s.vowifiConfigs) - 1; i >= 0; i-- {
+			if s.vowifiConfigs[i].DeviceID != dev.ID || normalizeICCID(s.vowifiConfigs[i].ICCID) != "" {
+				continue
+			}
+			if normalizeICCID(dev.ICCID) == "" || normalizeICCID(dev.ICCID) == wantNorm || s.deviceHasEsimProfilesLocked(dev.ID) {
+				s.dbDeleteVoWiFiConfigKeyLocked(vowifiConfigDBKey(s.vowifiConfigs[i]))
+				s.vowifiConfigs = append(s.vowifiConfigs[:i], s.vowifiConfigs[i+1:]...)
+			}
+		}
+	}
 	s.dbUpsertVoWiFiConfigLocked(req)
+	iccidLabel := "slot"
+	if len(wantNorm) > 6 {
+		iccidLabel = "..." + wantNorm[len(wantNorm)-6:]
+	} else if wantNorm != "" {
+		iccidLabel = wantNorm
+	}
 	s.appendAuditLocked(model.AuditLog{
 		ID:               s.nextIDStringLocked("audit"),
 		Actor:            "admin",
 		DeviceName:       dev.Name,
 		Action:           "update_vowifi_config",
-		ParameterSummary: fmt.Sprintf("enabled=%t epdg=%s", req.Enabled, firstNonEmpty(req.EPDG, "auto")),
+		ParameterSummary: fmt.Sprintf("card=%s enabled=%t resident=%t epdg=%s", iccidLabel, req.Enabled, req.Resident, firstNonEmpty(req.EPDG, "auto")),
 		Result:           "success",
 		CreatedAt:        req.UpdatedAt,
 	})

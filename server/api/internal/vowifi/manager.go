@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -21,7 +22,6 @@ import (
 	imsvoice "github.com/damonto/ims-go/ims/voice"
 	swutunnel "github.com/damonto/ims-go/swu/tunnel"
 	"github.com/damonto/ims-go/wfcsetup"
-	usim "github.com/damonto/wwan-go/sim"
 
 	"sms-forwarding/server/api/internal/model"
 	"sms-forwarding/server/api/internal/modem"
@@ -53,27 +53,97 @@ type ModemProvider interface {
 	SetProfileSwitchedHandler(fn func(deviceID, iccid string))
 }
 
+type extendedModemProvider interface {
+	SetIMSSMSLineSender(fn func(ctx context.Context, deviceID, targetICCID, phone, body string, preferIMS bool) (string, bool, error))
+	SetIMSSMSAvailabilityChecker(fn func(deviceID, targetICCID string) bool)
+	SetProfileSwitchedExHandler(fn func(deviceID, iccid string, manual bool))
+}
+
+type multiLineStoreBackend interface {
+	FindVoWiFiLineConfig(deviceID, iccid string) (model.VoWiFiConfig, bool)
+	EsimProfiles() []model.EsimProfile
+}
+
+type vowifiOnlineHookStore interface {
+	SetVoWiFiLineOnlineChecker(fn func(deviceID, iccid string) bool)
+}
+
+type vowifiBorrowHookStore interface {
+	SetVoWiFiCardBorrowChecker(fn func(deviceID string) bool)
+}
+
+type esimTaskCheckStore interface {
+	HasActiveEsimTask(deviceID string) bool
+}
+
 type deviceRunner struct {
-	mu          sync.Mutex
-	connectMu   sync.Mutex
-	deviceRecID string
-	terminalID  string
-	authICCID   string
-	cfg         model.VoWiFiConfig
-	state       model.VoWiFiStateSnapshot
-	client      *ims.Client
-	simTx       *modem.SIMAPDUTransmitter
-	ussdSession *ims.USSDSession
-	cancelFn    context.CancelFunc
-	running     bool
-	failCount   int
-	nextRetryAt time.Time
+	regAtomic      atomic.Bool
+	authNormAtomic atomic.Value // string
+
+	mu            sync.Mutex
+	connectMu     sync.Mutex
+	lineKey       string
+	deviceRecID   string
+	terminalID    string
+	authICCID     string
+	cfg           model.VoWiFiConfig
+	state         model.VoWiFiStateSnapshot
+	client        *ims.Client
+	simReader     *leasedUSIMReader
+	ussdSession   *ims.USSDSession
+	cancelFn      context.CancelFunc
+	attemptCancel context.CancelFunc
+	connectEpoch  uint64
+	connectedOnce bool
+	running       bool
+	simActive     bool // test/custom-hook registration flag when client is nil
+	failCount     int
+	nextRetryAt   time.Time
+}
+
+func (r *deviceRunner) syncAtomicsLocked() {
+	norm := normalizeVoWiFiICCID(firstNonEmpty(r.authICCID, r.state.ICCID, r.cfg.ICCID))
+	r.authNormAtomic.Store(norm)
+	r.regAtomic.Store(r.state.Active && (r.client != nil || r.simActive))
+}
+
+func (r *deviceRunner) atomicAuthNorm() string {
+	if v := r.authNormAtomic.Load(); v != nil {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+func (r *deviceRunner) beginConnectAttempt(parent context.Context) (uint64, context.Context) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	attemptCtx, attemptCancel := context.WithCancel(parent)
+	r.mu.Lock()
+	if r.attemptCancel != nil {
+		r.attemptCancel()
+	}
+	r.connectEpoch++
+	epoch := r.connectEpoch
+	r.attemptCancel = attemptCancel
+	r.mu.Unlock()
+	return epoch, attemptCtx
+}
+
+func (r *deviceRunner) isAttemptCurrent(epoch uint64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.connectEpoch == epoch
 }
 
 type activeCall struct {
 	mu              sync.Mutex
 	record          model.CallRecord
 	terminalID      string
+	runner          *deviceRunner
+	runnerClient    *ims.Client
 	imsCall         *imsvoice.Call
 	imsCallID       string
 	dialCancel      context.CancelFunc
@@ -81,6 +151,9 @@ type activeCall struct {
 	translator      *callTranslatorSession
 	liveSegments    map[string]model.CallTranscriptSegment
 	translateOptOut bool
+	createdAt       time.Time
+	lastRingAt      time.Time
+	finished        bool
 }
 
 type dynamicCallEndpoint struct {
@@ -126,17 +199,47 @@ func (d dynamicCallEndpoint) WriteRTP(ctx context.Context, data []byte) error {
 	return c.WriteRTP(ctx, data)
 }
 
-// Manager coordinates per-device VoWiFi (IMS over IKEv2/IPSec), Dual-Channel Voice Calls,
-// browser PCM16 audio bridges, IMS SMS fallback, and interactive USSD sessions.
+// Manager coordinates multi-profile resident VoWiFi (IMS over IKEv2/IPSec), time-shared eUICC
+// card authentication scheduling, Dual-Channel Voice Calls, browser PCM16 audio bridges,
+// IMS SMS routing, and interactive USSD sessions.
 type Manager struct {
 	store  StoreBackend
 	modems ModemProvider
 	root   context.Context
 
-	mu             sync.RWMutex
-	runners        map[string]*deviceRunner // keyed by Device.ID ("dev-100")
-	activeCalls    map[string]*activeCall   // keyed by CallRecord.ID ("call-101")
-	onStateChanged func(model.VoWiFiStateSnapshot)
+	mu                 sync.RWMutex
+	runners            map[string]*deviceRunner      // keyed by lineRunnerKey(Device.ID, ICCID)
+	schedulers         map[string]*slotAuthScheduler // keyed by Device.ID
+	activeCalls        map[string]*activeCall        // keyed by CallRecord.ID ("call-101")
+	onStateChanged     func(model.VoWiFiStateSnapshot)
+	anchorRestoreDelay time.Duration
+
+	// Optional hooks for deterministic multi-profile unit testing without live carrier ePDG / hardware UART
+	switchProfileHook      func(ctx context.Context, devRecID, targetICCID string) error
+	slotICCIDHook          func(devRecID string) string
+	simTxFactory           simTransmitterFactory
+	connectClientHook      func(ctx context.Context, r *deviceRunner, dev model.Device, simReader *leasedUSIMReader) error
+	sendIMSSMSHook         func(ctx context.Context, r *deviceRunner, phone, body string) (string, error)
+	cellularCallCheckHook  func(devRecID string) (hasCall bool, supported bool)
+	cellularRingSilenceDur time.Duration
+	incomingRingMaxDur     time.Duration
+	outgoingRingMaxDur     time.Duration
+	callWatchdogInterval   time.Duration
+}
+
+func (m *Manager) baseContext() context.Context {
+	if m.root != nil {
+		return m.root
+	}
+	return context.Background()
+}
+
+func lineRunnerKey(devRecID, iccid string) string {
+	norm := normalizeVoWiFiICCID(iccid)
+	if norm == "" {
+		return devRecID
+	}
+	return devRecID + "::" + norm
 }
 
 func (m *Manager) SetStateChangeHandler(fn func(model.VoWiFiStateSnapshot)) {
@@ -155,24 +258,52 @@ func (m *Manager) emitState(snap model.VoWiFiStateSnapshot) {
 }
 
 func NewManager(store StoreBackend, modems ModemProvider) *Manager {
-	log.Printf("vowifi engine initialized (pure-Go IKEv2/IPSec + SIP/RTP AMR-WB/AMR/PCMU)")
+	log.Printf("vowifi engine initialized (pure-Go IKEv2/IPSec + SIP/RTP AMR-WB/AMR/PCMU + Multi-Profile Resident Scheduler)")
 	m := &Manager{
 		store:       store,
 		modems:      modems,
 		root:        context.Background(),
 		runners:     make(map[string]*deviceRunner),
+		schedulers:  make(map[string]*slotAuthScheduler),
 		activeCalls: make(map[string]*activeCall),
+	}
+	if hookStore, ok := store.(vowifiOnlineHookStore); ok {
+		hookStore.SetVoWiFiLineOnlineChecker(m.IsLineRegistered)
+	}
+	if borrowStore, ok := store.(vowifiBorrowHookStore); ok {
+		borrowStore.SetVoWiFiCardBorrowChecker(m.IsCardBorrowing)
 	}
 	if modems != nil {
 		modems.SetCellularCallHandler(m.handleCellularCallEvent)
 		modems.SetIMSSMSSender(m.sendSMSViaIMS)
-		modems.SetProfileSwitchedHandler(m.handleProfileSwitched)
+		modems.SetProfileSwitchedHandler(func(deviceID, iccid string) {
+			m.handleProfileSwitchedEx(deviceID, iccid, true)
+		})
+		if ext, ok := modems.(extendedModemProvider); ok {
+			ext.SetIMSSMSLineSender(m.sendSMSViaIMSLine)
+			ext.SetIMSSMSAvailabilityChecker(m.IsLineRegistered)
+			ext.SetProfileSwitchedExHandler(m.handleProfileSwitchedEx)
+		}
 	}
 	return m
 }
 
 func (m *Manager) Start(ctx context.Context) {
 	m.root = ctx
+	go func() {
+		watchdogDur := m.callWatchdogTickInterval()
+		callTicker := time.NewTicker(watchdogDur)
+		defer callTicker.Stop()
+		m.sweepActiveCalls(time.Now())
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-callTicker.C:
+				m.sweepActiveCalls(now)
+			}
+		}
+	}()
 	go func() {
 		// Brief delay on boot to allow USB bridges to finish initial slot probing
 		select {
@@ -200,70 +331,472 @@ func normalizeVoWiFiICCID(raw string) string {
 	return strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "Ff"))
 }
 
+func (m *Manager) findLineConfig(deviceID, iccid string) (model.VoWiFiConfig, bool) {
+	if ml, ok := m.store.(multiLineStoreBackend); ok {
+		return ml.FindVoWiFiLineConfig(deviceID, iccid)
+	}
+	cfg, ok := m.store.FindVoWiFiConfig(deviceID)
+	if ok && normalizeVoWiFiICCID(iccid) != "" && normalizeVoWiFiICCID(cfg.ICCID) != "" &&
+		normalizeVoWiFiICCID(cfg.ICCID) != normalizeVoWiFiICCID(iccid) {
+		return model.VoWiFiConfig{DeviceID: deviceID, ICCID: iccid}, false
+	}
+	return cfg, ok
+}
+
+func (m *Manager) deviceEsimProfiles(devRecID string) []model.EsimProfile {
+	ml, ok := m.store.(multiLineStoreBackend)
+	if !ok {
+		return nil
+	}
+	var out []model.EsimProfile
+	for _, p := range ml.EsimProfiles() {
+		if p.DeviceID == devRecID {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (m *Manager) findProfileMeta(devRecID, iccid string) (model.EsimProfile, bool) {
+	norm := normalizeVoWiFiICCID(iccid)
+	if norm == "" {
+		return model.EsimProfile{}, false
+	}
+	for _, p := range m.deviceEsimProfiles(devRecID) {
+		if normalizeVoWiFiICCID(p.ICCID) == norm {
+			return p, true
+		}
+	}
+	return model.EsimProfile{}, false
+}
+
+func (m *Manager) isAvailableProfile(devRecID, iccid string) bool {
+	p, ok := m.findProfileMeta(devRecID, iccid)
+	return ok && p.Available
+}
+
+func (m *Manager) isProfileExplicitlyMissing(devRecID, iccid string) bool {
+	p, ok := m.findProfileMeta(devRecID, iccid)
+	return ok && !p.Available
+}
+
+func (m *Manager) profileDisplayLabel(devRecID, iccid string) string {
+	if p, ok := m.findProfileMeta(devRecID, iccid); ok {
+		title := firstNonEmpty(p.Nickname, p.ProfileName, p.Provider)
+		phone := strings.TrimSpace(p.PhoneNumber)
+		if phone == "" && p.PhoneNumberConflict == "" && p.PhoneNumberSource != "stale_modem_cache" {
+			phone = strings.TrimSpace(p.DetectedPhoneNumber)
+		}
+		if title != "" && phone != "" {
+			return fmt.Sprintf("%s (%s)", title, phone)
+		}
+		if title != "" {
+			return title
+		}
+		if phone != "" {
+			return phone
+		}
+	}
+	if dev, ok := m.store.FindDevice(devRecID); ok && normalizeVoWiFiICCID(dev.ICCID) == normalizeVoWiFiICCID(iccid) {
+		if dev.Operator != "" && dev.PhoneNumber != "" {
+			return fmt.Sprintf("%s (%s)", dev.Operator, dev.PhoneNumber)
+		}
+		return firstNonEmpty(dev.PhoneNumber, dev.Operator)
+	}
+	norm := normalizeVoWiFiICCID(iccid)
+	if len(norm) > 6 {
+		return "ICCID …" + norm[len(norm)-6:]
+	}
+	return norm
+}
+
+func (m *Manager) getSlotScheduler(devRecID string) *slotAuthScheduler {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sched, ok := m.schedulers[devRecID]
+	if !ok {
+		sched = newSlotAuthScheduler(m, devRecID)
+		m.schedulers[devRecID] = sched
+	}
+	return sched
+}
+
+// IsCardBorrowing reports lock-freely whether the given slot is actively borrowing, switching,
+// or queued to switch its physical eUICC card for VoWiFi authentication.
+func (m *Manager) IsCardBorrowing(deviceID string) bool {
+	target := strings.TrimSpace(deviceID)
+	if target == "" {
+		return false
+	}
+	m.mu.RLock()
+	sched := m.schedulers[target]
+	if sched == nil {
+		for _, r := range m.runners {
+			if r.terminalID == target {
+				sched = m.schedulers[r.deviceRecID]
+				break
+			}
+		}
+	}
+	m.mu.RUnlock()
+	return sched != nil && sched.IsBusy()
+}
+
+func (m *Manager) ClearManualAnchorOverride(deviceID string) {
+	dev, ok := m.store.FindDevice(deviceID)
+	target := strings.TrimSpace(deviceID)
+	if ok {
+		target = dev.ID
+	}
+	m.mu.RLock()
+	sched := m.schedulers[target]
+	m.mu.RUnlock()
+	if sched != nil {
+		sched.ClearManualAnchorOverride()
+	}
+}
+
+func (m *Manager) OnBackupRestored() {
+	m.sweepActiveCalls(time.Now())
+	go m.reconcileEnabledConfigs()
+}
+
+func (m *Manager) acquireCardAuthLease(ctx context.Context, devRecID, targetICCID string, manual bool) (*cardAuthLease, error) {
+	return m.getSlotScheduler(devRecID).Acquire(ctx, targetICCID, manual)
+}
+
+func (m *Manager) hasCustomCardBackend() bool {
+	return m.switchProfileHook != nil || m.connectClientHook != nil
+}
+
+func (m *Manager) findActiveSlotSession(devRecID string) *modem.SlotSession {
+	if m.modems == nil {
+		return nil
+	}
+	sess := m.modems.FindSession(devRecID)
+	if sess == nil || !sess.IsActive() {
+		return nil
+	}
+	return sess
+}
+
+func (m *Manager) currentSlotICCID(devRecID string) string {
+	if m.slotICCIDHook != nil {
+		if v := strings.TrimSpace(m.slotICCIDHook(devRecID)); v != "" {
+			return v
+		}
+	}
+	if sess := m.findActiveSlotSession(devRecID); sess != nil {
+		if v := strings.TrimSpace(sess.ICCID()); v != "" {
+			return v
+		}
+	}
+	if dev, ok := m.store.FindDevice(devRecID); ok {
+		return strings.TrimSpace(dev.ICCID)
+	}
+	return ""
+}
+
+func (m *Manager) slotCardBusyReason(devRecID string) string {
+	if m.store.HasActiveKeepaliveRun(devRecID) {
+		return "保活切卡任务执行中"
+	}
+	if taskStore, ok := m.store.(esimTaskCheckStore); ok && taskStore.HasActiveEsimTask(devRecID) {
+		return "eSIM LPA 下载任务执行中"
+	}
+	if ac := m.findActiveCallForDevice(devRecID); ac != nil {
+		ac.mu.Lock()
+		ch := ac.record.Channel
+		ac.mu.Unlock()
+		if ch == "cellular" {
+			return "当前插槽有进行中的蜂窝通话"
+		}
+	}
+	if sess := m.findActiveSlotSession(devRecID); sess != nil && sess.IsAPDUExclusive() {
+		return "eSIM LPA 下载任务占用中"
+	}
+	return ""
+}
+
+func (m *Manager) ensureSlotOnProfileForAuth(ctx context.Context, devRecID, targetICCID string) error {
+	wantNorm := normalizeVoWiFiICCID(targetICCID)
+	if wantNorm == "" {
+		return errors.New("目标 SIM / eSIM ICCID 为空")
+	}
+	curNorm := normalizeVoWiFiICCID(m.currentSlotICCID(devRecID))
+	if curNorm == wantNorm {
+		return nil
+	}
+	if m.switchProfileHook != nil {
+		return m.switchProfileHook(ctx, devRecID, targetICCID)
+	}
+	sess := m.findActiveSlotSession(devRecID)
+	if sess == nil {
+		return errors.New("目标模组插槽当前离线，无法切换到待鉴权的 eSIM Profile")
+	}
+	if p, hasMeta := m.findProfileMeta(devRecID, targetICCID); hasMeta && !p.Available {
+		return errors.New("目标 eSIM Profile 不在当前卡内，无法自动切换鉴权")
+	}
+	if dev, ok := m.store.FindDevice(devRecID); ok {
+		m.logDevice(dev.DeviceID, "info", fmt.Sprintf("VoWiFi 借卡调度：正在临时切换 eSIM 至 %s 完成 AKA 鉴权...", m.profileDisplayLabel(dev.ID, targetICCID)))
+	}
+	return sess.SwitchProfileForAuth(ctx, targetICCID)
+}
+
+func (m *Manager) switchSlotToAnchorProfile(ctx context.Context, devRecID, anchorICCID string) error {
+	if m.switchProfileHook != nil {
+		return m.switchProfileHook(ctx, devRecID, anchorICCID)
+	}
+	sess := m.findActiveSlotSession(devRecID)
+	if sess == nil {
+		return errors.New("slot offline")
+	}
+	return sess.SwitchProfileForAuth(ctx, anchorICCID)
+}
+
+func (m *Manager) desiredCellularAnchorICCID(devRecID, preBorrowICCID, manualOverrideICCID string, switchedAway bool) string {
+	profiles := m.deviceEsimProfiles(devRecID)
+	isAvail := func(iccid string) bool {
+		if normalizeVoWiFiICCID(iccid) == "" {
+			return false
+		}
+		if len(profiles) == 0 {
+			// Fresh/unsynced eSIM profile ledger: still allow restoring the known physical card from before the borrow.
+			return true
+		}
+		return m.isAvailableProfile(devRecID, iccid)
+	}
+	// If the user manually switched the physical eUICC to a non-VoWiFi card (e.g. to receive a cellular OTP),
+	// respect that manual card across routine background SIP 401 re-auth borrows until changed or anchor re-pinned.
+	if isAvail(manualOverrideICCID) && !m.IsLineRegistered(devRecID, manualOverrideICCID) {
+		return manualOverrideICCID
+	}
+	for _, p := range profiles {
+		if p.Available && p.CellularAnchor && normalizeVoWiFiICCID(p.ICCID) != "" {
+			return p.ICCID
+		}
+	}
+	if switchedAway && isAvail(preBorrowICCID) {
+		// Automatically restore the pre-borrow card when that card does NOT have a live VoWiFi tunnel
+		// (i.e. it relies on physical 4G cellular standby to receive SMS/calls!).
+		if !m.IsLineRegistered(devRecID, preBorrowICCID) {
+			return preBorrowICCID
+		}
+	}
+	return ""
+}
+
+func (m *Manager) markLineAuthQueued(devRecID, targetICCID string, queued bool) {
+	r := m.findLineRunner(devRecID, targetICCID)
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.state.AuthQueued == queued {
+		r.mu.Unlock()
+		return
+	}
+	r.state.AuthQueued = queued
+	if queued && !r.state.Active {
+		r.state.Status = "authenticating"
+	}
+	r.state.UpdatedAt = time.Now()
+	snap := m.snapshotBaseLocked(r)
+	r.mu.Unlock()
+	snap = m.enrichSnapshot(devRecID, snap)
+	m.syncDeviceVoWiFiSummary(devRecID)
+	m.emitState(snap)
+}
+
+func (m *Manager) markLineSwitchingCard(devRecID, targetICCID string) {
+	r := m.findLineRunner(devRecID, targetICCID)
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if !r.state.Active {
+		r.state.Status = "authenticating"
+		r.state.AuthQueued = false
+		r.state.UpdatedAt = time.Now()
+	}
+	snap := m.snapshotBaseLocked(r)
+	r.mu.Unlock()
+	snap = m.enrichSnapshot(devRecID, snap)
+	m.syncDeviceVoWiFiSummary(devRecID)
+	m.emitState(snap)
+}
+
+func (m *Manager) hasExplicitLineConfig(devRecID, iccid string) bool {
+	want := normalizeVoWiFiICCID(iccid)
+	if want == "" {
+		return false
+	}
+	for _, c := range m.store.VoWiFiConfigs() {
+		if c.DeviceID == devRecID && normalizeVoWiFiICCID(c.ICCID) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) pruneDeletedDeviceResources() {
+	existing := make(map[string]struct{})
+	for _, d := range m.store.Devices() {
+		existing[d.ID] = struct{}{}
+	}
+	var orphanRunners []*deviceRunner
+	var orphanSchedulers []*slotAuthScheduler
+	m.mu.Lock()
+	for key, r := range m.runners {
+		if _, ok := existing[r.deviceRecID]; !ok {
+			orphanRunners = append(orphanRunners, r)
+			delete(m.runners, key)
+		}
+	}
+	for devID, sched := range m.schedulers {
+		if _, ok := existing[devID]; !ok {
+			orphanSchedulers = append(orphanSchedulers, sched)
+			delete(m.schedulers, devID)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, sched := range orphanSchedulers {
+		sched.Stop()
+	}
+	for _, r := range orphanRunners {
+		m.stopRunner(r, "closed", "")
+	}
+}
+
 func (m *Manager) reconcileEnabledConfigs() {
 	now := time.Now()
+	m.pruneDeletedDeviceResources()
 
-	// Tear down any active host-network IPSec/SIP tunnel whose underlying physical modem/SIM went offline,
-	// was ejected, or switched to a different ICCID.
 	m.mu.RLock()
 	activeRunners := make([]*deviceRunner, 0, len(m.runners))
 	for _, r := range m.runners {
 		activeRunners = append(activeRunners, r)
 	}
 	m.mu.RUnlock()
+
 	for _, r := range activeRunners {
 		r.mu.Lock()
-		isLive := r.running || r.state.Active || r.client != nil
+		isLive := r.running || r.state.Active || r.client != nil || r.simActive
 		devRecID := r.deviceRecID
-		authICCID := normalizeVoWiFiICCID(r.authICCID)
+		rawICCID := firstNonEmpty(r.authICCID, r.state.ICCID, r.cfg.ICCID)
+		authICCID := normalizeVoWiFiICCID(rawICCID)
+		isResident := r.cfg.Resident
+		isActiveReg := r.state.Active
 		r.mu.Unlock()
 		if !isLive {
 			continue
 		}
 		dev, ok := m.store.FindDevice(devRecID)
-		if !ok || dev.Status != "online" {
+		if !ok {
 			m.stopRunner(r, "offline", "")
 			continue
 		}
-		curICCID := normalizeVoWiFiICCID(dev.ICCID)
-		if curICCID == "" {
-			m.stopRunner(r, "idle", "当前插槽无已启用的 SIM / eSIM")
+		if cfg, hasCfg := m.findLineConfig(dev.ID, rawICCID); !hasCfg || !cfg.Enabled {
+			m.stopRunner(r, "idle", "")
 			continue
 		}
-		if authICCID != "" && curICCID != authICCID {
-			m.stopRunner(r, "idle", "SIM / eSIM ICCID 已变更，旧隧道已释放")
+		if !isResident {
+			// Legacy single-card follow mode: tear down when physical device goes offline or switches to another SIM.
+			if dev.Status != "online" {
+				m.stopRunner(r, "offline", "")
+				continue
+			}
+			curICCID := normalizeVoWiFiICCID(m.currentSlotICCID(dev.ID))
+			if curICCID == "" {
+				m.stopRunner(r, "idle", "当前插槽无已启用的 SIM / eSIM")
+				continue
+			}
+			if authICCID != "" && curICCID != authICCID {
+				m.stopRunner(r, "idle", "SIM / eSIM ICCID 已变更，旧隧道已释放")
+				continue
+			}
+			continue
+		}
+
+		// Resident multi-profile mode: keep established tunnels alive across profile switches and transient modem resets!
+		if dev.Status == "online" && authICCID != "" && m.isProfileExplicitlyMissing(dev.ID, authICCID) {
+			m.stopRunner(r, "idle", "该 eSIM Profile 已从卡内移除或已换卡，常驻隧道已释放")
+			continue
+		}
+		if dev.Status != "online" && !isActiveReg {
+			m.stopRunner(r, "offline", "")
 			continue
 		}
 	}
 
-	for _, cfg := range m.store.VoWiFiConfigs() {
+	configs := m.store.VoWiFiConfigs()
+	// Prioritize lines matching the slot's currently enabled physical ICCID first so cold-boot requires minimal switches.
+	sort.SliceStable(configs, func(i, j int) bool {
+		di, okI := m.store.FindDevice(configs[i].DeviceID)
+		dj, okJ := m.store.FindDevice(configs[j].DeviceID)
+		curI := ""
+		if okI {
+			curI = normalizeVoWiFiICCID(m.currentSlotICCID(di.ID))
+		}
+		curJ := ""
+		if okJ {
+			curJ = normalizeVoWiFiICCID(m.currentSlotICCID(dj.ID))
+		}
+		matchI := curI != "" && normalizeVoWiFiICCID(firstNonEmpty(configs[i].ICCID, curI)) == curI
+		matchJ := curJ != "" && normalizeVoWiFiICCID(firstNonEmpty(configs[j].ICCID, curJ)) == curJ
+		if matchI != matchJ {
+			return matchI
+		}
+		return configs[i].DeviceID < configs[j].DeviceID
+	})
+
+	for _, cfg := range configs {
 		if !cfg.Enabled {
 			continue
 		}
 		dev, ok := m.store.FindDevice(cfg.DeviceID)
-		if !ok || dev.Status != "online" || normalizeVoWiFiICCID(dev.ICCID) == "" {
+		if !ok || dev.Status != "online" {
 			continue
 		}
-		if m.store.HasActiveKeepaliveRun(dev.ID) {
+		curSlotICCID := m.currentSlotICCID(dev.ID)
+		// Skip orphan legacy blank-ICCID rows when an explicit per-ICCID config already exists for the active card.
+		if normalizeVoWiFiICCID(cfg.ICCID) == "" && normalizeVoWiFiICCID(curSlotICCID) != "" && m.hasExplicitLineConfig(dev.ID, curSlotICCID) {
 			continue
 		}
-		if m.modems == nil {
+		targetICCID := strings.TrimSpace(firstNonEmpty(cfg.ICCID, curSlotICCID))
+		targetNorm := normalizeVoWiFiICCID(targetICCID)
+		if targetNorm == "" {
 			continue
 		}
-		sess := m.modems.FindSession(dev.ID)
-		if sess == nil || !sess.IsActive() || sess.IsAPDUExclusive() {
+		if m.isProfileExplicitlyMissing(dev.ID, targetICCID) {
 			continue
 		}
-		r := m.ensureRunner(dev, cfg)
+		// Non-resident configs only auto-connect while their SIM is the slot's active physical SIM.
+		if !cfg.Resident && normalizeVoWiFiICCID(curSlotICCID) != "" && targetNorm != normalizeVoWiFiICCID(curSlotICCID) {
+			continue
+		}
+		if m.slotCardBusyReason(dev.ID) != "" {
+			continue
+		}
+		if !m.hasCustomCardBackend() {
+			sess := m.findActiveSlotSession(dev.ID)
+			if sess == nil {
+				continue
+			}
+		}
+		r := m.ensureLineRunner(dev, cfg, targetICCID)
 		r.mu.Lock()
-		alreadyRunning := r.running
+		alreadyRunning := r.running || r.state.Active
 		status := r.state.Status
+		switchLimited := r.state.SwitchLimited
 		retryReady := r.nextRetryAt.IsZero() || !now.Before(r.nextRetryAt)
 		r.mu.Unlock()
-		if !alreadyRunning && status != "action_required" && retryReady {
-			go func(devID string) {
-				_, _ = m.connectInternal(m.root, devID, false)
-			}(dev.ID)
+		if !alreadyRunning && status != "action_required" && !switchLimited && retryReady {
+			epoch, attemptCtx := r.beginConnectAttempt(m.baseContext())
+			go func(devID, iccid string, ep uint64, aCtx context.Context) {
+				_, _ = m.connectLineWithEpoch(aCtx, devID, iccid, false, ep)
+			}(dev.ID, targetICCID, epoch, attemptCtx)
 		}
 	}
 }
@@ -274,88 +807,324 @@ func (m *Manager) stopAll() {
 	for _, r := range m.runners {
 		runners = append(runners, r)
 	}
+	schedulers := make([]*slotAuthScheduler, 0, len(m.schedulers))
+	for _, s := range m.schedulers {
+		schedulers = append(schedulers, s)
+	}
 	calls := make([]*activeCall, 0, len(m.activeCalls))
 	for _, ac := range m.activeCalls {
 		calls = append(calls, ac)
 	}
 	m.mu.RUnlock()
 
+	for _, s := range schedulers {
+		s.Stop()
+	}
 	for _, ac := range calls {
-		if ac.audio != nil {
-			ac.audio.Stop()
-		}
+		m.finishActiveCall(ac, "ended", "服务已停止")
 	}
 	for _, r := range runners {
 		m.stopRunner(r, "closed", "")
 	}
 }
 
+func (m *Manager) findLineRunner(devRecID, iccid string) *deviceRunner {
+	norm := normalizeVoWiFiICCID(iccid)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if norm != "" {
+		if r, ok := m.runners[lineRunnerKey(devRecID, norm)]; ok {
+			return r
+		}
+		if legacy, ok := m.runners[devRecID]; ok {
+			legacy.mu.Lock()
+			legNorm := normalizeVoWiFiICCID(firstNonEmpty(legacy.authICCID, legacy.cfg.ICCID, legacy.state.ICCID))
+			legacy.mu.Unlock()
+			if legNorm == norm {
+				return legacy
+			}
+		}
+		return nil
+	}
+	if r, ok := m.runners[devRecID]; ok {
+		return r
+	}
+	curNorm := normalizeVoWiFiICCID(m.currentSlotICCID(devRecID))
+	if curNorm != "" {
+		if r, ok := m.runners[lineRunnerKey(devRecID, curNorm)]; ok {
+			return r
+		}
+	}
+	return nil
+}
+
 func (m *Manager) ensureRunner(dev model.Device, cfg model.VoWiFiConfig) *deviceRunner {
+	return m.ensureLineRunner(dev, cfg, firstNonEmpty(cfg.ICCID, dev.ICCID))
+}
+
+func (m *Manager) ensureLineRunner(dev model.Device, cfg model.VoWiFiConfig, targetICCID string) *deviceRunner {
+	cleanICCID := strings.TrimSpace(firstNonEmpty(targetICCID, cfg.ICCID, dev.ICCID))
+	norm := normalizeVoWiFiICCID(cleanICCID)
+	key := lineRunnerKey(dev.ID, norm)
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	r, exists := m.runners[dev.ID]
+	r, exists := m.runners[key]
+	if !exists && norm != "" {
+		// Upgrade an idle legacy device-keyed runner cleanly if it matches or has no ICCID yet.
+		if leg, hasLeg := m.runners[dev.ID]; hasLeg {
+			leg.mu.Lock()
+			legNorm := normalizeVoWiFiICCID(firstNonEmpty(leg.authICCID, leg.cfg.ICCID))
+			idleLeg := !leg.running && !leg.state.Active && (legNorm == "" || legNorm == norm)
+			leg.mu.Unlock()
+			if idleLeg {
+				delete(m.runners, dev.ID)
+				leg.lineKey = key
+				m.runners[key] = leg
+				r = leg
+				exists = true
+			}
+		}
+	}
 	if !exists {
 		r = &deviceRunner{
+			lineKey:     key,
 			deviceRecID: dev.ID,
 			terminalID:  dev.DeviceID,
 			cfg:         cfg,
 			state: model.VoWiFiStateSnapshot{
+				LineKey:    key,
 				DeviceID:   dev.ID,
 				DeviceName: dev.Name,
 				Enabled:    cfg.Enabled,
+				Resident:   cfg.Resident,
 				Status:     "idle",
-				ICCID:      dev.ICCID,
-				IMSI:       dev.IMSI,
-				MCCMNC:     mccMncFromIMSI(dev.IMSI),
+				ICCID:      cleanICCID,
+				IMSI:       m.initialIMSIForLine(dev, cleanICCID),
+				MCCMNC:     mccMncFromIMSI(m.initialIMSIForLine(dev, cleanICCID)),
 				IMEI:       firstNonEmpty(cfg.IMEI, dev.IMEI),
 				EPDG:       cfg.EPDG,
 				UpdatedAt:  time.Now(),
 			},
 		}
-		m.runners[dev.ID] = r
+		r.syncAtomicsLocked()
+		m.runners[key] = r
+		m.mu.Unlock()
 		return r
 	}
+	m.mu.Unlock()
+
 	r.mu.Lock()
+	r.lineKey = key
 	r.terminalID = dev.DeviceID
 	r.cfg = cfg
+	r.state.LineKey = key
 	r.state.DeviceName = dev.Name
 	r.state.Enabled = cfg.Enabled
-	if dev.ICCID != "" {
-		r.state.ICCID = dev.ICCID
+	r.state.Resident = cfg.Resident
+	if cleanICCID != "" {
+		r.state.ICCID = cleanICCID
 	}
-	if dev.IMSI != "" {
-		r.state.IMSI = dev.IMSI
-		r.state.MCCMNC = mccMncFromIMSI(dev.IMSI)
+	if imsi := m.initialIMSIForLine(dev, cleanICCID); imsi != "" && r.state.IMSI == "" {
+		r.state.IMSI = imsi
+		r.state.MCCMNC = mccMncFromIMSI(imsi)
 	}
-	if imei := firstNonEmpty(cfg.IMEI, dev.IMEI); imei != "" {
+	if imei := firstNonEmpty(cfg.IMEI, r.state.IMEI, dev.IMEI); imei != "" {
 		r.state.IMEI = imei
 	}
 	if cfg.EPDG != "" {
 		r.state.EPDG = cfg.EPDG
 	}
+	r.syncAtomicsLocked()
 	r.mu.Unlock()
 	return r
 }
 
+func (m *Manager) initialIMSIForLine(dev model.Device, iccid string) string {
+	if normalizeVoWiFiICCID(iccid) != "" && normalizeVoWiFiICCID(iccid) == normalizeVoWiFiICCID(dev.ICCID) {
+		return dev.IMSI
+	}
+	return ""
+}
+
+// snapshotBaseLocked copies runner fields and syncs lock-free atomics while holding r.mu.Lock().
+// It MUST NOT call into m.store or m.currentSlotICCID (preventing AB-BA deadlocks with Store.mu).
+func (m *Manager) snapshotBaseLocked(r *deviceRunner) model.VoWiFiStateSnapshot {
+	r.syncAtomicsLocked()
+	snap := r.state
+	iccid := firstNonEmpty(r.authICCID, snap.ICCID, r.cfg.ICCID)
+	snap.ICCID = iccid
+	snap.LineKey = lineRunnerKey(r.deviceRecID, iccid)
+	snap.Resident = r.cfg.Resident
+	snap.Enabled = r.cfg.Enabled || snap.Enabled
+	if r.simReader != nil {
+		snap.DetachedCard = snap.Active && r.simReader.IsDetached()
+	}
+	return snap
+}
+
+// enrichSnapshot attaches Store profile metadata and live CardActive flags AFTER r.mu is unlocked.
+func (m *Manager) enrichSnapshot(devRecID string, snap model.VoWiFiStateSnapshot) model.VoWiFiStateSnapshot {
+	curSlotNorm := normalizeVoWiFiICCID(m.currentSlotICCID(devRecID))
+	snap.CardActive = curSlotNorm != "" && normalizeVoWiFiICCID(snap.ICCID) == curSlotNorm
+	if p, ok := m.findProfileMeta(devRecID, snap.ICCID); ok {
+		snap.ProfileID = p.ID
+		snap.ProfileName = firstNonEmpty(p.Nickname, p.ProfileName, p.Provider)
+		phone := strings.TrimSpace(p.PhoneNumber)
+		if phone == "" && p.PhoneNumberConflict == "" && p.PhoneNumberSource != "stale_modem_cache" {
+			phone = strings.TrimSpace(p.DetectedPhoneNumber)
+		}
+		snap.PhoneNumber = phone
+	} else if dev, ok := m.store.FindDevice(devRecID); ok && snap.CardActive {
+		snap.ProfileName = dev.Operator
+		snap.PhoneNumber = dev.PhoneNumber
+	}
+	return snap
+}
+
+func (m *Manager) syncDeviceVoWiFiSummary(devRecID string) {
+	dev, ok := m.store.FindDevice(devRecID)
+	if !ok {
+		return
+	}
+	m.mu.RLock()
+	var devRunners []*deviceRunner
+	for _, r := range m.runners {
+		if r.deviceRecID == dev.ID {
+			devRunners = append(devRunners, r)
+		}
+	}
+	m.mu.RUnlock()
+
+	registeredCount := 0
+	connectingCount := 0
+	var activeLabels []string
+	primaryStatus := "idle"
+	primarySummary := ""
+	curNorm := normalizeVoWiFiICCID(m.currentSlotICCID(dev.ID))
+
+	for _, r := range devRunners {
+		r.mu.Lock()
+		st := r.state
+		iccid := firstNonEmpty(r.authICCID, st.ICCID, r.cfg.ICCID)
+		r.mu.Unlock()
+
+		if st.Active && st.Status == "registered" {
+			registeredCount++
+			lbl := m.profileDisplayLabel(dev.ID, iccid)
+			if lbl != "" {
+				activeLabels = append(activeLabels, lbl)
+			}
+			if primarySummary == "" || normalizeVoWiFiICCID(iccid) == curNorm {
+				primarySummary = fmt.Sprintf("IMS 已注册 (%s)", firstNonEmpty(st.InnerIP, "IPSec"))
+			}
+		} else if st.Status == "connecting" || st.Status == "authenticating" || st.Status == "reconnecting" {
+			connectingCount++
+			if primaryStatus == "idle" {
+				primaryStatus = st.Status
+				primarySummary = firstNonEmpty(st.LastError, "正在建立 VoWiFi 隧道...")
+			}
+		} else if st.Status != "" && st.Status != "idle" && primaryStatus == "idle" {
+			primaryStatus = st.Status
+			primarySummary = st.LastError
+		}
+	}
+
+	if registeredCount > 0 {
+		primaryStatus = "registered"
+		if registeredCount > 1 {
+			primarySummary = fmt.Sprintf("%d 个号码 VoWiFi 常驻在线 (%s)", registeredCount, strings.Join(activeLabels, " / "))
+		} else if connectingCount > 0 {
+			primarySummary = fmt.Sprintf("%s · 另有 %d 号鉴权中", firstNonEmpty(primarySummary, "IMS 已注册"), connectingCount)
+		}
+	}
+	m.store.UpdateDeviceVoWiFiRuntime(dev.ID, primaryStatus, primarySummary)
+}
+
 func (m *Manager) States() []model.VoWiFiStateSnapshot {
 	devices := m.store.Devices()
-	out := make([]model.VoWiFiStateSnapshot, 0, len(devices))
+	allConfigs := m.store.VoWiFiConfigs()
+	out := make([]model.VoWiFiStateSnapshot, 0, len(devices)*2)
+
 	for _, dev := range devices {
-		cfg, _ := m.store.FindVoWiFiConfig(dev.ID)
-		r := m.ensureRunner(dev, cfg)
-		r.mu.Lock()
-		snap := r.state
-		if dev.Status != "online" && !snap.Active {
-			snap.Status = "offline"
+		seenNorm := make(map[string]struct{})
+		var lineICCIDs []string
+		addCandidate := func(iccid string) {
+			norm := normalizeVoWiFiICCID(iccid)
+			if _, dup := seenNorm[norm]; dup {
+				return
+			}
+			seenNorm[norm] = struct{}{}
+			lineICCIDs = append(lineICCIDs, strings.TrimSpace(iccid))
 		}
-		r.mu.Unlock()
-		out = append(out, snap)
+
+		// 1. All available eSIM profiles on this device
+		for _, p := range m.deviceEsimProfiles(dev.ID) {
+			if p.Available && normalizeVoWiFiICCID(p.ICCID) != "" {
+				addCandidate(p.ICCID)
+			}
+		}
+		// 2. Currently active SIM on the slot (covers physical SIM cards without EsimProfile rows)
+		curSlotICCID := m.currentSlotICCID(dev.ID)
+		if normalizeVoWiFiICCID(curSlotICCID) != "" {
+			addCandidate(curSlotICCID)
+		}
+		// 3. Any configured VoWiFi lines for this device
+		for _, cfg := range allConfigs {
+			if cfg.DeviceID == dev.ID && normalizeVoWiFiICCID(cfg.ICCID) != "" && !m.isProfileExplicitlyMissing(dev.ID, cfg.ICCID) {
+				addCandidate(cfg.ICCID)
+			}
+		}
+		// 4. Any actively running/registered in-memory runners on this device (excluding idle deleted/missing profiles)
+		m.mu.RLock()
+		for _, r := range m.runners {
+			if r.deviceRecID == dev.ID {
+				r.mu.Lock()
+				isLive := r.running || r.state.Active || r.simActive
+				rICCID := firstNonEmpty(r.authICCID, r.state.ICCID, r.cfg.ICCID)
+				r.mu.Unlock()
+				if isLive && normalizeVoWiFiICCID(rICCID) != "" && !m.isProfileExplicitlyMissing(dev.ID, rICCID) {
+					addCandidate(rICCID)
+				}
+			}
+		}
+		m.mu.RUnlock()
+
+		// 5. Fallback empty-card placeholder when slot has no SIM/eSIM at all
+		if len(lineICCIDs) == 0 {
+			addCandidate("")
+		}
+
+		for _, iccid := range lineICCIDs {
+			cfg, _ := m.findLineConfig(dev.ID, iccid)
+			r := m.ensureLineRunner(dev, cfg, iccid)
+			r.mu.Lock()
+			snap := m.snapshotBaseLocked(r)
+			if dev.Status != "online" && !snap.Active {
+				snap.Status = "offline"
+			}
+			r.mu.Unlock()
+			snap = m.enrichSnapshot(dev.ID, snap)
+			out = append(out, snap)
+		}
 	}
+
 	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].DeviceID != out[j].DeviceID {
+			if out[i].Active != out[j].Active {
+				return out[i].Active
+			}
+			return out[i].DeviceID < out[j].DeviceID
+		}
 		if out[i].Active != out[j].Active {
 			return out[i].Active
 		}
-		return out[i].DeviceID < out[j].DeviceID
+		if out[i].CardActive != out[j].CardActive {
+			return out[i].CardActive
+		}
+		if out[i].Enabled != out[j].Enabled {
+			return out[i].Enabled
+		}
+		return out[i].LineKey < out[j].LineKey
 	})
 	return out
 }
@@ -372,18 +1141,43 @@ func (m *Manager) UpdateConfig(ctx context.Context, req model.VoWiFiConfig) (mod
 	if !ok {
 		return saved, model.VoWiFiStateSnapshot{}, errors.New("device not found")
 	}
-	r := m.ensureRunner(dev, saved)
+	targetICCID := firstNonEmpty(saved.ICCID, m.currentSlotICCID(dev.ID))
+	r := m.ensureLineRunner(dev, saved, targetICCID)
 	if !saved.Enabled {
 		snap := m.stopRunner(r, "idle", "")
 		return saved, snap, nil
 	}
 	if dev.Status == "online" {
-		snap, connErr := m.Connect(ctx, dev.ID)
-		return saved, snap, connErr
+		curNorm := normalizeVoWiFiICCID(m.currentSlotICCID(dev.ID))
+		wantNorm := normalizeVoWiFiICCID(targetICCID)
+		// If this profile is already the active SIM on the slot, connect immediately;
+		// if it's a standby eSIM profile with Resident=true, enqueue background borrow & connect!
+		if wantNorm == curNorm || saved.Resident {
+			if wantNorm != curNorm {
+				epoch, attemptCtx := r.beginConnectAttempt(m.baseContext())
+				r.mu.Lock()
+				r.state.Status = "authenticating"
+				r.state.AuthQueued = true
+				r.state.SwitchLimited = false
+				r.state.UpdatedAt = time.Now()
+				snap := m.snapshotBaseLocked(r)
+				r.mu.Unlock()
+				snap = m.enrichSnapshot(dev.ID, snap)
+				m.syncDeviceVoWiFiSummary(dev.ID)
+				m.emitState(snap)
+				go func(devID, iccid string, ep uint64, aCtx context.Context) {
+					_, _ = m.connectLineWithEpoch(aCtx, devID, iccid, true, ep)
+				}(dev.ID, targetICCID, epoch, attemptCtx)
+				return saved, snap, nil
+			}
+			snap, connErr := m.ConnectLine(ctx, dev.ID, targetICCID)
+			return saved, snap, connErr
+		}
 	}
 	r.mu.Lock()
-	snap := r.state
+	snap := m.snapshotBaseLocked(r)
 	r.mu.Unlock()
+	snap = m.enrichSnapshot(dev.ID, snap)
 	return saved, snap, nil
 }
 
@@ -399,112 +1193,383 @@ func computeRetryBackoff(failCount int) time.Duration {
 	return d
 }
 
-func (m *Manager) Connect(ctx context.Context, deviceID string) (model.VoWiFiStateSnapshot, error) {
-	return m.connectInternal(ctx, deviceID, true)
+func (m *Manager) countEnabledVoWiFiLinesOnDevice(devRecID string) int {
+	count := 0
+	for _, cfg := range m.store.VoWiFiConfigs() {
+		if cfg.DeviceID == devRecID && (cfg.Enabled || cfg.Resident) {
+			count++
+		}
+	}
+	return count
 }
 
-func (m *Manager) connectInternal(_ context.Context, deviceID string, resetBackoff bool) (model.VoWiFiStateSnapshot, error) {
+func (m *Manager) resolveLineIMEI(dev model.Device, sessionIMEI string, cfg model.VoWiFiConfig, targetICCID string) string {
+	if explicit := strings.TrimSpace(cfg.IMEI); len(onlyDigits(explicit)) >= 14 {
+		return resolveDeviceIMEI(explicit)
+	}
+	norm := normalizeVoWiFiICCID(targetICCID)
+	if norm != "" && (cfg.Resident || m.countEnabledVoWiFiLinesOnDevice(dev.ID) > 1) {
+		return resolveDeviceIMEI(dev.DeviceID + ":" + norm)
+	}
+	return resolveDeviceIMEI(cfg.IMEI, sessionIMEI, dev.IMEI, dev.DeviceID)
+}
+
+func (m *Manager) Connect(ctx context.Context, deviceID string) (model.VoWiFiStateSnapshot, error) {
+	return m.ConnectLine(ctx, deviceID, "")
+}
+
+func (m *Manager) ConnectLine(ctx context.Context, deviceID, iccid string) (model.VoWiFiStateSnapshot, error) {
 	dev, ok := m.store.FindDevice(deviceID)
 	if !ok {
 		return model.VoWiFiStateSnapshot{}, errors.New("未找到目标终端")
 	}
-	if m.modems == nil {
+	curSlotICCID := m.currentSlotICCID(dev.ID)
+	targetICCID := strings.TrimSpace(firstNonEmpty(iccid, curSlotICCID))
+	if normalizeVoWiFiICCID(targetICCID) == "" {
+		return model.VoWiFiStateSnapshot{}, errors.New("当前插槽未检测到已启用的 SIM / eSIM Profile，请指定要连接的 eSIM 号码")
+	}
+	if normalizeVoWiFiICCID(curSlotICCID) != "" && normalizeVoWiFiICCID(targetICCID) != normalizeVoWiFiICCID(curSlotICCID) {
+		// Connecting a standby eSIM profile requires ~20-35s eUICC profile switch before AKA handshake:
+		// persist enabled+resident immediately and launch the borrow+handshake asynchronously so HTTP responds fast!
+		cfg, hasCfg := m.findLineConfig(dev.ID, targetICCID)
+		if !hasCfg {
+			cfg = model.VoWiFiConfig{
+				DeviceID:       dev.ID,
+				ICCID:          targetICCID,
+				Resident:       true,
+				Enabled:        true,
+				AutoSMSOverIMS: true,
+			}
+		} else {
+			cfg.ICCID = targetICCID
+			cfg.Enabled = true
+			cfg.Resident = true
+		}
+		cfg, _ = m.store.UpsertVoWiFiConfig(cfg)
+		m.getSlotScheduler(dev.ID).ResetSwitchLimit(targetICCID)
+		r := m.ensureLineRunner(dev, cfg, targetICCID)
+		epoch, attemptCtx := r.beginConnectAttempt(m.baseContext())
+		r.mu.Lock()
+		r.failCount = 0
+		r.nextRetryAt = time.Time{}
+		r.state.Enabled = true
+		r.state.Resident = true
+		r.state.SwitchLimited = false
+		r.state.AuthQueued = true
+		r.state.Status = "authenticating"
+		r.state.LastError = ""
+		r.state.UpdatedAt = time.Now()
+		snap := m.snapshotBaseLocked(r)
+		r.mu.Unlock()
+		snap = m.enrichSnapshot(dev.ID, snap)
+		m.syncDeviceVoWiFiSummary(dev.ID)
+		m.emitState(snap)
+		go func(devID, lineICCID string, ep uint64, aCtx context.Context) {
+			_, _ = m.connectLineWithEpoch(aCtx, devID, lineICCID, true, ep)
+		}(dev.ID, targetICCID, epoch, attemptCtx)
+		return snap, nil
+	}
+	return m.connectLineInternal(ctx, dev.ID, targetICCID, true)
+}
+
+func (m *Manager) connectLineInternal(ctx context.Context, deviceID, iccid string, manual bool) (model.VoWiFiStateSnapshot, error) {
+	dev, ok := m.store.FindDevice(deviceID)
+	if !ok {
+		return model.VoWiFiStateSnapshot{}, errors.New("未找到目标终端")
+	}
+	curSlotICCID := m.currentSlotICCID(dev.ID)
+	targetICCID := strings.TrimSpace(firstNonEmpty(iccid, curSlotICCID))
+	cfg, _ := m.findLineConfig(dev.ID, targetICCID)
+	r := m.ensureLineRunner(dev, cfg, targetICCID)
+	parentCtx := m.baseContext()
+	if ctx != nil && ctx != m.root {
+		// Allow caller cancellation, while keeping the runner itself tied to m.baseContext() once launched.
+		epoch, attemptCtx := r.beginConnectAttempt(parentCtx)
+		stopLink := context.AfterFunc(ctx, func() {
+			// Only cancel if caller HTTP context aborted before handshake started
+			if ctx.Err() != nil {
+				r.mu.Lock()
+				if r.connectEpoch == epoch && r.attemptCancel != nil && !r.running {
+					r.attemptCancel()
+				}
+				r.mu.Unlock()
+			}
+		})
+		defer stopLink()
+		return m.connectLineWithEpoch(attemptCtx, dev.ID, targetICCID, manual, epoch)
+	}
+	epoch, attemptCtx := r.beginConnectAttempt(parentCtx)
+	return m.connectLineWithEpoch(attemptCtx, dev.ID, targetICCID, manual, epoch)
+}
+
+func (m *Manager) connectLineWithEpoch(attemptCtx context.Context, deviceID, iccid string, manual bool, epoch uint64) (model.VoWiFiStateSnapshot, error) {
+	dev, ok := m.store.FindDevice(deviceID)
+	if !ok {
+		return model.VoWiFiStateSnapshot{}, errors.New("未找到目标终端")
+	}
+	if !m.hasCustomCardBackend() && m.modems == nil {
 		return model.VoWiFiStateSnapshot{}, errors.New("串口桥接管理器未启用")
 	}
-	session := m.modems.FindSession(dev.ID)
-	if session == nil || !session.IsActive() {
-		return model.VoWiFiStateSnapshot{}, errors.New("目标模组插槽当前离线，无法访问 SIM 卡进行 EAP-AKA 鉴权")
+	if !m.hasCustomCardBackend() {
+		session := m.modems.FindSession(dev.ID)
+		if session == nil || !session.IsActive() {
+			return model.VoWiFiStateSnapshot{}, errors.New("目标模组插槽当前离线，无法访问 SIM 卡进行 EAP-AKA 鉴权")
+		}
+		if session.IsAPDUExclusive() {
+			return model.VoWiFiStateSnapshot{}, errors.New("该插槽正在下载 eSIM Profile，请等待完成后再连接 VoWiFi")
+		}
 	}
-	if session.IsAPDUExclusive() {
-		return model.VoWiFiStateSnapshot{}, errors.New("该插槽正在下载 eSIM Profile，请等待完成后再连接 VoWiFi")
-	}
-
-	cfg, hasCfg := m.store.FindVoWiFiConfig(dev.ID)
-	if !hasCfg {
-		cfg = model.VoWiFiConfig{DeviceID: dev.ID, Enabled: true, AutoSMSOverIMS: true}
-		cfg, _ = m.store.UpsertVoWiFiConfig(cfg)
-	} else if !cfg.Enabled {
-		cfg.Enabled = true
-		cfg, _ = m.store.UpsertVoWiFiConfig(cfg)
+	if taskStore, ok := m.store.(esimTaskCheckStore); ok && taskStore.HasActiveEsimTask(dev.ID) {
+		return model.VoWiFiStateSnapshot{}, errors.New("该插槽正在执行 eSIM 下载任务，请等待完成后再连接 VoWiFi")
 	}
 
-	r := m.ensureRunner(dev, cfg)
-	if !resetBackoff {
+	curSlotICCID := m.currentSlotICCID(dev.ID)
+	targetICCID := strings.TrimSpace(firstNonEmpty(iccid, curSlotICCID))
+	if normalizeVoWiFiICCID(targetICCID) == "" {
+		return model.VoWiFiStateSnapshot{}, errors.New("当前插槽未检测到已启用的 SIM / eSIM Profile，无法连接 Wi-Fi Calling")
+	}
+	if m.isProfileExplicitlyMissing(dev.ID, targetICCID) {
+		return model.VoWiFiStateSnapshot{}, errors.New("目标 eSIM Profile 不在当前卡内")
+	}
+
+	cfg, hasCfg := m.findLineConfig(dev.ID, targetICCID)
+	_, isEsimProf := m.findProfileMeta(dev.ID, targetICCID)
+	if !manual {
+		// Reconcile/auto-retry MUST NEVER resurrect a config that the user disabled or deleted!
+		if !hasCfg || !cfg.Enabled {
+			r := m.ensureLineRunner(dev, cfg, targetICCID)
+			r.mu.Lock()
+			snap := m.snapshotBaseLocked(r)
+			r.mu.Unlock()
+			return m.enrichSnapshot(dev.ID, snap), nil
+		}
+	} else {
+		if !hasCfg {
+			cfg = model.VoWiFiConfig{
+				DeviceID:       dev.ID,
+				ICCID:          targetICCID,
+				Resident:       isEsimProf,
+				Enabled:        true,
+				AutoSMSOverIMS: true,
+			}
+			cfg, _ = m.store.UpsertVoWiFiConfig(cfg)
+		} else if !cfg.Enabled {
+			cfg.Enabled = true
+			if isEsimProf && normalizeVoWiFiICCID(targetICCID) != normalizeVoWiFiICCID(curSlotICCID) {
+				cfg.Resident = true
+			}
+			cfg, _ = m.store.UpsertVoWiFiConfig(cfg)
+		}
+	}
+
+	r := m.ensureLineRunner(dev, cfg, targetICCID)
+	if !manual {
 		if !r.connectMu.TryLock() {
 			r.mu.Lock()
-			snap := r.state
+			snap := m.snapshotBaseLocked(r)
 			r.mu.Unlock()
-			return snap, nil
+			return m.enrichSnapshot(dev.ID, snap), nil
 		}
 		defer r.connectMu.Unlock()
 	} else {
 		r.connectMu.Lock()
 		defer r.connectMu.Unlock()
+	}
+
+	if attemptCtx.Err() != nil || !r.isAttemptCurrent(epoch) {
+		r.mu.Lock()
+		snap := m.snapshotBaseLocked(r)
+		r.mu.Unlock()
+		return m.enrichSnapshot(dev.ID, snap), context.Canceled
+	}
+	if manual {
 		r.mu.Lock()
 		r.failCount = 0
 		r.nextRetryAt = time.Time{}
+		r.state.SwitchLimited = false
 		r.mu.Unlock()
 	}
 
-	// Stop any stale client and SIM logical channel first
-	m.stopRunner(r, "connecting", "")
+	// Tear down any stale active client on THIS line without canceling our current attemptCtx/epoch.
+	m.stopRunnerClientOnly(r, "authenticating")
 
-	simICCID := firstNonEmpty(session.ICCID(), dev.ICCID)
-	if normalizeVoWiFiICCID(simICCID) == "" {
-		return model.VoWiFiStateSnapshot{}, errors.New("当前插槽未检测到已启用的 SIM / eSIM Profile，无法连接 Wi-Fi Calling")
+	leaseCtx, leaseCancel := context.WithTimeout(attemptCtx, 3*time.Minute)
+	lease, leaseErr := m.acquireCardAuthLease(leaseCtx, dev.ID, targetICCID, manual)
+	leaseCancel()
+	if leaseErr != nil {
+		if attemptCtx.Err() != nil || !r.isAttemptCurrent(epoch) || errors.Is(leaseErr, context.Canceled) {
+			r.mu.Lock()
+			snap := m.snapshotBaseLocked(r)
+			r.mu.Unlock()
+			return m.enrichSnapshot(dev.ID, snap), leaseErr
+		}
+		if errors.Is(leaseErr, errSwitchLimitExceeded) {
+			r.mu.Lock()
+			r.state.Status = "switch_limited"
+			r.state.SwitchLimited = true
+			r.state.AuthQueued = false
+			r.state.LastError = leaseErr.Error()
+			r.state.UpdatedAt = time.Now()
+			snap := m.snapshotBaseLocked(r)
+			r.mu.Unlock()
+			snap = m.enrichSnapshot(dev.ID, snap)
+			m.logDevice(dev.DeviceID, "warn", leaseErr.Error())
+			m.syncDeviceVoWiFiSummary(dev.ID)
+			m.emitState(snap)
+			return snap, leaseErr
+		}
+		m.recordRunnerFailure(r)
+		snap := m.updateRunnerError(r, "failed", leaseErr)
+		return snap, leaseErr
 	}
 
-	imei := resolveDeviceIMEI(cfg.IMEI, session.IMEI(), dev.IMEI, dev.DeviceID)
-	simTx := session.NewSIMAPDUTransmitter()
-	simReader, err := usim.NewReader(simTx)
+	// Re-check right after acquiring the card lease in case the user clicked Disconnect while we were queued/switching!
+	latestCfg, hasLatestCfg := m.findLineConfig(dev.ID, targetICCID)
+	if attemptCtx.Err() != nil || !r.isAttemptCurrent(epoch) || (!hasLatestCfg || !latestCfg.Enabled) {
+		lease.Release()
+		r.mu.Lock()
+		snap := m.snapshotBaseLocked(r)
+		r.mu.Unlock()
+		return m.enrichSnapshot(dev.ID, snap), context.Canceled
+	}
+	cfg = latestCfg
+
+	var sessionIMEI, sessionIMSI string
+	if lease.session != nil {
+		sessionIMEI = lease.session.IMEI()
+		sessionIMSI = lease.session.IMSI()
+	}
+	imei := m.resolveLineIMEI(dev, sessionIMEI, cfg, targetICCID)
+	simReader, err := newLeasedUSIMReader(
+		m,
+		dev.ID,
+		targetICCID,
+		lease,
+		m.simTxFactory,
+		func(detached bool) {
+			r.mu.Lock()
+			r.state.DetachedCard = detached && r.state.Active
+			r.state.UpdatedAt = time.Now()
+			snap := m.snapshotBaseLocked(r)
+			r.mu.Unlock()
+			snap = m.enrichSnapshot(dev.ID, snap)
+			m.emitState(snap)
+		},
+		func(limitErr error) {
+			m.handleMidSessionSwitchLimit(r, dev, limitErr)
+		},
+	)
 	if err != nil {
-		_ = simTx.Close()
 		m.recordRunnerFailure(r)
 		snap := m.updateRunnerError(r, "failed", err)
 		return snap, err
 	}
 
-	imsCfg, err := buildIMSClientConfig(cfg, imei)
-	if err != nil {
-		_ = simTx.Close()
-		m.recordRunnerFailure(r)
-		snap := m.updateRunnerError(r, "failed", err)
-		return snap, err
-	}
-	client, err := ims.New(simReader, imsCfg)
-	if err != nil {
-		_ = simTx.Close()
-		m.recordRunnerFailure(r)
-		snap := m.updateRunnerError(r, "failed", err)
-		return snap, err
+	var client *ims.Client
+	if m.connectClientHook == nil {
+		imsCfg, cfgErr := buildIMSClientConfig(cfg, imei)
+		if cfgErr != nil {
+			_ = simReader.Close()
+			m.recordRunnerFailure(r)
+			snap := m.updateRunnerError(r, "failed", cfgErr)
+			return snap, cfgErr
+		}
+		client, err = ims.New(simReader, imsCfg)
+		if err != nil {
+			_ = simReader.Close()
+			m.recordRunnerFailure(r)
+			snap := m.updateRunnerError(r, "failed", err)
+			return snap, err
+		}
 	}
 
-	runCtx, cancel := context.WithCancel(m.root)
+	runCtx, cancel := context.WithCancel(m.baseContext())
 	r.mu.Lock()
+	if r.connectEpoch != epoch || attemptCtx.Err() != nil {
+		r.mu.Unlock()
+		cancel()
+		if client != nil {
+			_ = client.Close()
+		}
+		_ = simReader.Close()
+		r.mu.Lock()
+		snap := m.snapshotBaseLocked(r)
+		r.mu.Unlock()
+		return m.enrichSnapshot(dev.ID, snap), context.Canceled
+	}
 	r.client = client
-	r.simTx = simTx
+	r.simReader = simReader
 	r.cancelFn = cancel
+	r.connectedOnce = false
 	r.running = true
-	r.authICCID = simICCID
-	r.state.ICCID = simICCID
-	r.state.Enabled = true
+	r.authICCID = targetICCID
+	r.state.ICCID = targetICCID
+	r.state.Enabled = cfg.Enabled
+	r.state.Resident = cfg.Resident
+	r.state.AuthQueued = false
+	r.state.SwitchLimited = false
+	r.state.DetachedCard = false
 	r.state.Status = "connecting"
 	r.state.IMEI = imei
-	r.state.EPDG = firstNonEmpty(cfg.EPDG, defaultEPDGDisplay(session.IMSI(), dev.IMSI))
+	r.state.EPDG = firstNonEmpty(cfg.EPDG, defaultEPDGDisplay(sessionIMSI, dev.IMSI))
 	r.state.ActionURL = ""
 	r.state.ActionPostData = ""
-	if resetBackoff {
+	if manual {
 		r.state.LastError = ""
 	}
 	r.state.UpdatedAt = time.Now()
-	snap := r.state
+	snap := m.snapshotBaseLocked(r)
+	r.mu.Unlock()
+	snap = m.enrichSnapshot(dev.ID, snap)
+
+	m.syncDeviceVoWiFiSummary(dev.ID)
+	m.emitState(snap)
+	lineLabel := m.profileDisplayLabel(dev.ID, targetICCID)
+	m.logDevice(dev.DeviceID, "info", fmt.Sprintf("启动 Wi-Fi Calling 连接 [%s] (IMEI=%s, ePDG=%s, 常驻=%t)",
+		firstNonEmpty(lineLabel, targetICCID), maskMiddle(imei), firstNonEmpty(cfg.EPDG, "3GPP 自动解析"), cfg.Resident))
+
+	go m.runDeviceClient(runCtx, r, dev, client, simReader)
+	return snap, nil
+}
+
+func (m *Manager) handleMidSessionSwitchLimit(r *deviceRunner, dev model.Device, limitErr error) {
+	r.mu.Lock()
+	cancel := r.cancelFn
+	client := r.client
+	simReader := r.simReader
+	r.cancelFn = nil
+	r.client = nil
+	r.simReader = nil
+	r.running = false
+	r.simActive = false
+	r.state.Active = false
+	r.state.AuthQueued = false
+	r.state.DetachedCard = false
+	r.state.SwitchLimited = true
+	r.state.Status = "switch_limited"
+	if limitErr != nil {
+		r.state.LastError = limitErr.Error()
+	}
+	r.state.UpdatedAt = time.Now()
+	snap := m.snapshotBaseLocked(r)
 	r.mu.Unlock()
 
-	m.store.UpdateDeviceVoWiFiRuntime(dev.ID, "connecting", "正在建立 ePDG IPSec 隧道...")
-	m.logDevice(dev.DeviceID, "info", fmt.Sprintf("启动 Wi-Fi Calling 连接 (IMEI=%s, ePDG=%s)", maskMiddle(imei), firstNonEmpty(cfg.EPDG, "3GPP 自动解析")))
-
-	go m.runDeviceClient(runCtx, r, dev, client, simTx)
-	return snap, nil
+	if cancel != nil {
+		cancel()
+	}
+	if client != nil {
+		_ = client.Close()
+	}
+	if simReader != nil {
+		_ = simReader.Close()
+	}
+	m.finishCallsForRunnerClient(r, client, "护卡熔断断开 Wi-Fi Calling")
+	snap = m.enrichSnapshot(dev.ID, snap)
+	if limitErr != nil {
+		m.logDevice(dev.DeviceID, "warn", limitErr.Error())
+	}
+	m.syncDeviceVoWiFiSummary(dev.ID)
+	m.emitState(snap)
 }
 
 func (m *Manager) recordRunnerFailure(r *deviceRunner) {
@@ -514,47 +1579,48 @@ func (m *Manager) recordRunnerFailure(r *deviceRunner) {
 	r.mu.Unlock()
 }
 
-func (m *Manager) Disconnect(_ context.Context, deviceID string) (model.VoWiFiStateSnapshot, error) {
+func (m *Manager) Disconnect(ctx context.Context, deviceID string) (model.VoWiFiStateSnapshot, error) {
+	return m.DisconnectLine(ctx, deviceID, "")
+}
+
+func (m *Manager) DisconnectLine(_ context.Context, deviceID, iccid string) (model.VoWiFiStateSnapshot, error) {
 	dev, ok := m.store.FindDevice(deviceID)
 	if !ok {
 		return model.VoWiFiStateSnapshot{}, errors.New("未找到目标终端")
 	}
-	cfg, hasCfg := m.store.FindVoWiFiConfig(dev.ID)
+	targetICCID := strings.TrimSpace(firstNonEmpty(iccid, m.currentSlotICCID(dev.ID)))
+	cfg, hasCfg := m.findLineConfig(dev.ID, targetICCID)
 	if hasCfg && cfg.Enabled {
 		cfg.Enabled = false
 		cfg, _ = m.store.UpsertVoWiFiConfig(cfg)
 	}
-	r := m.ensureRunner(dev, cfg)
+	r := m.ensureLineRunner(dev, cfg, targetICCID)
 	snap := m.stopRunner(r, "idle", "")
-	m.logDevice(dev.DeviceID, "info", "已断开 Wi-Fi Calling 隧道")
+	m.logDevice(dev.DeviceID, "info", fmt.Sprintf("已断开 Wi-Fi Calling 隧道 [%s]", firstNonEmpty(m.profileDisplayLabel(dev.ID, targetICCID), targetICCID, dev.Name)))
 	return snap, nil
 }
 
-func (m *Manager) stopRunner(r *deviceRunner, status, errMsg string) model.VoWiFiStateSnapshot {
+func (m *Manager) stopRunnerClientOnly(r *deviceRunner, status string) {
 	r.mu.Lock()
 	client := r.client
-	simTx := r.simTx
+	simReader := r.simReader
 	cancel := r.cancelFn
 	ussdSess := r.ussdSession
 	r.client = nil
-	r.simTx = nil
+	r.simReader = nil
 	r.cancelFn = nil
 	r.ussdSession = nil
 	r.authICCID = ""
+	r.connectedOnce = false
 	r.running = false
-	if status == "idle" || status == "closed" {
-		r.failCount = 0
-		r.nextRetryAt = time.Time{}
-	}
+	r.simActive = false
 	r.state.Status = status
 	r.state.Active = false
+	r.state.DetachedCard = false
 	r.state.InnerIP = ""
 	r.state.PCSCFIP = ""
-	if errMsg != "" {
-		r.state.LastError = errMsg
-	}
 	r.state.UpdatedAt = time.Now()
-	snap := r.state
+	snap := m.snapshotBaseLocked(r)
 	devRecID := r.deviceRecID
 	r.mu.Unlock()
 
@@ -569,10 +1635,76 @@ func (m *Manager) stopRunner(r *deviceRunner, status, errMsg string) model.VoWiF
 	if client != nil {
 		_ = client.Close()
 	}
-	if simTx != nil {
-		_ = simTx.Close()
+	if simReader != nil {
+		_ = simReader.Close()
 	}
-	m.store.UpdateDeviceVoWiFiRuntime(devRecID, status, errMsg)
+	m.finishCallsForRunnerClient(r, client, "Wi-Fi Calling 连接已重置")
+	snap = m.enrichSnapshot(devRecID, snap)
+	m.syncDeviceVoWiFiSummary(devRecID)
+	m.emitState(snap)
+}
+
+func (m *Manager) stopRunner(r *deviceRunner, status, errMsg string) model.VoWiFiStateSnapshot {
+	r.mu.Lock()
+	r.connectEpoch++
+	attemptCancel := r.attemptCancel
+	r.attemptCancel = nil
+	client := r.client
+	simReader := r.simReader
+	cancel := r.cancelFn
+	ussdSess := r.ussdSession
+	r.client = nil
+	r.simReader = nil
+	r.cancelFn = nil
+	r.ussdSession = nil
+	r.authICCID = ""
+	r.connectedOnce = false
+	r.running = false
+	r.simActive = false
+	if status == "idle" || status == "closed" {
+		r.failCount = 0
+		r.nextRetryAt = time.Time{}
+		r.state.SwitchLimited = false
+	}
+	if status == "idle" {
+		r.state.Enabled = r.cfg.Enabled
+	}
+	r.state.Status = status
+	r.state.Active = false
+	r.state.AuthQueued = false
+	r.state.DetachedCard = false
+	r.state.InnerIP = ""
+	r.state.PCSCFIP = ""
+	if errMsg != "" {
+		r.state.LastError = errMsg
+	} else if status == "idle" {
+		r.state.LastError = ""
+	}
+	r.state.UpdatedAt = time.Now()
+	snap := m.snapshotBaseLocked(r)
+	devRecID := r.deviceRecID
+	r.mu.Unlock()
+
+	if attemptCancel != nil {
+		attemptCancel()
+	}
+	if cancel != nil {
+		cancel()
+	}
+	if ussdSess != nil {
+		closeCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, _ = ussdSess.Close(closeCtx)
+		cCancel()
+	}
+	if client != nil {
+		_ = client.Close()
+	}
+	if simReader != nil {
+		_ = simReader.Close()
+	}
+	m.finishCallsForRunnerClient(r, nil, "Wi-Fi Calling 已断开")
+	snap = m.enrichSnapshot(devRecID, snap)
+	m.syncDeviceVoWiFiSummary(devRecID)
 	m.emitState(snap)
 	return snap
 }
@@ -597,7 +1729,7 @@ func (m *Manager) updateRunnerError(r *deviceRunner, status string, err error) m
 		r.state.Status = status
 		r.state.Active = status == "registered"
 	}
-	effectiveStatus := r.state.Status
+	r.state.AuthQueued = false
 	if actionURL != "" {
 		r.state.ActionURL = actionURL
 		r.state.ActionPostData = actionPost
@@ -606,16 +1738,64 @@ func (m *Manager) updateRunnerError(r *deviceRunner, status string, err error) m
 		r.state.LastError = msg
 	}
 	r.state.UpdatedAt = time.Now()
-	snap := r.state
+	snap := m.snapshotBaseLocked(r)
 	devRecID := r.deviceRecID
 	r.mu.Unlock()
 
-	m.store.UpdateDeviceVoWiFiRuntime(devRecID, effectiveStatus, msg)
+	snap = m.enrichSnapshot(devRecID, snap)
+	m.syncDeviceVoWiFiSummary(devRecID)
 	m.emitState(snap)
 	return snap
 }
 
-func (m *Manager) runDeviceClient(ctx context.Context, r *deviceRunner, dev model.Device, client *ims.Client, simTx *modem.SIMAPDUTransmitter) {
+func (m *Manager) runDeviceClient(ctx context.Context, r *deviceRunner, dev model.Device, client *ims.Client, simReader *leasedUSIMReader) {
+	defer func() {
+		if simReader != nil {
+			_ = simReader.Close()
+		}
+		m.finishCallsForRunnerClient(r, client, "Wi-Fi Calling 连接已断开")
+	}()
+
+	if m.connectClientHook != nil {
+		if err := m.connectClientHook(ctx, r, dev, simReader); err != nil {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			if simReader != nil {
+				simReader.ReleaseCardNow()
+			}
+			snap := m.updateRunnerError(r, "failed", err)
+			r.mu.Lock()
+			r.running = false
+			r.simActive = false
+			r.failCount++
+			r.nextRetryAt = time.Now().Add(computeRetryBackoff(r.failCount))
+			r.mu.Unlock()
+			m.logDevice(dev.DeviceID, "warn", "Wi-Fi Calling 连接失败: "+snap.LastError)
+			return
+		}
+		if simReader != nil {
+			simReader.ReleaseCardNow()
+		}
+		r.mu.Lock()
+		r.connectedOnce = true
+		r.simActive = true
+		r.failCount = 0
+		r.nextRetryAt = time.Time{}
+		r.state.Status = "registered"
+		r.state.Active = true
+		r.state.DetachedCard = simReader != nil && simReader.IsDetached()
+		r.state.LastError = ""
+		r.state.UpdatedAt = time.Now()
+		snap := m.snapshotBaseLocked(r)
+		r.mu.Unlock()
+		snap = m.enrichSnapshot(dev.ID, snap)
+		m.syncDeviceVoWiFiSummary(dev.ID)
+		m.emitState(snap)
+		<-ctx.Done()
+		return
+	}
+
 	ev := client.Events()
 	smsEv := client.SMS().Events()
 	voiceEv := client.Voice().Events()
@@ -625,9 +1805,6 @@ func (m *Manager) runDeviceClient(ctx context.Context, r *deviceRunner, dev mode
 		smsEv.Close()
 		voiceEv.Close()
 		ussdEv.Close()
-		if simTx != nil {
-			_ = simTx.Close()
-		}
 	}()
 
 	doneWatch := make(chan struct{})
@@ -669,12 +1846,12 @@ func (m *Manager) runDeviceClient(ctx context.Context, r *deviceRunner, dev mode
 				if !ok {
 					return
 				}
-				m.handleIncomingIMSCall(dev, inCall)
+				m.handleIncomingIMSCall(r, dev, inCall)
 			case callEv, ok := <-voiceEv.Events:
 				if !ok {
 					return
 				}
-				m.handleIMSCallEvent(dev, callEv)
+				m.handleIMSCallEvent(r, dev, callEv)
 			case inUSSD, ok := <-ussdEv.Incoming:
 				if !ok {
 					return
@@ -686,6 +1863,9 @@ func (m *Manager) runDeviceClient(ctx context.Context, r *deviceRunner, dev mode
 
 	err := client.Connect(ctx)
 	if err != nil {
+		if simReader != nil {
+			simReader.ReleaseCardNow()
+		}
 		if errors.Is(err, context.Canceled) {
 			return
 		}
@@ -702,14 +1882,27 @@ func (m *Manager) runDeviceClient(ctx context.Context, r *deviceRunner, dev mode
 		return
 	}
 
+	// Detach physical SIM logical channel immediately once initial IKEv2 + SIP registration succeeds,
+	// releasing the eUICC card so sibling profiles can switch and authenticate while this tunnel stays online!
+	if simReader != nil {
+		simReader.ReleaseCardNow()
+	}
+
+	regInfo := client.Registration()
 	r.mu.Lock()
 	if r.client == client {
+		r.connectedOnce = true
 		r.failCount = 0
 		r.nextRetryAt = time.Time{}
+		r.state.DetachedCard = simReader != nil && simReader.IsDetached()
+		_ = regInfo
+		r.syncAtomicsLocked()
 	}
+	authICCID := r.authICCID
 	r.mu.Unlock()
 	m.refreshTunnelInfo(r, dev, client)
-	m.logDevice(dev.DeviceID, "info", "Wi-Fi Calling (IMS) 注册成功，语音通话 / 短信 / USSD 已就绪")
+	m.logDevice(dev.DeviceID, "info", fmt.Sprintf("Wi-Fi Calling (IMS) 注册成功 [%s]，已释放实体卡占用并进入后台常驻",
+		firstNonEmpty(m.profileDisplayLabel(dev.ID, authICCID), authICCID)))
 
 	// Keep runner alive until canceled or tunnel enters terminal failure
 	<-ctx.Done()
@@ -744,7 +1937,7 @@ func (m *Manager) applyClientState(r *deviceRunner, dev model.Device, client *im
 		r.mu.Unlock()
 		return
 	}
-	wasRegistered := r.state.Active
+	wasRegistered := r.state.Active || r.connectedOnce
 	r.state.Status = statusStr
 	r.state.Active = st.Active && st.Status == ims.StatusRegistered
 	if innerIP != "" {
@@ -754,13 +1947,15 @@ func (m *Manager) applyClientState(r *deviceRunner, dev model.Device, client *im
 		r.state.PCSCFIP = pcscfIP
 	}
 	if st.Status == ims.StatusRegistered {
+		r.connectedOnce = true
 		r.state.LastError = ""
 		r.failCount = 0
 		r.nextRetryAt = time.Time{}
 	} else if errMsg != "" {
 		r.state.LastError = errMsg
 	}
-	// If an already-established tunnel dies later (DPD timeout / NAT rebind / SIP failure),
+	simReader := r.simReader
+	// If an already-established tunnel dies later (DPD timeout -> StatusReconnecting -> StatusFailed / StatusClosed),
 	// mark running=false and schedule backoff reconnect instead of parking forever on <-ctx.Done().
 	if wasRegistered && (st.Status == ims.StatusFailed || st.Status == ims.StatusClosed) {
 		r.running = false
@@ -769,18 +1964,22 @@ func (m *Manager) applyClientState(r *deviceRunner, dev model.Device, client *im
 		deadCancel = r.cancelFn
 	}
 	r.state.UpdatedAt = time.Now()
-	summary := errMsg
-	if r.state.Active {
-		summary = fmt.Sprintf("IMS 已注册 (%s)", firstNonEmpty(innerIP, "IPSec"))
-	}
-	snap := r.state
+	snap := m.snapshotBaseLocked(r)
 	r.mu.Unlock()
+	snap = m.enrichSnapshot(dev.ID, snap)
 
+	if st.Status == ims.StatusRegistered && simReader != nil {
+		// Release any on-demand re-auth SIM channel immediately upon re-registration.
+		simReader.ReleaseCardNow()
+	}
+	if st.Status == ims.StatusFailed || st.Status == ims.StatusClosed || st.Status == ims.StatusReconnecting {
+		m.finishCallsForRunnerClient(r, client, "Wi-Fi Calling 隧道中断")
+	}
 	if deadCancel != nil {
 		deadCancel()
 		_ = client.Close()
 	}
-	m.store.UpdateDeviceVoWiFiRuntime(dev.ID, statusStr, summary)
+	m.syncDeviceVoWiFiSummary(dev.ID)
 	m.emitState(snap)
 }
 
@@ -801,10 +2000,10 @@ func (m *Manager) refreshProgressInfo(r *deviceRunner, dev model.Device, client 
 		return
 	}
 	r.state.UpdatedAt = time.Now()
-	status := r.state.Status
-	snap := r.state
+	snap := m.snapshotBaseLocked(r)
 	r.mu.Unlock()
-	m.store.UpdateDeviceVoWiFiRuntime(dev.ID, status, stageLabel)
+	snap = m.enrichSnapshot(dev.ID, snap)
+	m.syncDeviceVoWiFiSummary(dev.ID)
 	m.emitState(snap)
 }
 
@@ -816,10 +2015,12 @@ func (m *Manager) handleIncomingIMSSMS(r *deviceRunner, dev model.Device, msg im
 	sum := sha1.Sum([]byte(fmt.Sprintf("%s|%s|%s|%d", msg.CallID, msg.From, msg.Text, ts.UnixNano())))
 	msgID := fmt.Sprintf("%s-vowifi-%s", dev.DeviceID, hex.EncodeToString(sum[:6]))
 	sender := firstNonEmpty(msg.From, msg.FromURI, "未知号码")
-	var authICCID string
+	var authICCID, lineIMSI, privID string
 	if r != nil {
 		r.mu.Lock()
 		authICCID = r.authICCID
+		lineIMSI = r.state.IMSI
+		privID = r.cfg.PrivateIdentity
 		r.mu.Unlock()
 	}
 	curICCID := firstNonEmpty(authICCID, dev.ICCID)
@@ -828,12 +2029,22 @@ func (m *Manager) handleIncomingIMSSMS(r *deviceRunner, dev model.Device, msg im
 			curICCID = latestDev.ICCID
 		}
 	}
+	cleanTo := strings.TrimSpace(msg.To)
+	if cleanTo != "" && !strings.HasPrefix(cleanTo, "+") {
+		digitsTo := onlyDigits(cleanTo)
+		digitsIMSI := onlyDigits(lineIMSI)
+		// Strip 3GPP temporary IMPU (sip:<15-digit-IMSI>@ims.mnc...) so StoreTerminalSMS uses the profile's phone number instead of raw IMSI.
+		if (digitsIMSI != "" && digitsTo == digitsIMSI) ||
+			(privID != "" && strings.HasPrefix(strings.ToLower(privID), strings.ToLower(cleanTo)+"@")) {
+			cleanTo = ""
+		}
+	}
 	_, _, err := m.store.StoreTerminalSMS(model.TerminalSMSRequest{
 		DeviceID:          dev.DeviceID,
 		TerminalMessageID: msgID,
 		ICCID:             curICCID,
 		Sender:            sender,
-		Recipient:         msg.To,
+		Recipient:         cleanTo,
 		Body:              msg.Text,
 		Timestamp:         ts,
 		ConcatInfo:        "VoWiFi",
@@ -941,15 +2152,37 @@ func isSafePreSubmitIMSError(err error) bool {
 }
 
 func (m *Manager) sendSMSViaIMS(ctx context.Context, terminalDeviceID, phone, body string, preferIMS bool) (string, bool, error) {
+	return m.sendSMSViaIMSLine(ctx, terminalDeviceID, "", phone, body, preferIMS)
+}
+
+func (m *Manager) sendSMSViaIMSLine(ctx context.Context, terminalDeviceID, targetICCID, phone, body string, preferIMS bool) (string, bool, error) {
 	dev, ok := m.store.FindDevice(terminalDeviceID)
 	if !ok {
 		return "", false, nil
 	}
-	cfg, _ := m.store.FindVoWiFiConfig(dev.ID)
-	if preferIMS && !cfg.AutoSMSOverIMS {
+	wantNorm := normalizeVoWiFiICCID(targetICCID)
+	curNorm := normalizeVoWiFiICCID(m.currentSlotICCID(dev.ID))
+	effectiveICCID := targetICCID
+	if wantNorm == "" {
+		effectiveICCID = m.currentSlotICCID(dev.ID)
+	}
+	isStandbyLine := wantNorm != "" && wantNorm != curNorm
+
+	cfg, _ := m.findLineConfig(dev.ID, effectiveICCID)
+	if preferIMS && !isStandbyLine && !cfg.AutoSMSOverIMS {
 		return "", false, nil
 	}
-	client := m.registeredClientForDevice(dev.ID)
+	r := m.registeredRunnerForLine(dev.ID, effectiveICCID)
+	if r == nil {
+		return "", false, nil
+	}
+	if m.sendIMSSMSHook != nil {
+		msg, err := m.sendIMSSMSHook(ctx, r, phone, body)
+		return msg, true, err
+	}
+	r.mu.Lock()
+	client := r.client
+	r.mu.Unlock()
 	if client == nil {
 		return "", false, nil
 	}
@@ -1056,57 +2289,196 @@ func evaluateIMSSMSSubmission(sendCtx context.Context, sub ims.SMSSubmission, se
 }
 
 func (m *Manager) handleProfileSwitched(terminalDeviceID, newICCID string) {
+	m.handleProfileSwitchedEx(terminalDeviceID, newICCID, true)
+}
+
+func (m *Manager) handleProfileSwitchedEx(terminalDeviceID, newICCID string, manual bool) {
 	dev, ok := m.store.FindDevice(terminalDeviceID)
 	if !ok {
 		return
 	}
-	cfg, hasCfg := m.store.FindVoWiFiConfig(dev.ID)
-	// Always tear down any active VoWiFi tunnel bound to the previous SIM/eSIM synchronously BEFORE returning
-	// so subsequent outbound SMS / keepalive runs never transmit over the old profile's IPSec/SIP tunnel.
+	newNorm := normalizeVoWiFiICCID(newICCID)
+
+	// Tear down only NON-RESIDENT runners whose authICCID differs from the newly active physical SIM;
+	// RESIDENT runners keep their established host-network IPSec/SIP tunnels online in the background!
 	m.mu.RLock()
-	existingRunner := m.runners[dev.ID]
-	m.mu.RUnlock()
-	if existingRunner != nil {
-		m.stopRunner(existingRunner, "idle", "")
+	var nonResidentToStop []*deviceRunner
+	for _, r := range m.runners {
+		if r.deviceRecID != dev.ID {
+			continue
+		}
+		r.mu.Lock()
+		isLive := r.running || r.state.Active || r.client != nil || r.simActive
+		isResident := r.cfg.Resident
+		authNorm := normalizeVoWiFiICCID(r.authICCID)
+		r.mu.Unlock()
+		if isLive && !isResident && (newNorm == "" || authNorm != newNorm) {
+			nonResidentToStop = append(nonResidentToStop, r)
+		}
 	}
-	if !hasCfg || !cfg.Enabled || normalizeVoWiFiICCID(newICCID) == "" {
+	m.mu.RUnlock()
+
+	for _, r := range nonResidentToStop {
+		m.stopRunner(r, "idle", "")
+	}
+
+	// Refresh CardActive flags on remaining resident runners of this device
+	m.mu.RLock()
+	var stayRunners []*deviceRunner
+	for _, r := range m.runners {
+		if r.deviceRecID == dev.ID {
+			stayRunners = append(stayRunners, r)
+		}
+	}
+	m.mu.RUnlock()
+	for _, r := range stayRunners {
+		r.mu.Lock()
+		snap := m.snapshotBaseLocked(r)
+		r.mu.Unlock()
+		snap = m.enrichSnapshot(dev.ID, snap)
+		m.emitState(snap)
+	}
+	m.syncDeviceVoWiFiSummary(dev.ID)
+
+	if !manual || newNorm == "" {
+		return
+	}
+	m.getSlotScheduler(dev.ID).OnManualProfileSwitched(newICCID)
+	cfg, hasCfg := m.findLineConfig(dev.ID, newICCID)
+	if !hasCfg || !cfg.Enabled {
+		return
+	}
+	if m.IsLineRegistered(dev.ID, newICCID) {
 		return
 	}
 	if m.store.HasActiveKeepaliveRun(dev.ID) {
 		m.logDevice(dev.DeviceID, "info", fmt.Sprintf("保活任务临时切卡至 %s，暂停自动重连 Wi-Fi Calling 待保活完成后恢复", newICCID))
 		return
 	}
-	m.logDevice(dev.DeviceID, "info", fmt.Sprintf("检测到 SIM/eSIM 切换至 %s，自动重连 Wi-Fi Calling", newICCID))
-	go func(devID string) {
-		_, _ = m.Connect(m.root, devID)
-	}(dev.ID)
+	m.logDevice(dev.DeviceID, "info", fmt.Sprintf("检测到 SIM/eSIM 切换至 %s，自动连接 Wi-Fi Calling", newICCID))
+	go func(devID, iccid string) {
+		_, _ = m.ConnectLine(m.root, devID, iccid)
+	}(dev.ID, newICCID)
 }
 
-func (m *Manager) registeredClientForDevice(devRecID string) *ims.Client {
-	dev, ok := m.store.FindDevice(devRecID)
-	if !ok || dev.Status != "online" {
-		return nil
-	}
-	curICCID := normalizeVoWiFiICCID(dev.ICCID)
-	if curICCID == "" {
-		return nil
+// IsLineRegistered checks lock-free atomic runner flags without acquiring r.mu or calling back into Store,
+// making it 100% deadlock-free when invoked from Store hooks while Store.mu is held.
+func (m *Manager) IsLineRegistered(deviceID, iccid string) bool {
+	targetDev := strings.TrimSpace(deviceID)
+	wantNorm := normalizeVoWiFiICCID(iccid)
+	if targetDev == "" {
+		return false
 	}
 	m.mu.RLock()
-	r := m.runners[devRecID]
-	m.mu.RUnlock()
+	defer m.mu.RUnlock()
+	if wantNorm != "" {
+		if r, ok := m.runners[lineRunnerKey(targetDev, wantNorm)]; ok && r.regAtomic.Load() {
+			return true
+		}
+	}
+	for _, r := range m.runners {
+		if r.deviceRecID != targetDev && r.terminalID != targetDev {
+			continue
+		}
+		if !r.regAtomic.Load() {
+			continue
+		}
+		if wantNorm == "" || r.atomicAuthNorm() == wantNorm {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) registeredRunnerForLine(devRecID, targetICCID string) *deviceRunner {
+	dev, ok := m.store.FindDevice(devRecID)
+	if !ok {
+		return nil
+	}
+	wantNorm := normalizeVoWiFiICCID(targetICCID)
+	curNorm := normalizeVoWiFiICCID(m.currentSlotICCID(dev.ID))
+	if wantNorm == "" {
+		wantNorm = curNorm
+	}
+	if wantNorm == "" {
+		return nil
+	}
+	r := m.findLineRunner(dev.ID, wantNorm)
 	if r == nil {
 		return nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	authICCID := normalizeVoWiFiICCID(r.authICCID)
-	if authICCID == "" || authICCID != curICCID {
+	authNorm := normalizeVoWiFiICCID(r.authICCID)
+	if authNorm == "" || authNorm != wantNorm {
 		return nil
 	}
-	if r.client != nil && r.state.Active {
-		return r.client
+	if !r.cfg.Resident {
+		if dev.Status != "online" || curNorm == "" || authNorm != curNorm {
+			return nil
+		}
+	}
+	if r.state.Active && (r.client != nil || r.simActive) {
+		return r
 	}
 	return nil
+}
+
+func (m *Manager) registeredClientForDevice(devRecID string) *ims.Client {
+	return m.registeredClientForLine(devRecID, "")
+}
+
+func (m *Manager) registeredClientForLine(devRecID, targetICCID string) *ims.Client {
+	r := m.registeredRunnerForLine(devRecID, targetICCID)
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.client
+}
+
+// resolveDialVoWiFiRunner picks the target VoWiFi runner for Dial / USSD without silently hijacking
+// unspecified cellular requests onto an unrelated background VoWiFi line:
+//  1. If explicitICCID is set, strictly requires that profile's VoWiFi runner.
+//  2. Otherwise prefers the currently active physical SIM's VoWiFi runner if registered.
+//  3. Otherwise returns all registered standby VoWiFi runners so the caller can decide based on channel/capabilities.
+func (m *Manager) resolveDialVoWiFiRunner(devRecID, explicitICCID string) (matched *deviceRunner, standbyRegistered []*deviceRunner) {
+	if normalizeVoWiFiICCID(explicitICCID) != "" {
+		return m.registeredRunnerForLine(devRecID, explicitICCID), nil
+	}
+	if r := m.registeredRunnerForLine(devRecID, ""); r != nil {
+		return r, nil
+	}
+	m.mu.RLock()
+	for _, r := range m.runners {
+		if r.deviceRecID != devRecID {
+			continue
+		}
+		r.mu.Lock()
+		ok := r.state.Active && (r.client != nil || r.simActive)
+		r.mu.Unlock()
+		if ok {
+			standbyRegistered = append(standbyRegistered, r)
+		}
+	}
+	m.mu.RUnlock()
+	return nil, standbyRegistered
+}
+
+func (m *Manager) tryReserveDeviceCall(devRecID string, ac *activeCall) (*activeCall, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, existing := range m.activeCalls {
+		existing.mu.Lock()
+		same := existing.record.DeviceID == devRecID
+		existing.mu.Unlock()
+		if same {
+			return existing, false
+		}
+	}
+	m.activeCalls[ac.record.ID] = ac
+	return nil, true
 }
 
 // Calls returns live in-progress calls merged with persisted call history.
@@ -1169,30 +2541,63 @@ func (m *Manager) Dial(ctx context.Context, req model.DialCallRequest) (model.Ca
 	if channel == "" {
 		channel = "auto"
 	}
-	client := m.registeredClientForDevice(dev.ID)
+	curSlotICCID := m.currentSlotICCID(dev.ID)
+	curSlotNorm := normalizeVoWiFiICCID(curSlotICCID)
+	wantNorm := normalizeVoWiFiICCID(req.ICCID)
+	isStandbyLine := wantNorm != "" && curSlotNorm != "" && wantNorm != curSlotNorm
+
 	var session *modem.SlotSession
 	if m.modems != nil {
 		session = m.modems.FindSession(dev.ID)
+	}
+	canUseCellularVoice := session != nil && session.IsActive() &&
+		session.CurrentDriver().CellularVoiceState(session.ModemModel()) != model.CapabilityUnsupported
+
+	runner, standbyRunners := m.resolveDialVoWiFiRunner(dev.ID, req.ICCID)
+	if runner == nil && wantNorm == "" {
+		if channel == "vowifi" || !canUseCellularVoice {
+			if len(standbyRunners) == 1 {
+				runner = standbyRunners[0]
+			} else if len(standbyRunners) > 1 {
+				return model.CallRecord{}, errors.New("当前终端有多个号码已连接 Wi-Fi Calling，请先选择要用于呼叫的具体号码线路")
+			}
+		}
+	}
+
+	var client *ims.Client
+	var lineICCID string
+	if runner != nil {
+		runner.mu.Lock()
+		client = runner.client
+		lineICCID = runner.authICCID
+		runner.mu.Unlock()
+	} else {
+		lineICCID = firstNonEmpty(req.ICCID, curSlotICCID)
 	}
 
 	switch channel {
 	case "auto":
 		if client != nil {
 			channel = "vowifi"
+		} else if isStandbyLine {
+			return model.CallRecord{}, errors.New("所选后台 eSIM 号码尚未连接 Wi-Fi Calling，请先连接其 Wi-Fi Calling 或将该卡切换为蜂窝启用")
 		} else {
 			if session == nil || !session.IsActive() {
 				return model.CallRecord{}, errors.New("目标终端未连接 USB 且未注册 Wi-Fi Calling")
 			}
-			if session.CurrentDriver().CellularVoiceState(session.ModemModel()) == model.CapabilityUnsupported {
+			if !canUseCellularVoice {
 				return model.CallRecord{}, fmt.Errorf("当前 %s 数传模组不支持蜂窝基站语音；请先在右侧连接「Wi-Fi Calling」后再发起语音通话", session.ModemModel())
 			}
 			channel = "cellular"
 		}
 	case "vowifi":
 		if client == nil {
-			return model.CallRecord{}, errors.New("当前终端尚未注册 Wi-Fi Calling (IMS)，请先点击「连接 Wi-Fi Calling」并等待状态变为已注册")
+			return model.CallRecord{}, errors.New("所选号码尚未注册 Wi-Fi Calling (IMS)，请先点击「连接 Wi-Fi Calling」并等待状态变为已注册")
 		}
 	case "cellular":
+		if isStandbyLine {
+			return model.CallRecord{}, errors.New("所选号码当前为后台待机 Profile（未驻留物理蜂窝基站），请改用 Wi-Fi Calling 通道呼叫")
+		}
 		if session == nil || !session.IsActive() {
 			return model.CallRecord{}, errors.New("目标模组插槽当前离线")
 		}
@@ -1205,28 +2610,39 @@ func (m *Manager) Dial(ctx context.Context, req model.DialCallRequest) (model.Ca
 		ID:           m.store.NextCallID(),
 		DeviceID:     dev.ID,
 		DeviceName:   dev.Name,
+		ICCID:        lineICCID,
+		LineLabel:    m.profileDisplayLabel(dev.ID, lineICCID),
 		Channel:      channel,
 		Direction:    "outgoing",
 		RemoteNumber: number,
 		State:        "dialing",
 		StartedAt:    now,
 	}
-	rec = m.store.SaveCallRecord(rec)
-
-	dialCtx, dialCancel := context.WithCancel(m.root)
+	dialCtx, dialCancel := context.WithCancel(m.baseContext())
 	ac := &activeCall{
-		record:     rec,
-		terminalID: dev.DeviceID,
-		dialCancel: dialCancel,
+		record:       rec,
+		terminalID:   dev.DeviceID,
+		runner:       runner,
+		runnerClient: client,
+		dialCancel:   dialCancel,
+		createdAt:    now,
+		lastRingAt:   now,
 	}
+	if existing, reserved := m.tryReserveDeviceCall(dev.ID, ac); !reserved {
+		dialCancel()
+		existing.mu.Lock()
+		curNum := existing.record.RemoteNumber
+		existing.mu.Unlock()
+		return model.CallRecord{}, fmt.Errorf("当前终端已有进行中的通话 (%s)，请先挂断", curNum)
+	}
+	rec = m.store.SaveCallRecord(rec)
+	ac.mu.Lock()
+	ac.record = rec
+	ac.mu.Unlock()
 	if channel == "vowifi" {
 		ac.audio = NewCallAudioBridge(dynamicCallEndpoint{ac: ac})
 		ac.audio.Start(dialCtx)
 	}
-
-	m.mu.Lock()
-	m.activeCalls[rec.ID] = ac
-	m.mu.Unlock()
 
 	if channel == "vowifi" {
 		if trCfg := m.store.CallTranslationConfig(); trCfg.AutoStart {
@@ -1288,56 +2704,95 @@ func (m *Manager) runVoWiFiOutgoingDial(ctx context.Context, ac *activeCall, dev
 	m.maybeAutoStartCallTranslation(ac)
 }
 
-func (m *Manager) handleIncomingIMSCall(dev model.Device, inc ims.IncomingCall) {
+func (m *Manager) handleIncomingIMSCall(r *deviceRunner, dev model.Device, inc ims.IncomingCall) {
 	remote := firstNonEmpty(inc.FromNumber, inc.From, inc.FromURI, "未知来电")
-	if existing := m.findActiveCallForDevice(dev.ID); existing != nil {
-		// Busy: reject second simultaneous incoming call cleanly
-		rejectCtx, cancel := context.WithTimeout(m.root, 4*time.Second)
-		_ = inc.Call.Reject(rejectCtx, 486, "Busy Here")
-		cancel()
-		return
+	var lineICCID string
+	var runnerClient *ims.Client
+	if r != nil {
+		r.mu.Lock()
+		lineICCID = r.authICCID
+		runnerClient = r.client
+		r.mu.Unlock()
 	}
+	lineICCID = firstNonEmpty(lineICCID, dev.ICCID)
+	lineLabel := m.profileDisplayLabel(dev.ID, lineICCID)
 
+	monoNow := time.Now()
 	now := inc.ReceivedAt
 	if now.IsZero() {
-		now = time.Now()
+		now = monoNow
 	}
 	rec := model.CallRecord{
 		ID:           m.store.NextCallID(),
 		DeviceID:     dev.ID,
 		DeviceName:   dev.Name,
+		ICCID:        lineICCID,
+		LineLabel:    lineLabel,
 		Channel:      "vowifi",
 		Direction:    "incoming",
 		RemoteNumber: remote,
 		State:        "ringing",
 		StartedAt:    now,
 	}
-	rec = m.store.SaveCallRecord(rec)
-
-	callCtx, callCancel := context.WithCancel(m.root)
-	ac := &activeCall{
-		record:     rec,
-		terminalID: dev.DeviceID,
-		imsCall:    inc.Call,
-		imsCallID:  inc.Call.ID(),
-		dialCancel: callCancel,
+	callCtx, callCancel := context.WithCancel(m.baseContext())
+	var imsCallID string
+	if inc.Call != nil {
+		imsCallID = inc.Call.ID()
 	}
+	ac := &activeCall{
+		record:       rec,
+		terminalID:   dev.DeviceID,
+		runner:       r,
+		runnerClient: runnerClient,
+		imsCall:      inc.Call,
+		imsCallID:    imsCallID,
+		dialCancel:   callCancel,
+		createdAt:    monoNow,
+		lastRingAt:   monoNow,
+	}
+	if _, reserved := m.tryReserveDeviceCall(dev.ID, ac); !reserved {
+		callCancel()
+		if inc.Call != nil {
+			rejectCtx, cancel := context.WithTimeout(m.baseContext(), 4*time.Second)
+			_ = inc.Call.Reject(rejectCtx, 486, "Busy Here")
+			cancel()
+		}
+		endedAt := time.Now()
+		rec.State = "missed"
+		rec.Cause = "通话占线自动拒接"
+		rec.EndedAt = &endedAt
+		_ = m.store.SaveCallRecord(rec)
+		m.logDevice(dev.DeviceID, "info", fmt.Sprintf("当前通话占线，已自动拒接来自 %s 的第二路来电 [%s]", remote, firstNonEmpty(lineLabel, lineICCID)))
+		return
+	}
+	rec = m.store.SaveCallRecord(rec)
+	ac.mu.Lock()
+	ac.record = rec
+	ac.mu.Unlock()
+
+	// Guard against select-order race between voiceEv.Events (CallStateEnded on immediate SIP CANCEL)
+	// and voiceEv.Incoming: if the underlying SIP call already terminated before reservation completed,
+	// transition straight to "missed" instead of stranding the call in "ringing".
+	if inc.Call != nil {
+		if st := inc.Call.State(); st == imsvoice.CallStateEnded || st == imsvoice.CallStateFailed || st == imsvoice.CallStateEnding {
+			m.finishActiveCall(ac, "missed", "对方已取消呼叫")
+			m.logDevice(dev.DeviceID, "info", fmt.Sprintf("Wi-Fi Calling 来电在振铃建立瞬间已取消: %s [%s]", remote, firstNonEmpty(lineLabel, lineICCID)))
+			return
+		}
+	}
+
 	ac.audio = NewCallAudioBridge(dynamicCallEndpoint{ac: ac})
 	ac.audio.Start(callCtx)
-
-	m.mu.Lock()
-	m.activeCalls[rec.ID] = ac
-	m.mu.Unlock()
 
 	if trCfg := m.store.CallTranslationConfig(); trCfg.AutoStart {
 		PrewarmCallTranslation(callCtx, trCfg)
 	}
 
-	m.logDevice(dev.DeviceID, "info", fmt.Sprintf("收到 Wi-Fi Calling 来电: %s", remote))
+	m.logDevice(dev.DeviceID, "info", fmt.Sprintf("收到 Wi-Fi Calling 来电: %s [%s]", remote, firstNonEmpty(lineLabel, lineICCID)))
 }
 
-func (m *Manager) handleIMSCallEvent(dev model.Device, ev ims.CallEvent) {
-	ac := m.matchIMSCall(dev.ID, ev.Call, ev.CallID)
+func (m *Manager) handleIMSCallEvent(r *deviceRunner, dev model.Device, ev ims.CallEvent) {
+	ac := m.matchIMSCall(dev.ID, r, ev.Call, ev.CallID)
 	if ac == nil {
 		return
 	}
@@ -1356,10 +2811,12 @@ func (m *Manager) handleIMSCallEvent(dev model.Device, ev ims.CallEvent) {
 		ac.mu.Unlock()
 
 	case imsvoice.CallStateRinging:
+		now := time.Now()
 		ac.mu.Lock()
 		if ev.Call != nil {
 			ac.imsCall = ev.Call
 		}
+		ac.lastRingAt = now
 		ac.record.State = "ringing"
 		ac.record = m.store.SaveCallRecord(ac.record)
 		ac.mu.Unlock()
@@ -1413,30 +2870,45 @@ func (m *Manager) handleCellularCallEvent(ev modem.CellularCallEvent) {
 
 	switch ev.State {
 	case "ringing":
+		now := time.Now()
 		if existing != nil {
 			existing.mu.Lock()
-			if ev.RemoteNumber != "" && (existing.record.RemoteNumber == "" || existing.record.RemoteNumber == "未知来电") {
-				existing.record.RemoteNumber = ev.RemoteNumber
-				existing.record = m.store.SaveCallRecord(existing.record)
+			if existing.record.Channel == "cellular" {
+				existing.lastRingAt = now
+				if ev.RemoteNumber != "" && (existing.record.RemoteNumber == "" || existing.record.RemoteNumber == "未知来电") {
+					existing.record.RemoteNumber = ev.RemoteNumber
+					existing.record = m.store.SaveCallRecord(existing.record)
+				}
 			}
 			existing.mu.Unlock()
 			return
 		}
-		now := time.Now()
+		curICCID := m.currentSlotICCID(dev.ID)
 		rec := model.CallRecord{
 			ID:           m.store.NextCallID(),
 			DeviceID:     dev.ID,
 			DeviceName:   dev.Name,
+			ICCID:        curICCID,
+			LineLabel:    m.profileDisplayLabel(dev.ID, curICCID),
 			Channel:      "cellular",
 			Direction:    "incoming",
 			RemoteNumber: firstNonEmpty(ev.RemoteNumber, "未知来电"),
 			State:        "ringing",
 			StartedAt:    now,
 		}
+		ac := &activeCall{
+			record:     rec,
+			terminalID: dev.DeviceID,
+			createdAt:  now,
+			lastRingAt: now,
+		}
+		if _, reserved := m.tryReserveDeviceCall(dev.ID, ac); !reserved {
+			return
+		}
 		rec = m.store.SaveCallRecord(rec)
-		m.mu.Lock()
-		m.activeCalls[rec.ID] = &activeCall{record: rec, terminalID: dev.DeviceID}
-		m.mu.Unlock()
+		ac.mu.Lock()
+		ac.record = rec
+		ac.mu.Unlock()
 		m.logDevice(dev.DeviceID, "info", fmt.Sprintf("收到蜂窝来电: %s", rec.RemoteNumber))
 
 	case "active":
@@ -1445,11 +2917,13 @@ func (m *Manager) handleCellularCallEvent(ev modem.CellularCallEvent) {
 		}
 		now := time.Now()
 		existing.mu.Lock()
-		existing.record.State = "active"
-		if existing.record.AnsweredAt == nil {
-			existing.record.AnsweredAt = &now
+		if existing.record.Channel == "cellular" {
+			existing.record.State = "active"
+			if existing.record.AnsweredAt == nil {
+				existing.record.AnsweredAt = &now
+			}
+			existing.record = m.store.SaveCallRecord(existing.record)
 		}
-		existing.record = m.store.SaveCallRecord(existing.record)
 		existing.mu.Unlock()
 
 	case "ended", "failed":
@@ -1462,21 +2936,30 @@ func (m *Manager) handleCellularCallEvent(ev modem.CellularCallEvent) {
 func (m *Manager) Answer(ctx context.Context, callID string) (model.CallRecord, error) {
 	ac := m.getActiveCall(callID)
 	if ac == nil {
+		if rec, ok := m.reconcileOrphanStoreCall(callID, "超时未接听"); ok && rec.State == "missed" {
+			return model.CallRecord{}, errors.New("该来电已结束，已自动更新为未接来电")
+		}
 		return model.CallRecord{}, errors.New("该通话已结束或不存在")
 	}
 	ac.mu.Lock()
 	channel := ac.record.Channel
 	devID := ac.record.DeviceID
 	imsCall := ac.imsCall
+	lastRingAt := ac.lastRingAt
 	ac.mu.Unlock()
 
 	if channel == "vowifi" {
 		if imsCall == nil {
-			return model.CallRecord{}, errors.New("IMS 来电会话不可用")
+			m.finishActiveCall(ac, "missed", "来电会话已失效")
+			return model.CallRecord{}, errors.New("来电已结束，已自动更新为未接来电")
 		}
 		ansCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		if err := imsCall.Answer(ansCtx, imsvoice.MediaOffer{}); err != nil {
+			if st := imsCall.State(); st != imsvoice.CallStateRinging && st != imsvoice.CallStateAnswering && st != imsvoice.CallStateConfirmed && st != imsvoice.CallStateActive {
+				m.finishActiveCall(ac, "missed", "对方已挂断")
+				return model.CallRecord{}, errors.New("对方已挂断，已自动更新为未接来电")
+			}
 			return model.CallRecord{}, fmt.Errorf("接听失败: %w", err)
 		}
 		now := time.Now()
@@ -1494,13 +2977,26 @@ func (m *Manager) Answer(ctx context.Context, callID string) (model.CallRecord, 
 	}
 
 	if m.modems == nil {
+		m.finishActiveCall(ac, "missed", "串口桥接不可用")
 		return model.CallRecord{}, errors.New("串口桥接不可用")
 	}
 	session := m.modems.FindSession(devID)
-	if session == nil {
-		return model.CallRecord{}, errors.New("模组已离线")
+	if session == nil || !session.IsActive() {
+		m.finishActiveCall(ac, "missed", "模组已离线")
+		return model.CallRecord{}, errors.New("模组已离线，来电已更新为未接状态")
 	}
 	if err := session.AnswerCellular(ctx); err != nil {
+		voiceUnsupported := session.CurrentDriver().CellularVoiceState(session.ModemModel()) == model.CapabilityUnsupported
+		if !voiceUnsupported {
+			cCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			hasCall, supported := m.checkCellularCallPresent(cCtx, devID, session)
+			cancel()
+			ringQuiet := !lastRingAt.IsZero() && time.Since(lastRingAt) >= m.cellularRingSilenceTimeout()/2
+			if (supported && !hasCall) || ringQuiet || strings.Contains(strings.ToUpper(err.Error()), "NO CARRIER") {
+				m.finishActiveCall(ac, "missed", "对方已挂断")
+				return model.CallRecord{}, errors.New("对方已挂断，已自动更新为未接来电")
+			}
+		}
 		return model.CallRecord{}, err
 	}
 	now := time.Now()
@@ -1518,11 +3014,8 @@ func (m *Manager) Answer(ctx context.Context, callID string) (model.CallRecord, 
 func (m *Manager) Hangup(ctx context.Context, callID string) (model.CallRecord, error) {
 	ac := m.getActiveCall(callID)
 	if ac == nil {
-		// Already finished; return historical record if present
-		for _, item := range m.store.CallRecords("") {
-			if item.ID == callID {
-				return item, nil
-			}
+		if item, ok := m.reconcileOrphanStoreCall(callID, "主动拒接"); ok {
+			return item, nil
 		}
 		return model.CallRecord{}, errors.New("通话不存在")
 	}
@@ -1530,9 +3023,16 @@ func (m *Manager) Hangup(ctx context.Context, callID string) (model.CallRecord, 
 	ac.mu.Lock()
 	channel := ac.record.Channel
 	devID := ac.record.DeviceID
+	direction := ac.record.Direction
+	answered := ac.record.AnsweredAt != nil
 	imsCall := ac.imsCall
 	dialCancel := ac.dialCancel
 	ac.mu.Unlock()
+
+	cause := "主动挂断"
+	if direction == "incoming" && !answered {
+		cause = "主动拒接"
+	}
 
 	if channel == "vowifi" {
 		if imsCall != nil {
@@ -1543,7 +3043,7 @@ func (m *Manager) Hangup(ctx context.Context, callID string) (model.CallRecord, 
 		if dialCancel != nil {
 			dialCancel()
 		}
-		return m.finishActiveCall(ac, "ended", "主动挂断"), nil
+		return m.finishActiveCall(ac, "ended", cause), nil
 	}
 
 	if m.modems != nil {
@@ -1551,7 +3051,7 @@ func (m *Manager) Hangup(ctx context.Context, callID string) (model.CallRecord, 
 			_ = session.HangupCellular(ctx)
 		}
 	}
-	return m.finishActiveCall(ac, "ended", "主动挂断"), nil
+	return m.finishActiveCall(ac, "ended", cause), nil
 }
 
 func (m *Manager) SetMute(callID string, muted bool) (model.CallRecord, error) {
@@ -1780,24 +3280,51 @@ func (m *Manager) SendUSSD(ctx context.Context, req model.USSDRequest) (model.US
 		channel = "auto"
 	}
 
-	client := m.registeredClientForDevice(dev.ID)
+	curSlotICCID := m.currentSlotICCID(dev.ID)
+	curSlotNorm := normalizeVoWiFiICCID(curSlotICCID)
+	wantNorm := normalizeVoWiFiICCID(req.ICCID)
+	isStandbyLine := wantNorm != "" && curSlotNorm != "" && wantNorm != curSlotNorm
+
 	var session *modem.SlotSession
 	if m.modems != nil {
 		session = m.modems.FindSession(dev.ID)
+	}
+	canUseCellularUSSD := session != nil && session.IsActive()
+
+	runner, standbyRunners := m.resolveDialVoWiFiRunner(dev.ID, req.ICCID)
+	if runner == nil && wantNorm == "" {
+		if channel == "vowifi" || !canUseCellularUSSD {
+			if len(standbyRunners) == 1 {
+				runner = standbyRunners[0]
+			} else if len(standbyRunners) > 1 {
+				return model.USSDResponse{}, errors.New("当前终端有多个号码已连接 Wi-Fi Calling，请先指定要发送 USSD 的号码线路 (iccid)")
+			}
+		}
+	}
+	var client *ims.Client
+	if runner != nil {
+		runner.mu.Lock()
+		client = runner.client
+		runner.mu.Unlock()
 	}
 
 	switch channel {
 	case "auto":
 		if client != nil {
 			channel = "vowifi"
+		} else if isStandbyLine {
+			return model.USSDResponse{}, errors.New("所选后台 eSIM 号码尚未连接 Wi-Fi Calling，无法发送 IMS USSD")
 		} else {
 			channel = "cellular"
 		}
 	case "vowifi":
 		if client == nil {
-			return model.USSDResponse{}, errors.New("当前终端尚未注册 Wi-Fi Calling，无法使用 IMS USSD")
+			return model.USSDResponse{}, errors.New("所选号码尚未注册 Wi-Fi Calling，无法使用 IMS USSD")
 		}
 	case "cellular":
+		if isStandbyLine {
+			return model.USSDResponse{}, errors.New("所选号码当前为后台待机 Profile（未驻留蜂窝基站），请改用 Wi-Fi Calling 通道发送 USSD")
+		}
 		if session == nil || !session.IsActive() {
 			return model.USSDResponse{}, errors.New("目标模组插槽离线")
 		}
@@ -1806,7 +3333,7 @@ func (m *Manager) SendUSSD(ctx context.Context, req model.USSDRequest) (model.US
 	}
 
 	if channel == "vowifi" {
-		return m.sendUSSDViaIMS(ctx, dev, client, req)
+		return m.sendUSSDViaIMS(ctx, dev, runner, client, req)
 	}
 	if session == nil || !session.IsActive() {
 		return model.USSDResponse{}, errors.New("目标模组离线且未连接 Wi-Fi Calling")
@@ -1817,6 +3344,8 @@ func (m *Manager) SendUSSD(ctx context.Context, req model.USSDRequest) (model.US
 	}
 	return model.USSDResponse{
 		DeviceID:     dev.ID,
+		ICCID:        curSlotICCID,
+		LineLabel:    m.profileDisplayLabel(dev.ID, curSlotICCID),
 		Channel:      "cellular",
 		Text:         text,
 		Closed:       !waiting,
@@ -1825,11 +3354,8 @@ func (m *Manager) SendUSSD(ctx context.Context, req model.USSDRequest) (model.US
 	}, nil
 }
 
-func (m *Manager) sendUSSDViaIMS(ctx context.Context, dev model.Device, client *ims.Client, req model.USSDRequest) (model.USSDResponse, error) {
-	m.mu.RLock()
-	r := m.runners[dev.ID]
-	m.mu.RUnlock()
-	if r == nil {
+func (m *Manager) sendUSSDViaIMS(ctx context.Context, dev model.Device, r *deviceRunner, client *ims.Client, req model.USSDRequest) (model.USSDResponse, error) {
+	if r == nil || client == nil {
 		return model.USSDResponse{}, errors.New("VoWiFi 会话未初始化")
 	}
 
@@ -1838,7 +3364,9 @@ func (m *Manager) sendUSSDViaIMS(ctx context.Context, dev model.Device, client *
 
 	r.mu.Lock()
 	existing := r.ussdSession
+	lineICCID := firstNonEmpty(r.authICCID, r.state.ICCID, req.ICCID)
 	r.mu.Unlock()
+	lineLabel := m.profileDisplayLabel(dev.ID, lineICCID)
 
 	if req.Cancel {
 		if existing != nil {
@@ -1851,6 +3379,8 @@ func (m *Manager) sendUSSDViaIMS(ctx context.Context, dev model.Device, client *
 		}
 		return model.USSDResponse{
 			DeviceID:   dev.ID,
+			ICCID:      lineICCID,
+			LineLabel:  lineLabel,
 			Channel:    "vowifi",
 			Text:       "USSD 会话已结束",
 			Closed:     true,
@@ -1883,6 +3413,8 @@ func (m *Manager) sendUSSDViaIMS(ctx context.Context, dev model.Device, client *
 		}
 		return model.USSDResponse{
 			DeviceID:     dev.ID,
+			ICCID:        lineICCID,
+			LineLabel:    lineLabel,
 			Channel:      "vowifi",
 			Text:         firstNonEmpty(res.Message.Text, "(运营商无文本返回)"),
 			Closed:       res.Closed || !waiting,
@@ -1913,6 +3445,8 @@ func (m *Manager) sendUSSDViaIMS(ctx context.Context, dev model.Device, client *
 
 	return model.USSDResponse{
 		DeviceID:     dev.ID,
+		ICCID:        lineICCID,
+		LineLabel:    lineLabel,
 		Channel:      "vowifi",
 		Text:         firstNonEmpty(res.Message.Text, "(运营商无文本返回)"),
 		Closed:       res.Closed || !waiting,
@@ -1941,7 +3475,7 @@ func (m *Manager) findActiveCallForDevice(devRecID string) *activeCall {
 	return nil
 }
 
-func (m *Manager) matchIMSCall(devRecID string, call *imsvoice.Call, imsCallID string) *activeCall {
+func (m *Manager) matchIMSCall(devRecID string, r *deviceRunner, call *imsvoice.Call, imsCallID string) *activeCall {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var fallback *activeCall
@@ -1949,7 +3483,7 @@ func (m *Manager) matchIMSCall(devRecID string, call *imsvoice.Call, imsCallID s
 		ac.mu.Lock()
 		sameDev := ac.record.DeviceID == devRecID && ac.record.Channel == "vowifi"
 		exact := sameDev && ((call != nil && ac.imsCall == call) || (imsCallID != "" && ac.imsCallID == imsCallID))
-		pendingOut := sameDev && ac.imsCall == nil && ac.record.Direction == "outgoing"
+		pendingOut := sameDev && (r == nil || ac.runner == r) && ac.imsCall == nil && ac.record.Direction == "outgoing"
 		ac.mu.Unlock()
 		if exact {
 			return ac
@@ -1961,16 +3495,300 @@ func (m *Manager) matchIMSCall(devRecID string, call *imsvoice.Call, imsCallID s
 	return fallback
 }
 
+const (
+	defaultIMSRingingTimeout       = 60 * time.Second
+	defaultIMSRingbackTimeout      = 75 * time.Second
+	defaultCellularRingSilence     = 12 * time.Second
+	defaultIncomingRingMaxDuration = 65 * time.Second
+	defaultOutgoingRingMaxDuration = 90 * time.Second
+	defaultCallWatchdogInterval    = 2 * time.Second
+)
+
+func (m *Manager) cellularRingSilenceTimeout() time.Duration {
+	if m.cellularRingSilenceDur > 0 {
+		return m.cellularRingSilenceDur
+	}
+	return defaultCellularRingSilence
+}
+
+func (m *Manager) incomingRingMaxDuration() time.Duration {
+	if m.incomingRingMaxDur > 0 {
+		return m.incomingRingMaxDur
+	}
+	return defaultIncomingRingMaxDuration
+}
+
+func (m *Manager) outgoingRingMaxDuration() time.Duration {
+	if m.outgoingRingMaxDur > 0 {
+		return m.outgoingRingMaxDur
+	}
+	return defaultOutgoingRingMaxDuration
+}
+
+func (m *Manager) callWatchdogTickInterval() time.Duration {
+	if m.callWatchdogInterval > 0 {
+		return m.callWatchdogInterval
+	}
+	return defaultCallWatchdogInterval
+}
+
+func isNonTerminalCallState(state string) bool {
+	switch strings.TrimSpace(state) {
+	case "dialing", "ringing", "early_media", "answering", "active", "ending":
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Manager) checkCellularCallPresent(ctx context.Context, devRecID string, sess *modem.SlotSession) (hasCall bool, supported bool) {
+	if m.cellularCallCheckHook != nil {
+		return m.cellularCallCheckHook(devRecID)
+	}
+	if sess == nil {
+		return false, false
+	}
+	return sess.HasIncomingOrActiveCellularCall(ctx)
+}
+
+func (m *Manager) reconcileOrphanStoreCall(callID, cause string) (model.CallRecord, bool) {
+	if m.store == nil {
+		return model.CallRecord{}, false
+	}
+	for _, item := range m.store.CallRecords("") {
+		if item.ID != callID {
+			continue
+		}
+		if !isNonTerminalCallState(item.State) {
+			return item, true
+		}
+		now := time.Now()
+		if item.EndedAt == nil {
+			item.EndedAt = &now
+		}
+		if item.AnsweredAt != nil {
+			item.DurationSec = max(0, int(now.Sub(*item.AnsweredAt).Seconds()))
+			item.State = "ended"
+		} else if item.Direction == "incoming" && item.State != "active" {
+			item.State = "missed"
+		} else {
+			item.State = "ended"
+		}
+		if strings.TrimSpace(cause) != "" && strings.TrimSpace(item.Cause) == "" {
+			item.Cause = strings.TrimSpace(cause)
+		}
+		item.TranslateEnabled = false
+		saved := m.store.SaveCallRecord(item)
+		return saved, true
+	}
+	return model.CallRecord{}, false
+}
+
+func (m *Manager) finishCallsForRunnerClient(r *deviceRunner, client *ims.Client, cause string) {
+	if r == nil {
+		return
+	}
+	m.mu.RLock()
+	var matched []*activeCall
+	for _, ac := range m.activeCalls {
+		ac.mu.Lock()
+		sameRunner := ac.runner == r && (client == nil || ac.runnerClient == nil || ac.runnerClient == client)
+		ac.mu.Unlock()
+		if sameRunner {
+			matched = append(matched, ac)
+		}
+	}
+	m.mu.RUnlock()
+
+	for _, ac := range matched {
+		m.finishActiveCall(ac, "ended", cause)
+	}
+}
+
+func (m *Manager) sweepActiveCalls(now time.Time) {
+	m.mu.RLock()
+	calls := make([]*activeCall, 0, len(m.activeCalls))
+	liveIDs := make(map[string]struct{}, len(m.activeCalls))
+	for id, ac := range m.activeCalls {
+		calls = append(calls, ac)
+		liveIDs[id] = struct{}{}
+	}
+	m.mu.RUnlock()
+
+	ringSilenceDur := m.cellularRingSilenceTimeout()
+	maxInRingDur := m.incomingRingMaxDuration()
+	maxOutRingDur := m.outgoingRingMaxDuration()
+
+	for _, ac := range calls {
+		ac.mu.Lock()
+		finished := ac.finished
+		rec := ac.record
+		createdAt := ac.createdAt
+		lastRingAt := ac.lastRingAt
+		imsCall := ac.imsCall
+		runner := ac.runner
+		runnerClient := ac.runnerClient
+		ac.mu.Unlock()
+
+		if finished || !isNonTerminalCallState(rec.State) {
+			m.mu.Lock()
+			if cur, ok := m.activeCalls[rec.ID]; ok && cur == ac {
+				delete(m.activeCalls, rec.ID)
+			}
+			m.mu.Unlock()
+			continue
+		}
+		if createdAt.IsZero() {
+			createdAt = rec.StartedAt
+			if createdAt.IsZero() {
+				createdAt = now
+			}
+		}
+		if lastRingAt.IsZero() {
+			lastRingAt = createdAt
+		}
+
+		// 1. Unanswered incoming call lifecycle & missed-call protection
+		if rec.Direction == "incoming" && rec.AnsweredAt == nil {
+			if rec.Channel == "vowifi" {
+				if imsCall != nil {
+					if st := imsCall.State(); st == imsvoice.CallStateEnded || st == imsvoice.CallStateFailed || st == imsvoice.CallStateEnding {
+						m.finishActiveCall(ac, "missed", "对方已挂断")
+						continue
+					}
+				}
+				if runner != nil {
+					runner.mu.Lock()
+					runnerAlive := (runner.running || runner.state.Active || runner.client != nil || runner.simActive) &&
+						(runnerClient == nil || runner.client == nil || runner.client == runnerClient)
+					runner.mu.Unlock()
+					if !runnerAlive {
+						m.finishActiveCall(ac, "missed", "Wi-Fi Calling 连接已断开")
+						continue
+					}
+				}
+			}
+
+			if now.Sub(createdAt) >= maxInRingDur {
+				if rec.Channel == "vowifi" && imsCall != nil {
+					rCtx, cancel := context.WithTimeout(m.baseContext(), 2*time.Second)
+					_ = imsCall.Reject(rCtx, 480, "Temporarily Unavailable")
+					cancel()
+				} else if rec.Channel == "cellular" && m.modems != nil {
+					if sess := m.modems.FindSession(rec.DeviceID); sess != nil && sess.IsActive() {
+						hCtx, cancel := context.WithTimeout(m.baseContext(), 3*time.Second)
+						_ = sess.HangupCellular(hCtx)
+						cancel()
+					}
+				}
+				m.finishActiveCall(ac, "missed", "超时未接听")
+				continue
+			}
+
+			if rec.Channel == "cellular" && rec.State == "ringing" && now.Sub(lastRingAt) >= ringSilenceDur {
+				var sess *modem.SlotSession
+				if m.modems != nil {
+					sess = m.modems.FindSession(rec.DeviceID)
+				}
+				if m.cellularCallCheckHook == nil && (sess == nil || !sess.IsActive()) {
+					m.finishActiveCall(ac, "missed", "终端已离线")
+					continue
+				}
+				cCtx, cancel := context.WithTimeout(m.baseContext(), 2500*time.Millisecond)
+				hasCall, supported := m.checkCellularCallPresent(cCtx, rec.DeviceID, sess)
+				cancel()
+
+				checkNow := time.Now()
+				ac.mu.Lock()
+				stillRinging := !ac.finished && ac.record.AnsweredAt == nil && ac.record.State == "ringing"
+				recentRing := !ac.lastRingAt.IsZero() && checkNow.Sub(ac.lastRingAt) < ringSilenceDur
+				if stillRinging && !recentRing && supported && hasCall {
+					ac.lastRingAt = checkNow
+					ac.mu.Unlock()
+					continue
+				}
+				ac.mu.Unlock()
+				if !stillRinging || recentRing {
+					continue
+				}
+				m.finishActiveCall(ac, "missed", "对方已挂断")
+				continue
+			}
+			continue
+		}
+
+		// 2. Unanswered outgoing call ringback ceiling
+		if rec.Direction == "outgoing" && rec.AnsweredAt == nil && (rec.State == "dialing" || rec.State == "ringing" || rec.State == "early_media") {
+			if now.Sub(createdAt) >= maxOutRingDur {
+				if rec.Channel == "vowifi" && imsCall != nil {
+					hCtx, cancel := context.WithTimeout(m.baseContext(), 3*time.Second)
+					_ = imsCall.Hangup(hCtx)
+					cancel()
+				} else if rec.Channel == "cellular" && m.modems != nil {
+					if sess := m.modems.FindSession(rec.DeviceID); sess != nil && sess.IsActive() {
+						hCtx, cancel := context.WithTimeout(m.baseContext(), 3*time.Second)
+						_ = sess.HangupCellular(hCtx)
+						cancel()
+					}
+				}
+				m.finishActiveCall(ac, "ended", "超时无人接听")
+				continue
+			}
+		}
+	}
+
+	// 3. Reconcile any orphaned non-terminal call records in Store that have no activeCall entry
+	if m.store != nil {
+		orphanGrace := 5 * time.Second
+		if m.cellularRingSilenceDur > 0 && m.cellularRingSilenceDur < orphanGrace {
+			orphanGrace = m.cellularRingSilenceDur
+		}
+		for _, item := range m.store.CallRecords("") {
+			if !isNonTerminalCallState(item.State) {
+				continue
+			}
+			if _, ok := liveIDs[item.ID]; ok {
+				continue
+			}
+			if !item.StartedAt.IsZero() && now.Sub(item.StartedAt) < orphanGrace {
+				continue
+			}
+			m.mu.RLock()
+			_, liveNow := m.activeCalls[item.ID]
+			m.mu.RUnlock()
+			if liveNow {
+				continue
+			}
+			cause := "通话已结束"
+			if item.Direction == "incoming" && item.AnsweredAt == nil && item.State != "active" {
+				cause = "超时未接听"
+			}
+			m.reconcileOrphanStoreCall(item.ID, cause)
+		}
+	}
+}
+
 func (m *Manager) finishActiveCall(ac *activeCall, finalState, cause string) model.CallRecord {
 	now := time.Now()
 	ac.mu.Lock()
+	if ac.finished {
+		saved := ac.record
+		ac.mu.Unlock()
+		m.mu.Lock()
+		if cur, ok := m.activeCalls[saved.ID]; ok && cur == ac {
+			delete(m.activeCalls, saved.ID)
+		}
+		m.mu.Unlock()
+		return saved
+	}
+	ac.finished = true
 	id := ac.record.ID
 	if ac.record.EndedAt == nil {
 		ac.record.EndedAt = &now
 	}
 	if ac.record.AnsweredAt != nil {
 		ac.record.DurationSec = max(0, int(now.Sub(*ac.record.AnsweredAt).Seconds()))
-	} else if finalState == "ended" && ac.record.Direction == "incoming" {
+	} else if ac.record.Direction == "incoming" && (finalState == "ended" || finalState == "failed" || finalState == "missed") {
 		finalState = "missed"
 	}
 	ac.record.State = finalState
@@ -1988,7 +3806,9 @@ func (m *Manager) finishActiveCall(ac *activeCall, finalState, cause string) mod
 	ac.mu.Unlock()
 
 	m.mu.Lock()
-	delete(m.activeCalls, id)
+	if cur, ok := m.activeCalls[id]; ok && cur == ac {
+		delete(m.activeCalls, id)
+	}
 	m.mu.Unlock()
 
 	if tr != nil {
@@ -2064,7 +3884,9 @@ func buildIMSClientConfig(cfg model.VoWiFiConfig, imei string) (*ims.Config, err
 			IPSecEncryptionAlgorithms: []string{"aes-cbc", "aes-gcm", "null"},
 			IPSecModes:                []string{"trans", "UDP-enc-tun"},
 			Voice: imsvoice.Config{
-				Codecs: PureGoVoiceCodecs(),
+				Codecs:          PureGoVoiceCodecs(),
+				RingingTimeout:  defaultIMSRingingTimeout,
+				RingbackTimeout: defaultIMSRingbackTimeout,
 			},
 		},
 	}, nil

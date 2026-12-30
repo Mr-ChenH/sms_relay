@@ -20,9 +20,10 @@ func (s *Server) sms(w http.ResponseWriter, r *http.Request) {
 	pageSize, _ := strconv.Atoi(r.URL.Query().Get("pageSize"))
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	deviceID := strings.TrimSpace(r.URL.Query().Get("deviceId"))
+	iccid := strings.TrimSpace(r.URL.Query().Get("iccid"))
 	category := strings.TrimSpace(r.URL.Query().Get("category"))
 	sender := strings.TrimSpace(r.URL.Query().Get("sender"))
-	writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: s.store.SMSFilteredWithSender(query, deviceID, category, sender, page, pageSize)})
+	writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: s.store.SMSFilteredWithSenderAndICCID(query, deviceID, iccid, category, sender, page, pageSize)})
 }
 
 func (s *Server) deleteSMS(w http.ResponseWriter, r *http.Request) {

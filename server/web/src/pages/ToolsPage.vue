@@ -4,11 +4,22 @@ import AppIcon from '../components/AppIcon.vue'
 import PaginationBar from '../components/PaginationBar.vue'
 import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
 import { useToast } from '../composables/useToast'
-import type { Device, DeviceCommand, USSDResponse } from '../types'
-import { copyText, formatDeviceSlotLabel, formatFullTime, formatShortSecTime, shortSlotTitle, statusClass } from '../utils/ui'
+import type { Device, DeviceCommand, EsimProfile, USSDResponse, VoWiFiStateSnapshot } from '../types'
+import {
+  copyText,
+  formatDeviceSlotLabel,
+  formatFullTime,
+  formatShortSecTime,
+  normalizeIccidKey,
+  profileDisplayPhone,
+  shortSlotTitle,
+  statusClass
+} from '../utils/ui'
 
 const props = defineProps<{
   devices: Device[]
+  profiles?: EsimProfile[]
+  vowifiStates?: VoWiFiStateSnapshot[]
   commands: DeviceCommand[]
   result: string
   lastDispatchedCommandId?: string
@@ -18,6 +29,7 @@ const props = defineProps<{
 }>()
 
 const deviceId = defineModel<string>('deviceId', { required: true })
+const ussdIccid = defineModel<string>('ussdIccid', { default: '' })
 const atCommand = defineModel<string>('atCommand', { required: true })
 const activeCommandId = defineModel<string>('activeCommandId', { required: true })
 
@@ -85,6 +97,78 @@ const offline = computed(() => selectedDevice.value?.status !== 'online')
 const canDispatch = computed(() => Boolean(selectedDevice.value && (!offline.value || allowOfflineQueue.value)))
 const currentSlotLabel = computed(() => formatDeviceSlotLabel(selectedDevice.value, undefined, deviceId.value))
 const currentShortSlot = computed(() => shortSlotTitle(selectedDevice.value, undefined, deviceId.value))
+
+const ussdLineOptions = computed<UiSelectOption[]>(() => {
+  const dev = selectedDevice.value
+  if (!dev) return []
+  const devNorm = normalizeIccidKey(dev.iccid)
+  const profs = (props.profiles || []).filter((p) => p.deviceId === dev.id && p.available !== false && p.iccid)
+  if (profs.length <= 1) return []
+  return profs.map((p) => {
+    const pNorm = normalizeIccidKey(p.iccid)
+    const isCardActive = Boolean(devNorm && pNorm === devNorm)
+    const vw = (props.vowifiStates || []).find((s) => s.deviceId === dev.id && normalizeIccidKey(s.iccid) === pNorm)
+    const title = p.nickname || p.profileName || p.provider || '未命名 Profile'
+    const phone = profileDisplayPhone(p)
+    const sub =
+      vw?.active && isCardActive
+        ? '蜂窝 + VoWiFi 在线'
+        : vw?.active
+          ? 'VoWiFi 常驻在线 (IMS USSD)'
+          : isCardActive
+            ? '4G 蜂窝当前驻网 (AT+CUSD)'
+            : '待机（需先连 VoWiFi）'
+    return {
+      value: p.iccid,
+      label: phone ? `${title} (${phone})` : title,
+      sub,
+      dot: vw?.active || isCardActive ? 'ok' : 'off'
+    }
+  })
+})
+
+watch(
+  [() => selectedDevice.value?.id, ussdLineOptions],
+  ([devId, opts], [prevDevId]) => {
+    if (!devId) return
+    if (opts.length === 0) {
+      if (devId !== prevDevId) {
+        ussdIccid.value = selectedDevice.value?.iccid || ''
+      }
+      return
+    }
+    const curNorm = normalizeIccidKey(ussdIccid.value)
+    if (curNorm && opts.some((o) => normalizeIccidKey(String(o.value)) === curNorm)) {
+      return
+    }
+    const devNorm = normalizeIccidKey(selectedDevice.value?.iccid)
+    const activeOpt = opts.find((o) => normalizeIccidKey(String(o.value)) === devNorm)
+    ussdIccid.value = String(activeOpt?.value || opts[0]?.value || '')
+  },
+  { immediate: true }
+)
+
+const selectedUssdLineVoWiFi = computed(() => {
+  const dev = selectedDevice.value
+  if (!dev) return null
+  const targetNorm = normalizeIccidKey(ussdIccid.value || dev.iccid)
+  if (!targetNorm) {
+    return (props.vowifiStates || []).find((s) => s.deviceId === dev.id && s.active) ?? null
+  }
+  return (props.vowifiStates || []).find((s) => s.deviceId === dev.id && normalizeIccidKey(s.iccid) === targetNorm) ?? null
+})
+
+const isStandbyUssdWithoutVoWiFi = computed(() => {
+  const dev = selectedDevice.value
+  if (!dev || !ussdIccid.value) return false
+  const wantNorm = normalizeIccidKey(ussdIccid.value)
+  const devNorm = normalizeIccidKey(dev.iccid)
+  return Boolean(wantNorm && devNorm && wantNorm !== devNorm && !selectedUssdLineVoWiFi.value?.active)
+})
+
+const canSendUssd = computed(() =>
+  Boolean(selectedDevice.value && !isStandbyUssdWithoutVoWiFi.value && (!offline.value || selectedUssdLineVoWiFi.value?.active))
+)
 
 const supportsDataPing = computed(() =>
   selectedDevice.value?.capabilities
@@ -426,12 +510,23 @@ async function copyCommand(command: DeviceCommand) {
           </div>
 
           <div class="tools-ussd-body">
+            <div v-if="ussdLineOptions.length > 0" class="send-field-group">
+              <label>查询号码 / 线路</label>
+              <UiSelect
+                v-model="ussdIccid"
+                :options="ussdLineOptions"
+                size="sm"
+                block
+                aria-label="选择 USSD 查询号码线路"
+              />
+            </div>
+
             <div class="filter-pills">
-              <button class="pill-btn" type="button" :disabled="ussdBusy || offline" @click="triggerQuickUssd('*100#')">*100# 查余额</button>
-              <button class="pill-btn" type="button" :disabled="ussdBusy || offline" @click="triggerQuickUssd('*#100#')">*#100# 本机号</button>
-              <button class="pill-btn" type="button" :disabled="ussdBusy || offline" @click="triggerQuickUssd('*185#')">*185# DITO</button>
-              <button class="pill-btn" type="button" :disabled="ussdBusy || offline" @click="triggerQuickUssd('*111#')">*111# 服务菜单</button>
-              <button class="pill-btn" type="button" :disabled="ussdBusy || offline" @click="triggerQuickUssd('#123#')">#123# 账单</button>
+              <button class="pill-btn" type="button" :disabled="ussdBusy || !canSendUssd" @click="triggerQuickUssd('*100#')">*100# 查余额</button>
+              <button class="pill-btn" type="button" :disabled="ussdBusy || !canSendUssd" @click="triggerQuickUssd('*#100#')">*#100# 本机号</button>
+              <button class="pill-btn" type="button" :disabled="ussdBusy || !canSendUssd" @click="triggerQuickUssd('*185#')">*185# DITO</button>
+              <button class="pill-btn" type="button" :disabled="ussdBusy || !canSendUssd" @click="triggerQuickUssd('*111#')">*111# 服务菜单</button>
+              <button class="pill-btn" type="button" :disabled="ussdBusy || !canSendUssd" @click="triggerQuickUssd('#123#')">#123# 账单</button>
             </div>
 
             <form class="ussd-input-row" @submit.prevent="submitUssd">
@@ -440,7 +535,7 @@ async function copyCommand(command: DeviceCommand) {
                 class="field mono"
                 :placeholder="ussdResponse?.waitingReply ? '输入菜单序号回复（例如 1）...' : '输入 USSD 代码，如 *100#'"
               />
-              <button class="btn primary small" type="submit" :disabled="ussdBusy || !ussdInput.trim() || offline">
+              <button class="btn primary small" type="submit" :disabled="ussdBusy || !ussdInput.trim() || !canSendUssd">
                 {{ ussdBusy ? '查询中...' : ussdResponse?.waitingReply ? '发送回复' : '发送' }}
               </button>
               <button
@@ -454,7 +549,11 @@ async function copyCommand(command: DeviceCommand) {
               </button>
             </form>
 
-            <pre class="ussd-output mono tools-ussd-output">{{ ussdResponse ? `[${ussdResponse.channel.toUpperCase()}] ${ussdResponse.text}` : '选择上方快捷指令或输入 *代码# 实时查询运营商余额、本机号或套餐菜单。' }}</pre>
+            <pre :class="['ussd-output mono tools-ussd-output', { 'is-empty': !ussdResponse }]">{{
+              ussdResponse
+                ? `[${ussdResponse.channel.toUpperCase()}${ussdResponse.lineLabel ? ` · ${ussdResponse.lineLabel}` : ''}] ${ussdResponse.text}`
+                : '选择上方快捷指令或输入 *代码# 实时查询运营商余额、本机号或套餐菜单。'
+            }}</pre>
           </div>
         </section>
 

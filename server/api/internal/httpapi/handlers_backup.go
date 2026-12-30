@@ -111,6 +111,9 @@ func (s *Server) importBackupJSON(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	if restorable, ok := s.vowifi.(interface{ OnBackupRestored() }); ok {
+		restorable.OnBackupRestored()
+	}
 	writeJSON(w, http.StatusOK, model.APIResponse{
 		Success: true,
 		Data:    summary,

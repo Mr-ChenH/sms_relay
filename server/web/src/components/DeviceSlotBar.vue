@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { Device } from '../types'
+import type { Device, VoWiFiStateSnapshot } from '../types'
 import { shortDeviceName, sortDevices, statusClass, toDeviceSelectOptions } from '../utils/ui'
 import UiSelect from './UiSelect.vue'
 
@@ -8,11 +8,17 @@ const selectedDeviceId = defineModel<string>('selectedDeviceId', { required: tru
 
 const props = defineProps<{
   devices: Device[]
+  vowifiStates?: VoWiFiStateSnapshot[]
 }>()
 
 const sortedDevices = computed(() => sortDevices(props.devices))
 const deviceOptions = computed(() => toDeviceSelectOptions(props.devices))
 const currentDevice = computed(() => props.devices.find((d) => d.id === selectedDeviceId.value) ?? sortedDevices.value[0] ?? null)
+const activeVoWiFiCount = computed(() => {
+  const devId = currentDevice.value?.id
+  if (!devId || !props.vowifiStates?.length) return 0
+  return props.vowifiStates.filter((s) => s.deviceId === devId && s.active).length
+})
 
 function signalBars(rssi?: number): number {
   if (!rssi || rssi >= 0) return 0
@@ -61,6 +67,9 @@ function signalTone(rssi?: number): string {
     <div v-if="currentDevice" class="slot-ribbon-telemetry">
       <span :class="['status', statusClass(currentDevice.status)]">
         {{ currentDevice.status === 'online' ? '在线' : '离线' }}
+      </span>
+      <span v-if="activeVoWiFiCount > 0" class="status ok">
+        {{ activeVoWiFiCount > 1 ? `VoWiFi ×${activeVoWiFiCount} 常驻` : 'VoWiFi 在线' }}
       </span>
       <span v-if="currentDevice.phoneNumber" class="slot-chip mono">{{ currentDevice.phoneNumber }}</span>
       <span class="slot-chip">{{ currentDevice.operator || '未知运营商' }}</span>

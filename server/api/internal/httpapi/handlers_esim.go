@@ -40,6 +40,11 @@ func (s *Server) updateEsimProfile(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	if req.CellularAnchor != nil {
+		if hook, ok := s.vowifi.(interface{ ClearManualAnchorOverride(deviceID string) }); ok {
+			hook.ClearManualAnchorOverride(profile.DeviceID)
+		}
+	}
 	writeJSON(w, http.StatusOK, model.APIResponse{Success: true, Data: profile})
 }
 

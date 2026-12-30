@@ -301,6 +301,7 @@ export interface EsimProfile {
   phoneNumberConflict?: string
   profileName: string
   state: string
+  cellularAnchor?: boolean
   available: boolean
   lastSeenAt: string
 }
@@ -421,6 +422,8 @@ export interface CreateDeviceCommandRequest {
 
 export interface VoWiFiConfig {
   deviceId: string
+  iccid?: string
+  resident?: boolean
   enabled: boolean
   autoSmsOverIms: boolean
   imei?: string
@@ -438,9 +441,21 @@ export interface VoWiFiConfig {
 }
 
 export interface VoWiFiStateSnapshot {
+  lineKey?: string
   deviceId: string
+  deviceName?: string
+  profileId?: string
+  profileName?: string
+  phoneNumber?: string
+  enabled?: boolean
+  resident?: boolean
+  cardActive?: boolean
+  detachedCard?: boolean
+  authQueued?: boolean
+  switchLimited?: boolean
   status: string
   active: boolean
+  iccid?: string
   imsi?: string
   mccMnc?: string
   imei?: string
@@ -479,6 +494,8 @@ export interface CallRecord {
   id: string
   deviceId: string
   deviceName: string
+  iccid?: string
+  lineLabel?: string
   channel: 'vowifi' | 'cellular' | string
   direction: 'incoming' | 'outgoing' | string
   remoteNumber: string
@@ -529,6 +546,8 @@ export interface CallTranslationTestResult {
 
 export interface USSDResponse {
   deviceId?: string
+  iccid?: string
+  lineLabel?: string
   channel: string
   text: string
   waitingReply: boolean
