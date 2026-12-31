@@ -51,6 +51,7 @@ type Manager struct {
 	imsSMSSender        func(ctx context.Context, deviceID, phone, body string, preferIMS bool) (string, bool, error)
 	imsSMSLineSender    func(ctx context.Context, deviceID, targetICCID, phone, body string, preferIMS bool) (string, bool, error)
 	imsSMSLineAvailable func(deviceID, targetICCID string) bool
+	isCardBorrowing     func(deviceID string) bool
 	onProfileSwitched   func(deviceID, iccid string)
 	onProfileSwitchedEx func(deviceID, iccid string, manual bool)
 }
@@ -332,6 +333,7 @@ func (m *Manager) DispatchCommand(command model.DeviceCommand, device model.Devi
 	session := m.sessions[device.DeviceID]
 	lineSMSFn := m.imsSMSLineSender
 	availFn := m.imsSMSLineAvailable
+	borrowFn := m.isCardBorrowing
 	var bridgeSlot *SlotSession
 	if session == nil || !session.IsActive() {
 		for _, mb := range m.bridges {
@@ -356,17 +358,25 @@ func (m *Manager) DispatchCommand(command model.DeviceCommand, device model.Devi
 			}
 		}
 		wantNorm := normalizeSessionICCID(targetICCID)
+		if wantNorm != "" && availFn != nil && availFn(device.ID, targetICCID) {
+			// Target line has an active Resident VoWiFi tunnel: send over IMS directly without waiting on UART opMu.
+			go m.executeDirectIMSSMSCommand(device.DeviceID, command, targetICCID, lineSMSFn)
+			return
+		}
 		if session != nil && session.IsActive() && !session.IsIdentityProvisional() {
 			slotNorm := normalizeSessionICCID(session.ICCID())
+			borrowing := session.isSlotBorrowingNow() || (borrowFn != nil && (borrowFn(device.ID) || borrowFn(device.DeviceID)))
 			if wantNorm != "" && slotNorm != "" && wantNorm != slotNorm {
-				// Background resident VoWiFi number: send over IMS directly without waiting on UART opMu.
+				if borrowing {
+					// Physical slot is mid-borrow: enqueue onto session.cmdQueue so it waits for anchor restoration
+					// instead of failing closed while the 4G Cellular Anchor is momentarily displaced.
+					session.EnqueueCommand(command)
+					return
+				}
+				// Background standby eSIM number with VoWiFi offline: fail closed immediately.
 				go m.executeDirectIMSSMSCommand(device.DeviceID, command, targetICCID, lineSMSFn)
 				return
 			}
-		} else if availFn != nil && availFn(device.ID, targetICCID) {
-			// Physical USB slot is offline/unplugged while Resident VoWiFi tunnel remains registered in memory!
-			go m.executeDirectIMSSMSCommand(device.DeviceID, command, targetICCID, lineSMSFn)
-			return
 		} else if wantNorm != "" && normalizeSessionICCID(device.ICCID) != "" && wantNorm != normalizeSessionICCID(device.ICCID) {
 			// Standby eSIM profile with VoWiFi disconnected: fail closed immediately instead of leaving command stuck pending.
 			go m.executeDirectIMSSMSCommand(device.DeviceID, command, targetICCID, lineSMSFn)
@@ -577,6 +587,16 @@ func (m *Manager) SetIMSSMSAvailabilityChecker(fn func(deviceID, targetICCID str
 	m.mu.Unlock()
 }
 
+func (m *Manager) SetCardBorrowChecker(fn func(deviceID string) bool) {
+	m.mu.Lock()
+	m.isCardBorrowing = fn
+	sessions := m.allBridgeSlotsLocked()
+	m.mu.Unlock()
+	for _, s := range sessions {
+		s.SetCardBorrowChecker(fn)
+	}
+}
+
 func (m *Manager) SetProfileSwitchedHandler(fn func(deviceID, iccid string)) {
 	m.mu.Lock()
 	m.onProfileSwitched = fn
@@ -784,6 +804,7 @@ func (m *Manager) attachConnectedBridge(ctx context.Context, portName string, br
 	callFn := m.onCellularCall
 	smsFn := m.imsSMSSender
 	lineSMSFn := m.imsSMSLineSender
+	borrowFn := m.isCardBorrowing
 	profFn := m.onProfileSwitched
 	profExFn := m.onProfileSwitchedEx
 	m.mu.RUnlock()
@@ -806,6 +827,9 @@ func (m *Manager) attachConnectedBridge(ctx context.Context, portName string, br
 		}
 		if lineSMSFn != nil {
 			ss.SetIMSSMSLineSender(lineSMSFn)
+		}
+		if borrowFn != nil {
+			ss.SetCardBorrowChecker(borrowFn)
 		}
 		if profFn != nil {
 			ss.SetProfileSwitchedHandler(profFn)

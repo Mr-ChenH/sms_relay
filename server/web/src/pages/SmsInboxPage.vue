@@ -391,7 +391,7 @@ async function loadFullConversation(thread: SmsThread | null) {
     fullThreadStatus.value = 'loaded'
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') return
-    if (seq === threadFetchSeq) {
+    if (seq === threadFetchSeq && !sameThreadRefresh) {
       fullThreadKey.value = ''
       fullThreadMessages.value = []
       fullThreadTotal.value = 0
@@ -519,23 +519,34 @@ const selectedSmsDevice = computed(() =>
   activeAnchorSms.value ? deviceById.value.get(activeAnchorSms.value.deviceId) ?? null : null
 )
 
+const pendingMobileDeepLink = ref(false)
+
 // Prevent mobile (<960px) dead-end trap when switching to an empty SIM inbox or deleting the last message
 watch(activeAnchorSms, (anchor) => {
   if (!anchor) {
     mobileReaderOpen.value = false
+  } else if (pendingMobileDeepLink.value) {
+    pendingMobileDeepLink.value = false
+    mobileReaderOpen.value = true
   }
 })
 
 watch(deviceFilter, () => {
   pinnedAnchorSms.value = null
+  pendingMobileDeepLink.value = false
   mobileReaderOpen.value = false
 })
 
 watch(
   () => props.deepLinkSeq,
   (seq) => {
-    if (seq && seq > 0 && activeAnchorSms.value) {
-      mobileReaderOpen.value = true
+    if (seq && seq > 0) {
+      if (activeAnchorSms.value) {
+        pendingMobileDeepLink.value = false
+        mobileReaderOpen.value = true
+      } else {
+        pendingMobileDeepLink.value = true
+      }
     }
   },
   { immediate: true }

@@ -303,13 +303,18 @@ func (s *Server) switchEsimProfile(_ context.Context, _ *mcp.CallToolRequest, in
 	if device.Status != "online" {
 		return nil, model.DeviceCommand{}, mcpError("device is offline; refusing to switch profile")
 	}
+	normTarget := normalizeMCPICCID(iccid)
 	profileFound := false
 	for _, profile := range s.store.EsimProfiles() {
-		if profile.DeviceID == device.ID && profile.ICCID == iccid {
+		if profile.DeviceID == device.ID && (profile.ICCID == iccid || (normTarget != "" && normalizeMCPICCID(profile.ICCID) == normTarget)) {
 			profileFound = true
-			if profile.State == "enabled" || device.ICCID == iccid {
+			if !profile.Available {
+				return nil, model.DeviceCommand{}, mcpError("profile is no longer present in the physical eUICC card")
+			}
+			if profile.State == "enabled" || (normTarget != "" && normalizeMCPICCID(device.ICCID) == normTarget) {
 				return nil, model.DeviceCommand{}, mcpError("profile is already enabled")
 			}
+			iccid = profile.ICCID
 			break
 		}
 	}
@@ -365,6 +370,10 @@ type mcpError string
 
 func (e mcpError) Error() string { return string(e) }
 
+func normalizeMCPICCID(raw string) string {
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "Ff"))
+}
+
 func (s *Server) authenticateDynamic(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := s.activeConfig().Token
@@ -372,7 +381,11 @@ func (s *Server) authenticateDynamic(next http.Handler) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		provided := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		rawAuth := strings.TrimSpace(r.Header.Get("Authorization"))
+		provided := ""
+		if len(rawAuth) > 7 && strings.EqualFold(rawAuth[:7], "Bearer ") {
+			provided = strings.TrimSpace(rawAuth[7:])
+		}
 		if provided == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(token)) != 1 {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="sms-hub-mcp"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)

@@ -154,7 +154,10 @@ code {
 
 .sidebar {
   position: fixed;
-  inset: 0 auto 0 0;
+  top: 0;
+  right: auto;
+  bottom: 0;
+  left: 0;
   z-index: 40;
   width: var(--sidebar);
   background: var(--sidebar-bg);
@@ -501,6 +504,25 @@ code {
   overflow: visible;
   color: inherit;
 }
+.cmd-search-dialog.is-fallback-open {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 70;
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  padding: 84px 16px 20px;
+  background: rgba(9, 9, 11, 0.45);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+}
+.cmd-search-dialog.is-fallback-open .cmd-search-box {
+  max-width: 560px;
+}
 .cmd-search-dialog:not([open]) { display: none; }
 .cmd-search-dialog::backdrop {
   background: rgba(9, 9, 11, 0.45);
@@ -624,6 +646,7 @@ code {
   padding: 0;
   max-width: none;
   height: calc(100vh - var(--topbar-h));
+  height: calc(100dvh - var(--topbar-h));
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -1429,7 +1452,10 @@ label { font-size: 12px; font-weight: 680; color: var(--muted); }
 /* ---- Slide-Over Compose Drawer ---- */
 .drawer-backdrop {
   position: fixed;
-  inset: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 55;
   background: rgba(15, 23, 42, 0.45);
   backdrop-filter: blur(4px);
@@ -2631,12 +2657,12 @@ td small { display: block; margin-top: 3px; }
 .alert { padding: 12px 15px; border-radius: 10px; margin-bottom: 12px; background: var(--info-soft); color: var(--info); border: 1px solid var(--info-border); font-size: 13px; }
 .alert.danger { background: var(--danger-soft); color: var(--danger); border-color: var(--danger-border); }
 .alert.success { background: var(--ok-soft); color: var(--ok); border-color: var(--ok-border); }
-.alert.warn-alert { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-border); }
+.alert.warn-alert, .alert.warn { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-border); }
 .empty { padding: 30px 20px; text-align: center; display: grid; gap: 5px; }
 .checkbox-row { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text); cursor: pointer; }
 .checkbox-row input { width: 16px; height: 16px; }
 
-.modal-backdrop { position: fixed; inset: 0; z-index: 60; background: rgba(15, 23, 42, 0.5); backdrop-filter: blur(4px); display: grid; place-items: center; padding: 20px; }
+.modal-backdrop { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 60; background: rgba(15, 23, 42, 0.5); backdrop-filter: blur(4px); display: grid; place-items: center; padding: 20px; }
 .modal { width: min(580px, 100%); max-height: calc(100vh - 40px); overflow: auto; }
 .modal .card-head { margin: -18px -18px 6px; }
 .structured-modal { display: flex; flex-direction: column; overflow: hidden; max-height: min(760px, calc(100vh - 40px)); }
@@ -3038,7 +3064,7 @@ td small { display: block; margin-top: 3px; }
 /* ==========================================================================
    Unified 3-Tier Responsive Breakpoints (Desktop / Tablet / Mobile)
    ========================================================================== */
-@media (max-width: 1420px) {
+@media (max-width: 1420.98px) {
   .topbar-clock-tz,
   .topbar-picker-telemetry,
   .topbar-cmd-kbd {
@@ -3049,7 +3075,7 @@ td small { display: block; margin-top: 3px; }
   }
 }
 
-@media (max-width: 1199px) {
+@media (max-width: 1199.98px) {
   .sms-app-frame { grid-template-columns: minmax(290px, 330px) minmax(0, 1fr); }
   .bento-main-grid,
   .dialer-workspace,
@@ -3073,8 +3099,8 @@ td small { display: block; margin-top: 3px; }
   .mobile-subnav-bar { display: flex; }
 }
 
-@media (max-width: 959px) {
-  .mobile-nav-backdrop { display: block; position: fixed; inset: 0; z-index: 45; background: rgba(9, 9, 11, 0.5); backdrop-filter: blur(2px); }
+@media (max-width: 959.98px) {
+  .mobile-nav-backdrop { display: block; position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 45; background: rgba(9, 9, 11, 0.5); backdrop-filter: blur(2px); }
   .sidebar { z-index: 50; width: min(268px, 84vw) !important; transform: translateX(-100%); }
   .sidebar.is-open { transform: translateX(0); }
   .sidebar-collapse-btn { display: none; }
@@ -3112,10 +3138,13 @@ td small { display: block; margin-top: 3px; }
   .audit-mobile-back { display: inline-flex !important; }
 }
 
-@media (max-width: 767px) {
+@media (max-width: 767.98px) {
   .drawer-clock-box, .drawer-device-box { display: block; }
   .main, .app.is-sidebar-collapsed .main { padding-bottom: calc(58px + env(safe-area-inset-bottom, 0px)); }
-  .content.is-fullbleed { height: calc(100vh - var(--topbar-h) - 58px - env(safe-area-inset-bottom, 0px)); }
+  .content.is-fullbleed {
+    height: calc(100vh - var(--topbar-h) - 58px - env(safe-area-inset-bottom, 0px));
+    height: calc(100dvh - var(--topbar-h) - 58px - env(safe-area-inset-bottom, 0px));
+  }
   .topbar { padding: 0 10px; gap: 6px; }
   .topbar-title-group { display: none; }
   .topbar-mobile-title { display: block; }

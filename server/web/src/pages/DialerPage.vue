@@ -139,6 +139,24 @@ const isUssdPattern = computed(() => {
   return raw.length >= 3 && (raw.startsWith('*') || raw.startsWith('#')) && raw.endsWith('#')
 })
 
+interface SlotLineOption {
+  iccid: string
+  normIccid: string
+  title: string
+  phone: string
+  isCardActive: boolean
+  badgeLabel: string
+  dotTone: 'vowifi' | 'cellular' | 'busy' | 'idle'
+  profile: EsimProfile | null
+  vowifiState: VoWiFiStateSnapshot | null
+  vowifiConfig: VoWiFiConfig | null
+}
+
+const currentDevice = computed(() => props.devices.find((d) => d.id === selectedDeviceId.value) ?? props.devices[0] ?? null)
+const cellularVoiceState = computed<'supported' | 'unsupported' | 'unknown'>(() => getDeviceCellularVoiceState(currentDevice.value))
+const isDataOnlyCellularModem = computed(() => cellularVoiceState.value === 'unsupported')
+const isCellularVoiceUnknown = computed(() => cellularVoiceState.value === 'unknown')
+
 function buildTranslationForm(src: CallTranslationConfig): CallTranslationConfig {
   return {
     ...src,
@@ -352,24 +370,6 @@ async function copyCallTranscript(call: CallRecord) {
     }, 1800)
   }
 }
-
-interface SlotLineOption {
-  iccid: string
-  normIccid: string
-  title: string
-  phone: string
-  isCardActive: boolean
-  badgeLabel: string
-  dotTone: 'vowifi' | 'cellular' | 'busy' | 'idle'
-  profile: EsimProfile | null
-  vowifiState: VoWiFiStateSnapshot | null
-  vowifiConfig: VoWiFiConfig | null
-}
-
-const currentDevice = computed(() => props.devices.find((d) => d.id === selectedDeviceId.value) ?? props.devices[0] ?? null)
-const cellularVoiceState = computed<'supported' | 'unsupported' | 'unknown'>(() => getDeviceCellularVoiceState(currentDevice.value))
-const isDataOnlyCellularModem = computed(() => cellularVoiceState.value === 'unsupported')
-const isCellularVoiceUnknown = computed(() => cellularVoiceState.value === 'unknown')
 
 const slotLines = computed<SlotLineOption[]>(() => {
   const dev = currentDevice.value

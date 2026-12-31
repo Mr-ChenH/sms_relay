@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,11 +13,20 @@ import (
 
 // CellularCallEvent notifies listeners of AT cellular voice call state changes.
 type CellularCallEvent struct {
-	DeviceID     string
-	State        string // "ringing", "dialing", "active", "ended", "failed"
-	Direction    string // "incoming", "outgoing"
-	RemoteNumber string
-	Cause        string
+	DeviceID          string
+	State             string // "ringing", "dialing", "active", "ended", "failed"
+	Direction         string // "incoming", "outgoing"
+	RemoteNumber      string
+	Cause             string
+	AuthoritativeCLIP bool
+}
+
+// CLCCCall represents a single active/held/dialing/alerting/incoming/waiting call entry from 3GPP AT+CLCC.
+type CLCCCall struct {
+	ID     int
+	Dir    int // 0=MO outgoing, 1=MT incoming
+	Stat   int // 0=active, 1=held, 2=dialing, 3=alerting, 4=incoming, 5=waiting
+	Number string
 }
 
 func (s *SlotSession) DialCellular(ctx context.Context, number string) error {
@@ -28,6 +38,7 @@ func (s *SlotSession) DialCellular(ctx context.Context, number string) error {
 		return errors.New("模组插槽当前离线")
 	}
 
+	s.clearLastCLIP()
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
@@ -67,6 +78,7 @@ func (s *SlotSession) AnswerCellular(ctx context.Context) error {
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	defer s.clearLastCLIP()
 	resp, err := s.wire.ExecAT(ctx, "ATA", 6*time.Second)
 	if err != nil {
 		return err
@@ -82,11 +94,13 @@ func (s *SlotSession) AnswerCellular(ctx context.Context) error {
 }
 
 func (s *SlotSession) HangupCellular(ctx context.Context) error {
+	s.clearLastCLIP()
 	if !s.IsActive() {
 		return nil
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	defer s.clearLastCLIP()
 	if resp, err := s.wire.ExecAT(ctx, "AT+CHUP", 4*time.Second); err == nil {
 		if done, ok := hasCompleteATFinalResponse(resp); done && ok {
 			return nil
@@ -96,31 +110,41 @@ func (s *SlotSession) HangupCellular(ctx context.Context) error {
 	return err
 }
 
-// HasIncomingOrActiveCellularCall queries 3GPP AT+CLCC to determine whether any live cellular
-// voice call (active/held/dialing/alerting/incoming/waiting, stat 0..5) still exists on the modem.
-// When AT+CLCC succeeds with OK and no stat 0..5 entry is present, supported=true and hasCall=false,
-// proving that an unanswered ringing call has already been released by the network/caller.
-func (s *SlotSession) HasIncomingOrActiveCellularCall(ctx context.Context) (hasCall bool, supported bool) {
+// QueryCellularCallsCLCC queries 3GPP AT+CLCC and returns all live calls (stat 0..5).
+// When AT+CLCC succeeds with OK and zero live calls exist, supported=true and len(calls)==0.
+func (s *SlotSession) QueryCellularCallsCLCC(ctx context.Context) (calls []CLCCCall, supported bool) {
 	if s == nil || !s.IsActive() || s.IsAPDUExclusive() {
-		return false, false
+		return nil, false
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	if !s.IsActive() || s.IsAPDUExclusive() {
-		return false, false
+		return nil, false
 	}
 	resp, err := s.wire.ExecAT(ctx, "AT+CLCC", 2500*time.Millisecond)
 	if err != nil {
-		return false, false
+		return nil, false
 	}
 	done, ok := hasCompleteATFinalResponse(resp)
 	if !done || !ok {
-		return false, false
+		return nil, false
 	}
-	return parseCLCCActiveOrIncoming(resp), true
+	parsed := parseCLCCCalls(resp)
+	if len(parsed) == 0 {
+		s.clearLastCLIP()
+	}
+	return parsed, true
 }
 
-func parseCLCCActiveOrIncoming(resp string) bool {
+// HasIncomingOrActiveCellularCall queries 3GPP AT+CLCC to determine whether any live cellular
+// voice call (active/held/dialing/alerting/incoming/waiting, stat 0..5) still exists on the modem.
+func (s *SlotSession) HasIncomingOrActiveCellularCall(ctx context.Context) (hasCall bool, supported bool) {
+	calls, ok := s.QueryCellularCallsCLCC(ctx)
+	return len(calls) > 0, ok
+}
+
+func parseCLCCCalls(resp string) []CLCCCall {
+	var out []CLCCCall
 	for _, rawLine := range strings.Split(resp, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if len(line) < 6 || !strings.HasPrefix(strings.ToUpper(line), "+CLCC:") {
@@ -131,12 +155,46 @@ func parseCLCCActiveOrIncoming(resp string) bool {
 		if len(parts) < 3 {
 			continue
 		}
-		switch strings.TrimSpace(parts[2]) {
-		case "0", "1", "2", "3", "4", "5":
-			return true
+		stat, err := strconv.Atoi(strings.TrimSpace(parts[2]))
+		if err != nil || stat < 0 || stat > 5 {
+			continue
 		}
+		id, _ := strconv.Atoi(strings.TrimSpace(parts[0]))
+		dir, _ := strconv.Atoi(strings.TrimSpace(parts[1]))
+		num := ""
+		if len(parts) >= 6 {
+			num = strings.Trim(strings.TrimSpace(parts[5]), `"`)
+		}
+		out = append(out, CLCCCall{
+			ID:     id,
+			Dir:    dir,
+			Stat:   stat,
+			Number: num,
+		})
 	}
-	return false
+	return out
+}
+
+func parseCLCCActiveOrIncoming(resp string) bool {
+	return len(parseCLCCCalls(resp)) > 0
+}
+
+func isCellularCallConnectURC(trimmed string) bool {
+	upper := strings.ToUpper(trimmed)
+	switch {
+	case strings.HasPrefix(upper, "+COLP:"):
+		return true
+	case strings.HasPrefix(upper, "VOICE CALL: BEGIN"):
+		return true
+	case strings.HasPrefix(upper, "+MCALL: 1"):
+		return true
+	case strings.HasPrefix(upper, "^CONN"):
+		return true
+	case upper == `+CIEV: "CALL",1` || upper == "+CIEV: CALL,1":
+		return true
+	default:
+		return false
+	}
 }
 
 func isCellularCallEndURC(trimmed string) bool {

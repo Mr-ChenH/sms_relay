@@ -55,13 +55,27 @@ const {
   browserTimezone
 } = useServerClock()
 
+function safeStorageGet(key: string): string | null {
+  if (typeof window === 'undefined') return null
+  try {
+    return window.localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function safeStorageSet(key: string, val: string) {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(key, val)
+  } catch {
+    // ignore storage restriction
+  }
+}
+
 const mobileDrawerOpen = ref(false)
-const sidebarCollapsed = ref(
-  typeof window !== 'undefined' && window.localStorage.getItem('smshub.sidebar') === 'collapsed'
-)
-const clockExpanded = ref(
-  typeof window !== 'undefined' && window.localStorage.getItem('smshub.clockExpanded') === '1'
-)
+const sidebarCollapsed = ref(safeStorageGet('smshub.sidebar') === 'collapsed')
+const clockExpanded = ref(safeStorageGet('smshub.clockExpanded') === '1')
 const nowMs = ref(Date.now())
 let clockTimer: number | null = null
 
@@ -84,9 +98,7 @@ function onClockVisibilityChange() {
 
 function toggleClockExpanded() {
   clockExpanded.value = !clockExpanded.value
-  if (typeof window !== 'undefined') {
-    window.localStorage.setItem('smshub.clockExpanded', clockExpanded.value ? '1' : '0')
-  }
+  safeStorageSet('smshub.clockExpanded', clockExpanded.value ? '1' : '0')
 }
 
 const liveClock = computed(() => {
@@ -202,16 +214,14 @@ function triggerDrawerRefresh() {
 
 function toggleSidebarCollapse() {
   sidebarCollapsed.value = !sidebarCollapsed.value
-  if (typeof window !== 'undefined') {
-    window.localStorage.setItem('smshub.sidebar', sidebarCollapsed.value ? 'collapsed' : 'expanded')
-  }
+  safeStorageSet('smshub.sidebar', sidebarCollapsed.value ? 'collapsed' : 'expanded')
 }
 
 function openSearchDialog(toggle = false) {
   if (props.locked) return
   const dlg = searchDialogRef.value
   if (!dlg) return
-  if (dlg.open) {
+  if (dlg.open || dlg.hasAttribute('open')) {
     if (toggle) {
       closeSearchDialog(true)
     } else {
@@ -221,7 +231,13 @@ function openSearchDialog(toggle = false) {
     return
   }
   previousFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null
-  dlg.showModal()
+  if (typeof dlg.showModal === 'function') {
+    dlg.classList.remove('is-fallback-open')
+    dlg.showModal()
+  } else {
+    dlg.classList.add('is-fallback-open')
+    dlg.setAttribute('open', '')
+  }
   void nextTick(() => {
     searchInputRef.value?.focus()
     searchInputRef.value?.select()
@@ -230,8 +246,13 @@ function openSearchDialog(toggle = false) {
 
 function closeSearchDialog(restoreFocus = true) {
   const dlg = searchDialogRef.value
-  if (dlg?.open) {
-    dlg.close()
+  if (dlg?.open || dlg?.hasAttribute('open')) {
+    dlg.classList.remove('is-fallback-open')
+    if (typeof dlg.close === 'function' && dlg.open) {
+      dlg.close()
+    } else {
+      dlg.removeAttribute('open')
+    }
   }
   const target = previousFocusEl
   previousFocusEl = null
@@ -243,6 +264,11 @@ function closeSearchDialog(restoreFocus = true) {
 }
 
 function onSearchDialogKeyDown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape') {
+    ev.preventDefault()
+    closeSearchDialog(true)
+    return
+  }
   if (ev.key !== 'Tab') return
   const dlg = searchDialogRef.value
   if (!dlg) return
@@ -560,6 +586,7 @@ onBeforeUnmount(() => {
         class="cmd-search-dialog"
         aria-label="全局搜索短信"
         @cancel.prevent="closeSearchDialog(true)"
+        @click.self="closeSearchDialog(true)"
         @keydown="onSearchDialogKeyDown"
       >
         <form class="card cmd-search-box" @submit.prevent="submitGlobalSearch">

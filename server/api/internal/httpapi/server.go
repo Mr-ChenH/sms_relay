@@ -55,6 +55,7 @@ type Server struct {
 	allowedOrigins    []string
 	sessionsMu        sync.Mutex
 	sessions          map[string]time.Time
+	revokedSessions   map[string]time.Time
 	loginMu           sync.Mutex
 	loginFailures     map[string][]time.Time
 	lpaRunner         *lpa.Runner

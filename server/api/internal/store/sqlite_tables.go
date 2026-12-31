@@ -390,6 +390,19 @@ func (s *Store) loadFromRelationalTables(ctx context.Context) error {
 	if err := s.db.QueryRowContext(ctx, `SELECT text_value FROM store_meta WHERE key = ?`, callTranslationMetaKey).Scan(&trRaw); err == nil && trRaw != "" {
 		_ = json.Unmarshal([]byte(trRaw), &s.callTranslation)
 	}
+	var revokedRaw string
+	if err := s.db.QueryRowContext(ctx, `SELECT text_value FROM store_meta WHERE key = 'revoked_admin_sessions'`).Scan(&revokedRaw); err == nil && revokedRaw != "" {
+		var loaded map[string]int64
+		if json.Unmarshal([]byte(revokedRaw), &loaded) == nil {
+			nowUnix := time.Now().Unix()
+			s.revokedAdminNonces = make(map[string]int64, len(loaded))
+			for nonce, exp := range loaded {
+				if nonce != "" && exp > nowUnix {
+					s.revokedAdminNonces[nonce] = exp
+				}
+			}
+		}
+	}
 	var err error
 	if s.devices, err = scanPayloads[model.Device](ctx, s.db, `SELECT payload FROM devices ORDER BY id ASC`); err != nil {
 		return err
@@ -446,6 +459,17 @@ func (s *Store) dbSaveNextIDLocked() {
 		return
 	}
 	_, _ = s.db.Exec(`INSERT INTO store_meta(key, int_value, text_value) VALUES ('next_id', ?, '') ON CONFLICT(key) DO UPDATE SET int_value = excluded.int_value`, s.nextID)
+}
+
+func (s *Store) dbSaveRevokedAdminNoncesLocked() {
+	if s.db == nil {
+		return
+	}
+	raw, err := json.Marshal(s.revokedAdminNonces)
+	if err != nil {
+		return
+	}
+	_, _ = s.db.Exec(`INSERT INTO store_meta(key, int_value, text_value) VALUES ('revoked_admin_sessions', 0, ?) ON CONFLICT(key) DO UPDATE SET text_value = excluded.text_value`, string(raw))
 }
 
 func (s *Store) dbUpsertDeviceLocked(item model.Device) {

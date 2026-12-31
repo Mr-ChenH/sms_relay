@@ -563,6 +563,12 @@ func NewAPDUSession(at ModemAT) *APDUSession {
 	return &APDUSession{client: NewClient(at)}
 }
 
+func (s *APDUSession) SetReservedChannelCheck(fn func(int) bool) {
+	if s != nil && s.client != nil {
+		s.client.SetReservedChannelCheck(fn)
+	}
+}
+
 // ForceClose closes any open logical channel on the eUICC after an aborted LPA session.
 func (s *APDUSession) ForceClose(ctx context.Context) {
 	if s.channel > 0 {

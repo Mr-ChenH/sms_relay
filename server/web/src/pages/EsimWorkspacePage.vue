@@ -81,12 +81,6 @@ const copiedKey = ref('')
 const cardDrafts = reactive<Record<string, { country: string; phoneNumber: string; smsc: string }>>({})
 
 const selectedEsimDevice = computed(() => props.devices.find((device) => device.id === selectedDeviceId.value) ?? null)
-const isPhysicalSimSlot = computed(() => {
-  const dev = selectedEsimDevice.value
-  if (!dev || selectedDeviceProfiles.value.length > 0) return false
-  if (dev.capabilities?.esimState === 'unsupported') return true
-  return Boolean(dev.iccid || dev.operator || dev.phoneNumber) && !dev.eid
-})
 
 function profileVoWiFiState(profile: EsimProfile): VoWiFiStateSnapshot | null {
   const norm = normalizeIccidKey(profile.iccid)
@@ -186,6 +180,13 @@ const selectedDeviceProfiles = computed(() =>
     return primaryProfileTitle(a).localeCompare(primaryProfileTitle(b), 'zh-CN')
   })
 )
+
+const isPhysicalSimSlot = computed(() => {
+  const dev = selectedEsimDevice.value
+  if (!dev || selectedDeviceProfiles.value.length > 0) return false
+  if (dev.capabilities?.esimState === 'unsupported') return true
+  return Boolean(dev.iccid || dev.operator || dev.phoneNumber) && !dev.eid
+})
 
 const enabledProfileCount = computed(() => selectedDeviceProfiles.value.filter((p) => p.state === 'enabled').length)
 const vowifiOnlineProfileCount = computed(
@@ -376,7 +377,7 @@ function esimCommandLabel(type: string) {
     esim_delete_profile: '删除 Profile',
     esim_refresh_profiles: '刷新 Profile'
   }
-  return labels[type] || type.replaceAll('_', ' ')
+  return labels[type] || type.replace(/_/g, ' ')
 }
 
 function esimTaskLabel(type: string) {
@@ -387,7 +388,7 @@ function esimTaskLabel(type: string) {
     esim_delete_profile: '删除 Profile',
     esim_refresh_profiles: '刷新 Profile'
   }
-  return labels[type] || type.replaceAll('_', ' ')
+  return labels[type] || type.replace(/_/g, ' ')
 }
 
 function esimTaskDisplayStage(task: EsimOperationTask) {
@@ -704,7 +705,7 @@ async function createEsimTask() {
       <div class="toolbar">
         <div class="view-mode-pills" role="group" aria-label="卡池视图模式">
           <button class="pill-btn active" type="button">卡片视图</button>
-          <button class="pill-btn" type="button" @click="emit('navigate', 'esim-profiles')">台账表格</button>
+          <button class="pill-btn" type="button" @click="emit('navigate', 'esim-profiles', selectedDeviceId || undefined)">台账表格</button>
         </div>
         <button
           v-if="!isPhysicalSimSlot"

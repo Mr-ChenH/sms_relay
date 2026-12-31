@@ -203,7 +203,7 @@ function actionLabel(action: string) {
     update_mcp_settings: '更新 MCP 反向控制配置',
     rotate_mcp_token: '轮换 MCP 访问密钥'
   }
-  return labels[action] || action.replaceAll('_', ' ')
+  return labels[action] || action.replace(/_/g, ' ')
 }
 
 function resultGroup(value: string) {

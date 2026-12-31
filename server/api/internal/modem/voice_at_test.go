@@ -42,10 +42,32 @@ func TestParseCLCCActiveOrIncoming(t *testing.T) {
 			}
 		})
 	}
+
+	parsed := parseCLCCCalls("+CLCC: 1,0,0,0,0,\"+8610086\",145\r\nOK\r\n")
+	if len(parsed) != 1 || parsed[0].Stat != 0 || parsed[0].Dir != 0 || parsed[0].Number != "+8610086" {
+		t.Fatalf("unexpected parseCLCCCalls result: %+v", parsed)
+	}
 }
 
-func TestIsCellularCallEndURC(t *testing.T) {
-	positive := []string{
+func TestIsCellularCallConnectEndAndAsyncURCs(t *testing.T) {
+	connectPositive := []string{
+		"+COLP: \"10086\",129",
+		"VOICE CALL: BEGIN",
+		"+MCALL: 1",
+		"^CONN:1,0",
+		`+CIEV: "call",1`,
+		"+CIEV: call,1",
+	}
+	for _, line := range connectPositive {
+		if !isCellularCallConnectURC(line) {
+			t.Fatalf("expected %q to be recognized as cellular call-connect URC", line)
+		}
+		if !isAsyncURCLine(line) {
+			t.Fatalf("expected %q to be intercepted by isAsyncURCLine during AT polling", line)
+		}
+	}
+
+	endPositive := []string{
 		"NO CARRIER",
 		"BUSY",
 		"NO ANSWER",
@@ -58,9 +80,12 @@ func TestIsCellularCallEndURC(t *testing.T) {
 		`+CIEV: "call",0`,
 		"+CIEV: call,0",
 	}
-	for _, line := range positive {
+	for _, line := range endPositive {
 		if !isCellularCallEndURC(line) {
 			t.Fatalf("expected %q to be recognized as cellular call-end URC", line)
+		}
+		if !isAsyncURCLine(line) {
+			t.Fatalf("expected %q to be intercepted by isAsyncURCLine during AT polling", line)
 		}
 	}
 
@@ -68,12 +93,10 @@ func TestIsCellularCallEndURC(t *testing.T) {
 		"RING",
 		`+CLIP: "+8613800138000",145`,
 		"+CMTI: \"ME\",1",
-		"VOICE CALL: BEGIN",
-		`+CIEV: "call",1`,
 	}
 	for _, line := range negative {
-		if isCellularCallEndURC(line) {
-			t.Fatalf("expected %q NOT to be recognized as cellular call-end URC", line)
+		if isCellularCallEndURC(line) || isCellularCallConnectURC(line) {
+			t.Fatalf("expected %q NOT to match connect/end URC", line)
 		}
 	}
 }

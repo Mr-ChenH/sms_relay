@@ -73,7 +73,13 @@ const formatterCache = new Map<string, Intl.DateTimeFormat>()
 function getCachedFormatter(key: string, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
   let fmt = formatterCache.get(key)
   if (!fmt) {
-    fmt = new Intl.DateTimeFormat('zh-CN', options)
+    try {
+      fmt = new Intl.DateTimeFormat('zh-CN', options)
+    } catch {
+      const fallbackOpts = { ...options }
+      delete fallbackOpts.timeZone
+      fmt = new Intl.DateTimeFormat(undefined, fallbackOpts)
+    }
     formatterCache.set(key, fmt)
   }
   return fmt
@@ -100,10 +106,14 @@ export function formatInServerTimezone(
   if (value === '' || value === null || value === undefined) return '-'
   const rawDate = value instanceof Date ? value : new Date(value)
   if (Number.isNaN(rawDate.getTime())) return typeof value === 'string' ? value : '-'
-  const { targetDate, timeZone } = prepareServerDateTarget(rawDate)
-  const cacheKey = `${styleKey}::${timeZone || 'local'}`
-  const fmt = getCachedFormatter(cacheKey, timeZone ? { ...options, timeZone } : options)
-  return fmt.format(targetDate)
+  try {
+    const { targetDate, timeZone } = prepareServerDateTarget(rawDate)
+    const cacheKey = `${styleKey}::${timeZone || 'local'}`
+    const fmt = getCachedFormatter(cacheKey, timeZone ? { ...options, timeZone } : options)
+    return fmt.format(targetDate)
+  } catch {
+    return rawDate.toLocaleString()
+  }
 }
 
 export function getServerDateParts(msOrDate: number | Date) {
@@ -123,12 +133,13 @@ export function getServerDateParts(msOrDate: number | Date) {
   const parts = fmt.formatToParts(targetDate)
   const get = (type: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === type)?.value || ''
   const year = get('year')
-  const month = get('month')
-  const day = get('day')
+  const month = get('month').padStart(2, '0')
+  const day = get('day').padStart(2, '0')
   const weekday = get('weekday')
-  const hour = get('hour') === '24' ? '00' : get('hour')
-  const minute = get('minute')
-  const second = get('second')
+  const rawHour = get('hour')
+  const hour = (rawHour === '24' ? '00' : rawHour).padStart(2, '0')
+  const minute = get('minute').padStart(2, '0')
+  const second = get('second').padStart(2, '0')
   return {
     year,
     month,

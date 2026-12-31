@@ -52,6 +52,7 @@ type Store struct {
 	commands              []model.DeviceCommand
 	mcpSettings           model.MCPSettings
 	callTranslation       model.CallTranslationConfig
+	revokedAdminNonces    map[string]int64
 	nextID                int
 	smsEpoch              string
 	smsVersion            uint64
@@ -3978,4 +3979,62 @@ func (s *Store) DeleteCallRecord(id string) error {
 		}
 	}
 	return wrapStoreErr(ErrNotFound, "call record not found")
+}
+
+func (s *Store) RevokeAdminSessionNonce(nonce string, expUnix int64) {
+	nonce = strings.TrimSpace(nonce)
+	if nonce == "" {
+		return
+	}
+	nowUnix := time.Now().Unix()
+	if expUnix <= nowUnix {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.revokedAdminNonces == nil {
+		s.revokedAdminNonces = make(map[string]int64)
+	}
+	for k, exp := range s.revokedAdminNonces {
+		if exp <= nowUnix {
+			delete(s.revokedAdminNonces, k)
+		}
+	}
+	if _, exists := s.revokedAdminNonces[nonce]; !exists && len(s.revokedAdminNonces) >= 1024 {
+		var oldestKey string
+		var oldestExp int64
+		for k, exp := range s.revokedAdminNonces {
+			if oldestKey == "" || exp < oldestExp {
+				oldestKey = k
+				oldestExp = exp
+			}
+		}
+		if oldestKey != "" {
+			delete(s.revokedAdminNonces, oldestKey)
+		}
+	}
+	s.revokedAdminNonces[nonce] = expUnix
+	s.dbSaveRevokedAdminNoncesLocked()
+}
+
+func (s *Store) IsAdminSessionNonceRevoked(nonce string, nowUnix int64) bool {
+	nonce = strings.TrimSpace(nonce)
+	if nonce == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.revokedAdminNonces) == 0 {
+		return false
+	}
+	exp, ok := s.revokedAdminNonces[nonce]
+	if !ok {
+		return false
+	}
+	if exp <= nowUnix {
+		delete(s.revokedAdminNonces, nonce)
+		s.dbSaveRevokedAdminNoncesLocked()
+		return false
+	}
+	return true
 }

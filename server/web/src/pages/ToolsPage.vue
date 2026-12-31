@@ -102,14 +102,22 @@ const ussdLineOptions = computed<UiSelectOption[]>(() => {
   const dev = selectedDevice.value
   if (!dev) return []
   const devNorm = normalizeIccidKey(dev.iccid)
-  const profs = (props.profiles || []).filter((p) => p.deviceId === dev.id && p.available !== false && p.iccid)
-  if (profs.length <= 1) return []
-  return profs.map((p) => {
-    const pNorm = normalizeIccidKey(p.iccid)
+  const seen = new Set<string>()
+  const out: UiSelectOption[] = []
+
+  const unavailableNorms = new Set<string>()
+  for (const p of props.profiles || []) {
+    if (p.deviceId === dev.id && p.available === false && p.iccid) {
+      unavailableNorms.add(normalizeIccidKey(p.iccid))
+    }
+  }
+
+  const pushLine = (iccidRaw: string, title: string, phone: string, fallbackState?: VoWiFiStateSnapshot) => {
+    const pNorm = normalizeIccidKey(iccidRaw)
+    if (!pNorm || seen.has(pNorm) || unavailableNorms.has(pNorm)) return
+    seen.add(pNorm)
     const isCardActive = Boolean(devNorm && pNorm === devNorm)
-    const vw = (props.vowifiStates || []).find((s) => s.deviceId === dev.id && normalizeIccidKey(s.iccid) === pNorm)
-    const title = p.nickname || p.profileName || p.provider || '未命名 Profile'
-    const phone = profileDisplayPhone(p)
+    const vw = (props.vowifiStates || []).find((s) => s.deviceId === dev.id && normalizeIccidKey(s.iccid) === pNorm) ?? fallbackState
     const sub =
       vw?.active && isCardActive
         ? '蜂窝 + VoWiFi 在线'
@@ -118,27 +126,49 @@ const ussdLineOptions = computed<UiSelectOption[]>(() => {
           : isCardActive
             ? '4G 蜂窝当前驻网 (AT+CUSD)'
             : '待机（需先连 VoWiFi）'
-    return {
-      value: p.iccid,
+    out.push({
+      value: iccidRaw,
       label: phone ? `${title} (${phone})` : title,
       sub,
       dot: vw?.active || isCardActive ? 'ok' : 'off'
+    })
+  }
+
+  for (const p of props.profiles || []) {
+    if (p.deviceId === dev.id && p.available !== false && p.iccid) {
+      pushLine(p.iccid, p.nickname || p.profileName || p.provider || '未命名 Profile', profileDisplayPhone(p))
     }
-  })
+  }
+  for (const st of props.vowifiStates || []) {
+    if (st.deviceId === dev.id && st.iccid) {
+      pushLine(st.iccid, st.profileName || `卡号 …${st.iccid.slice(-4)}`, st.phoneNumber || '', st)
+    }
+  }
+  if (dev.iccid) {
+    pushLine(dev.iccid, dev.operator || '当前激活卡', dev.phoneNumber || '')
+  }
+
+  return out.length > 1 ? out : []
 })
+
+const lastWatchedToolsDevId = ref('')
 
 watch(
   [() => selectedDevice.value?.id, ussdLineOptions],
-  ([devId, opts], [prevDevId]) => {
+  ([devId, opts]) => {
     if (!devId) return
+    const devSwitched = lastWatchedToolsDevId.value !== '' && lastWatchedToolsDevId.value !== devId
+    lastWatchedToolsDevId.value = devId
+
     if (opts.length === 0) {
-      if (devId !== prevDevId) {
+      const hasLoadedDeviceProfiles = (props.profiles || []).some((p) => p.deviceId === devId)
+      if (devSwitched || (!ussdIccid.value && hasLoadedDeviceProfiles)) {
         ussdIccid.value = selectedDevice.value?.iccid || ''
       }
       return
     }
     const curNorm = normalizeIccidKey(ussdIccid.value)
-    if (curNorm && opts.some((o) => normalizeIccidKey(String(o.value)) === curNorm)) {
+    if (!devSwitched && curNorm && opts.some((o) => normalizeIccidKey(String(o.value)) === curNorm)) {
       return
     }
     const devNorm = normalizeIccidKey(selectedDevice.value?.iccid)
@@ -281,7 +311,7 @@ function commandLabel(type: string) {
     esim_delete_profile: '删除 eSIM Profile',
     esim_refresh_profiles: '刷新 eSIM Profile'
   }
-  return labels[type] || type.replaceAll('_', ' ')
+  return labels[type] || type.replace(/_/g, ' ')
 }
 
 const formatTime = formatShortSecTime

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { api } from '../api'
+import { api, UnauthorizedError } from '../api'
 import AppIcon from '../components/AppIcon.vue'
 import { confirmDialog } from '../composables/useConfirm'
 import { useToast } from '../composables/useToast'
@@ -84,6 +84,7 @@ async function loadSummary() {
   try {
     summary.value = await api.get<BackupSummary>('/api/admin/backup/summary')
   } catch (err) {
+    if (err instanceof UnauthorizedError) return
     toastError(err instanceof Error ? `读取数据库概览失败：${err.message}` : '读取数据库概览失败')
   } finally {
     loadingSummary.value = false
@@ -104,7 +105,7 @@ async function downloadBinary(url: string, fallbackName: string): Promise<string
   const res = await fetch(url, { credentials: 'same-origin' })
   if (res.status === 401) {
     window.dispatchEvent(new CustomEvent('smshub:unauthorized'))
-    throw new Error('需要验证管理员访问令牌')
+    throw new UnauthorizedError('需要验证管理员访问令牌')
   }
   if (!res.ok) {
     const text = await res.text()
@@ -139,6 +140,7 @@ async function exportJSON() {
     toastSuccess(`已导出迁移包 ${filename}`)
     await loadSummary()
   } catch (err) {
+    if (err instanceof UnauthorizedError) return
     toastError(err instanceof Error ? `导出 JSON 备份失败：${err.message}` : '导出 JSON 备份失败')
   } finally {
     exportingJSON.value = false
@@ -153,6 +155,7 @@ async function exportSQLite() {
     toastSuccess(`已导出单文件数据库快照 ${filename}`)
     await loadSummary()
   } catch (err) {
+    if (err instanceof UnauthorizedError) return
     toastError(err instanceof Error ? `导出 SQLite 快照失败：${err.message}` : '导出 SQLite 快照失败')
   } finally {
     exportingSQLite.value = false
@@ -171,6 +174,18 @@ function clearSelectedFile() {
   if (fileInputRef.value) fileInputRef.value.value = ''
 }
 
+function readFileAsText(file: File): Promise<string> {
+  if (typeof file.text === 'function') {
+    return file.text()
+  }
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+    reader.onerror = () => reject(reader.error || new Error('读取文件失败'))
+    reader.readAsText(file)
+  })
+}
+
 async function inspectSelectedFile(file: File) {
   parseError.value = ''
   parsedBundle.value = null
@@ -181,7 +196,7 @@ async function inspectSelectedFile(file: File) {
     return
   }
   try {
-    const text = await file.text()
+    const text = await readFileAsText(file)
     const raw = JSON.parse(text) as Record<string, unknown>
     if (raw.format !== 'sms-hub-backup' || !raw.data || typeof raw.data !== 'object') {
       parseError.value = '文件格式不匹配：请选择由 SMS Hub 导出的 smshub-backup-*.json 文件。'

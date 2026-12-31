@@ -21,10 +21,11 @@ export default defineConfig({
     host: devHost
   },
   build: {
+    target: ['es2019', 'chrome79', 'edge80', 'firefox78', 'safari13'],
     rollupOptions: {
       output: {
         manualChunks(id) {
-          const normalized = id.replaceAll('\\', '/')
+          const normalized = id.replace(/\\/g, '/')
           if (normalized.includes('/node_modules/vue/') || normalized.includes('/node_modules/@vue/')) {
             return 'vue'
           }

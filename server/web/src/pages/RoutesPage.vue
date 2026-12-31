@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { api } from '../api'
+import { api, UnauthorizedError } from '../api'
 import AppIcon from '../components/AppIcon.vue'
 import UiSelect, { type UiSelectOption } from '../components/UiSelect.vue'
 import { confirmDialog } from '../composables/useConfirm'
@@ -151,6 +151,7 @@ async function loadMetadata() {
     providers.value = providerList
     mcpSettings.value = mcpData
   } catch (err) {
+    if (err instanceof UnauthorizedError) return
     toastError(err instanceof Error ? `读取联动配置失败：${err.message}` : '读取联动配置失败')
   }
 }
@@ -623,7 +624,7 @@ function editTarget(target: AppriseTarget) {
     serviceId: target.serviceId,
     name: target.name,
     config: initFieldConfig(spec?.targetFields || [], existingConfig),
-    tagsText: target.tags.join(','),
+    tagsText: (target.tags || []).join(','),
     enabled: target.enabled,
     titleTemplate: target.titleTemplate,
     bodyTemplate: target.bodyTemplate

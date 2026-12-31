@@ -116,6 +116,7 @@ type SlotSession struct {
 	csca                string
 	detectedPhone       string
 	lastCLIP            string
+	lastCLIPAt          time.Time
 	csq                 int
 	rssi                int
 	atFailStreak        int
@@ -131,6 +132,7 @@ type SlotSession struct {
 	onCellularCall      func(CellularCallEvent)
 	imsSMSSender        func(ctx context.Context, deviceID, phone, body string, preferIMS bool) (string, bool, error)
 	imsSMSLineSender    func(ctx context.Context, deviceID, targetICCID, phone, body string, preferIMS bool) (string, bool, error)
+	isCardBorrowing     func(deviceID string) bool
 	onProfileSwitched   func(deviceID, iccid string)
 	onProfileSwitchedEx func(deviceID, iccid string, manual bool)
 }
@@ -153,12 +155,10 @@ func isAsyncURCLine(trimmed string) bool {
 		strings.HasPrefix(trimmed, "+CLIP:") ||
 		trimmed == "RING" ||
 		strings.HasPrefix(trimmed, "+CRING:") ||
-		strings.HasPrefix(trimmed, "+COLP:") ||
 		strings.HasPrefix(trimmed, "+MPING:") ||
 		strings.HasPrefix(trimmed, "+MPINGSTAT:") ||
-		trimmed == "NO CARRIER" ||
-		trimmed == "BUSY" ||
-		trimmed == "NO ANSWER"
+		isCellularCallConnectURC(trimmed) ||
+		isCellularCallEndURC(trimmed)
 }
 
 func newWireEngine(slot *serialmux.SlotPort, onURCLine func(string)) *wireEngine {
@@ -420,6 +420,7 @@ func NewSlotSession(bridge *serialmux.Bridge, slot *serialmux.SlotPort, slotInde
 	s.esimClient = esim.NewClient(s.wire)
 	s.esimClient.SetReservedChannelCheck(s.isReservedSIMChannel)
 	s.apduSession = esim.NewAPDUSession(s.wire)
+	s.apduSession.SetReservedChannelCheck(s.isReservedSIMChannel)
 	// Immediately stop workerLoop self-healing if PowerOff is invoked directly on SlotPort or synced from HELLO_ACK.
 	slot.SetPowerOffListener(func() {
 		s.Stop()
@@ -583,6 +584,36 @@ func (s *SlotSession) SetProfileSwitchedExHandler(fn func(deviceID, iccid string
 	s.stateMu.Lock()
 	s.onProfileSwitchedEx = fn
 	s.stateMu.Unlock()
+}
+
+func (s *SlotSession) SetCardBorrowChecker(fn func(deviceID string) bool) {
+	s.stateMu.Lock()
+	s.isCardBorrowing = fn
+	s.stateMu.Unlock()
+}
+
+func (s *SlotSession) clearLastCLIP() {
+	if s == nil {
+		return
+	}
+	s.stateMu.Lock()
+	s.lastCLIP = ""
+	s.lastCLIPAt = time.Time{}
+	s.stateMu.Unlock()
+}
+
+func (s *SlotSession) isSlotBorrowingNow() bool {
+	if s == nil {
+		return false
+	}
+	if s.HasActiveAuthCardHold() || s.authSwitchInProgress.Load() {
+		return true
+	}
+	s.stateMu.RLock()
+	fn := s.isCardBorrowing
+	devID := s.deviceID
+	s.stateMu.RUnlock()
+	return fn != nil && devID != "" && fn(devID)
 }
 
 func normalizeSessionICCID(raw string) string {
@@ -787,6 +818,7 @@ func (s *SlotSession) Stop() {
 	if wasActive {
 		s.stateMu.Lock()
 		s.lastCLIP = ""
+		s.lastCLIPAt = time.Time{}
 		cb := s.onCellularCall
 		devID := s.deviceID
 		s.stateMu.Unlock()
@@ -933,23 +965,28 @@ func (s *SlotSession) handleURCLine(line string) {
 		}
 	case strings.HasPrefix(trimmed, "+CLIP:"):
 		if num := parseCLIPNumber(trimmed); num != "" {
+			now := time.Now()
 			s.stateMu.Lock()
 			s.lastCLIP = num
+			s.lastCLIPAt = now
 			cb := s.onCellularCall
 			s.stateMu.Unlock()
 			if cb != nil {
-				cb(CellularCallEvent{DeviceID: s.deviceID, State: "ringing", Direction: "incoming", RemoteNumber: num})
+				cb(CellularCallEvent{DeviceID: s.deviceID, State: "ringing", Direction: "incoming", RemoteNumber: num, AuthoritativeCLIP: true})
 			}
 		}
 	case trimmed == "RING" || strings.HasPrefix(trimmed, "+CRING:"):
 		s.stateMu.RLock()
-		num := s.lastCLIP
+		num := ""
+		if s.lastCLIP != "" && !s.lastCLIPAt.IsZero() && time.Since(s.lastCLIPAt) <= 4*time.Second {
+			num = s.lastCLIP
+		}
 		cb := s.onCellularCall
 		s.stateMu.RUnlock()
 		if cb != nil {
 			cb(CellularCallEvent{DeviceID: s.deviceID, State: "ringing", Direction: "incoming", RemoteNumber: num})
 		}
-	case strings.HasPrefix(trimmed, "+COLP:"):
+	case isCellularCallConnectURC(trimmed):
 		s.stateMu.RLock()
 		cb := s.onCellularCall
 		s.stateMu.RUnlock()
@@ -959,6 +996,7 @@ func (s *SlotSession) handleURCLine(line string) {
 	case isCellularCallEndURC(trimmed):
 		s.stateMu.Lock()
 		s.lastCLIP = ""
+		s.lastCLIPAt = time.Time{}
 		cb := s.onCellularCall
 		s.stateMu.Unlock()
 		if cb != nil {
@@ -2367,6 +2405,42 @@ func (s *SlotSession) executeSendSMSCommandLocked(ctx context.Context, cmd model
 	}
 	targetICCID := strArg("iccid")
 	wantNorm := normalizeSessionICCID(targetICCID)
+
+	// If a specific targetICCID is requested and its Resident VoWiFi tunnel is online, send over IMS immediately
+	// without waiting for any ongoing temporary SIM card borrow on the physical slot.
+	if wantNorm != "" && wantNorm != normalizeSessionICCID(s.ICCID()) {
+		if imsMsg, used, hasSender, imsErr := s.invokeIMSSMSSender(ctx, s.DeviceID(), targetICCID, phone, body, true); hasSender && used {
+			if imsErr == nil {
+				s.logInfo(imsMsg)
+				return "succeeded", imsMsg
+			}
+			if isUnconfirmedSMSError(imsErr) {
+				return "submitted_unconfirmed", imsErr.Error() + "；IMS 短信已尝试提交，但未收到运营商确认，请勿立即重复发送"
+			}
+			return "failed", imsErr.Error()
+		}
+	}
+
+	// If the physical slot is temporarily borrowing a standby SIM for VoWiFi EAP-AKA authentication,
+	// briefly release opMu and wait for the scheduler to finish borrowing and restore the 4G Cellular Anchor
+	// so we neither fail closed on the anchor card nor bill the temporarily borrowed SIM when targetICCID=="".
+	if s.isSlotBorrowingNow() {
+		waitDeadline := time.Now().Add(25 * time.Second)
+		s.opMu.Unlock()
+		for time.Now().Before(waitDeadline) && s.isSlotBorrowingNow() {
+			select {
+			case <-time.After(200 * time.Millisecond):
+			case <-ctx.Done():
+				s.opMu.Lock()
+				return "failed", ctx.Err().Error()
+			}
+		}
+		s.opMu.Lock()
+		if !s.IsActive() {
+			return "failed", "模组插槽已离线"
+		}
+	}
+
 	slotICCID := s.ICCID()
 	slotNorm := normalizeSessionICCID(slotICCID)
 	standbyTarget := wantNorm != "" && wantNorm != slotNorm
@@ -2658,6 +2732,10 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 		if iccid == "" {
 			return false, "missing target iccid"
 		}
+		if !s.IsIdentityProvisional() && !s.IsAPDUExclusive() {
+			s.forceDualSMSScan.Store(true)
+			s.scanStoredSMSLocked(ctx)
+		}
 		needsReset, err := s.esimClient.DisableProfile(ctx, iccid)
 		if err != nil {
 			return false, "profile disable failed: " + err.Error()
@@ -2697,6 +2775,39 @@ func (s *SlotSession) executeCommandLocked(ctx context.Context, cmd model.Device
 	default:
 		return false, "unsupported command type: " + cmd.Type
 	}
+}
+
+// AcquireAndEnsureProfileForAuth atomically acquires an active AuthCardHold under slot opMu and ensures
+// the target eUICC profile is physically enabled, eliminating any TOCTOU window against manual profile
+// switches or LPA APDU sessions even when the target profile appeared already enabled before locking opMu.
+func (s *SlotSession) AcquireAndEnsureProfileForAuth(ctx context.Context, targetICCID string) error {
+	wantNorm := normalizeSessionICCID(targetICCID)
+	if wantNorm == "" {
+		return errors.New("目标 eSIM Profile ICCID 不能为空")
+	}
+	if !s.IsActive() {
+		return errors.New("目标模组插槽当前离线")
+	}
+	if s.IsAPDUExclusive() {
+		return errors.New("当前插槽正在下载 eSIM Profile，暂缓借卡切换")
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if !s.IsActive() {
+		return errors.New("目标模组插槽当前离线")
+	}
+	if s.IsAPDUExclusive() {
+		return errors.New("当前插槽正在下载 eSIM Profile，暂缓借卡切换")
+	}
+	s.AcquireAuthCardHold()
+	if normalizeSessionICCID(s.ICCID()) == wantNorm && s.verifyProfileEnabledLocked(ctx, targetICCID) {
+		return nil
+	}
+	if _, err := s.enableEsimProfileLocked(ctx, targetICCID, false); err != nil {
+		s.ReleaseAuthCardHold()
+		return err
+	}
+	return nil
 }
 
 // SwitchProfileForAuth switches the physical eUICC profile under slot opMu so VoWiFi EAP-AKA
@@ -2747,6 +2858,13 @@ func (s *SlotSession) enableEsimProfileLocked(ctx context.Context, iccid string,
 				break
 			}
 		}
+	}
+
+	// Drain any unread SMS stored in modem "ME" / "SM" memory before switching away from the current profile
+	// so inbound messages that arrived during workerLoop's debounce window are never misattributed to the next ICCID.
+	if !s.IsIdentityProvisional() && !s.IsAPDUExclusive() {
+		s.forceDualSMSScan.Store(true)
+		s.scanStoredSMSLocked(ctx)
 	}
 
 	needsReset, err := s.esimClient.SwitchProfile(ctx, targetID)

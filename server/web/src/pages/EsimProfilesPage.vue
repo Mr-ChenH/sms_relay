@@ -36,9 +36,24 @@ const query = ref(props.initialQuery || '')
 const quickFilter = ref<QuickFilter>('all')
 const editingId = ref('')
 const drafts = reactive<Record<string, { country: string; phoneNumber: string; smsc: string }>>({})
+const safeProfiles = computed(() => (Array.isArray(props.profiles) ? props.profiles : []))
+const safeDevices = computed(() => (Array.isArray(props.devices) ? props.devices : []))
+const safeSubscriptions = computed(() => (Array.isArray(props.subscriptions) ? props.subscriptions : []))
+
 const scopedDevice = computed(() =>
-  deviceId.value && deviceId.value !== 'all' ? props.devices.find((d) => d.id === deviceId.value) ?? null : null
+  deviceId.value && deviceId.value !== 'all' ? safeDevices.value.find((d) => d.id === deviceId.value) ?? null : null
 )
+
+function ensureProfileDraft(profile: EsimProfile) {
+  if (!profile?.id) return
+  if (!drafts[profile.id]) {
+    drafts[profile.id] = {
+      country: profile.country || '',
+      phoneNumber: profile.phoneNumber || '',
+      smsc: profile.smsc || ''
+    }
+  }
+}
 
 watch(
   () => props.initialQuery,
@@ -48,23 +63,25 @@ watch(
 )
 
 watch(
-  () => props.profiles,
-  (profiles) => {
-    for (const profile of profiles) {
-      if (!drafts[profile.id]) {
-        drafts[profile.id] = {
-          country: profile.country || '',
-          phoneNumber: profile.phoneNumber || '',
-          smsc: profile.smsc || ''
-        }
-      }
+  safeProfiles,
+  (list) => {
+    for (const profile of list) {
+      ensureProfileDraft(profile)
     }
   },
   { immediate: true }
 )
 
+function safeLocaleCompare(a: string, b: string): number {
+  try {
+    return a.localeCompare(b, 'zh-CN')
+  } catch {
+    return a < b ? -1 : a > b ? 1 : 0
+  }
+}
+
 const scopedProfiles = computed(() =>
-  deviceId.value === 'all' ? props.profiles : props.profiles.filter((profile) => profile.deviceId === deviceId.value)
+  deviceId.value === 'all' ? safeProfiles.value : safeProfiles.value.filter((profile) => profile.deviceId === deviceId.value)
 )
 const missingCount = computed(() => scopedProfiles.value.filter((profile) => !profile.available).length)
 const incompleteCount = computed(() => scopedProfiles.value.filter((profile) => !profile.country || !profile.phoneNumber).length)
@@ -72,8 +89,10 @@ const enabledCount = computed(() => scopedProfiles.value.filter((profile) => pro
 const subscribedCount = computed(() => scopedProfiles.value.filter((profile) => Boolean(subscriptionFor(profile))).length)
 
 const rows = computed(() =>
-  props.profiles
+  safeProfiles.value
     .filter((profile) => {
+      if (!profile?.id) return false
+      ensureProfileDraft(profile)
       const sub = subscriptionFor(profile)
       if (quickFilter.value === 'enabled' && !(profile.available && profile.state === 'enabled')) return false
       if (quickFilter.value === 'incomplete' && Boolean(profile.country && profile.phoneNumber)) return false
@@ -81,7 +100,7 @@ const rows = computed(() =>
       if (quickFilter.value === 'missing' && profile.available) return false
       if (deviceId.value !== 'all' && profile.deviceId !== deviceId.value) return false
 
-      const device = props.devices.find((item) => item.id === profile.deviceId)
+      const device = safeDevices.value.find((item) => item.id === profile.deviceId)
       const text = [
         profile.iccid,
         profile.aid,
@@ -97,7 +116,7 @@ const rows = computed(() =>
       ]
         .join(' ')
         .toLowerCase()
-      return text.includes(query.value.trim().toLowerCase())
+      return text.includes((query.value || '').trim().toLowerCase())
     })
     .sort((a, b) => {
       const priority = (profile: EsimProfile) => {
@@ -106,7 +125,7 @@ const rows = computed(() =>
         if (profile.available) return 2
         return 3
       }
-      return priority(a) - priority(b) || profileLabel(a).localeCompare(profileLabel(b), 'zh-CN')
+      return priority(a) - priority(b) || safeLocaleCompare(profileLabel(a), profileLabel(b))
     })
 )
 
@@ -118,12 +137,12 @@ function clearFilters() {
 }
 
 function startEdit(profile: EsimProfile) {
-  editingId.value = profile.id
   drafts[profile.id] = {
     country: profile.country || '',
     phoneNumber: profile.phoneNumber || '',
     smsc: profile.smsc || ''
   }
+  editingId.value = profile.id
 }
 
 function cancelEdit(profile: EsimProfile) {
@@ -166,11 +185,11 @@ function hasChanges(profile: EsimProfile) {
 }
 
 function deviceFor(profile: EsimProfile) {
-  return props.devices.find((device) => device.id === profile.deviceId)
+  return safeDevices.value.find((device) => device.id === profile.deviceId)
 }
 
 function subscriptionFor(profile: EsimProfile) {
-  return props.subscriptions.find((sub) => sub.profileId === profile.id)
+  return safeSubscriptions.value.find((sub) => sub.profileId === profile.id)
 }
 
 function effectiveSmscLabel(profile: EsimProfile): string {
@@ -224,10 +243,10 @@ function profileLabel(profile: EsimProfile) {
       <div class="inbox-search-row">
         <div v-if="scopedDevice" class="inbox-scope-chip" style="flex: 0 0 auto">
           <span class="inbox-scope-chip-text">
-            当前终端：<b>{{ shortDeviceName(scopedDevice.name, 16) }}</b>
-            <template v-if="activeSimCarrierLabel(scopedDevice, profiles)"> · {{ activeSimCarrierLabel(scopedDevice, profiles) }}</template>
+            <span>当前终端：</span><b>{{ shortDeviceName(scopedDevice.name, 16) }}</b>
+            <span v-if="activeSimCarrierLabel(scopedDevice, safeProfiles)"> · {{ activeSimCarrierLabel(scopedDevice, safeProfiles) }}</span>
           </span>
-          <button class="link-btn" type="button" @click="deviceId = 'all'">查看全部 ({{ profiles.length }})</button>
+          <button class="link-btn" type="button" @click="deviceId = 'all'">查看全部 ({{ safeProfiles.length }})</button>
         </div>
 
         <input
@@ -282,7 +301,7 @@ function profileLabel(profile: EsimProfile) {
                 </span>
               </td>
               <td class="nowrap">
-                <template v-if="editingId === profile.id">
+                <template v-if="editingId === profile.id && drafts[profile.id]">
                   <input
                     v-model="drafts[profile.id].country"
                     class="field compact-field"
@@ -294,7 +313,7 @@ function profileLabel(profile: EsimProfile) {
                 <span v-else>{{ profile.country || '未填写' }}</span>
               </td>
               <td class="nowrap">
-                <template v-if="editingId === profile.id">
+                <template v-if="editingId === profile.id && drafts[profile.id]">
                   <div class="stack-fields">
                     <input
                       v-model="drafts[profile.id].phoneNumber"
@@ -412,7 +431,7 @@ function profileLabel(profile: EsimProfile) {
               一键采纳
             </button>
           </div>
-          <div v-if="editingId === profile.id" class="stack-fields">
+          <div v-if="editingId === profile.id && drafts[profile.id]" class="stack-fields">
             <input v-model="drafts[profile.id].country" class="field compact-field" placeholder="国家/地区" />
             <input v-model="drafts[profile.id].phoneNumber" class="field compact-field mono" placeholder="本机号码" />
             <input v-model="drafts[profile.id].smsc" class="field compact-field mono" placeholder="自定义 SMSC（留空自动）" />

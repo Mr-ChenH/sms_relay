@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,6 +27,7 @@ const (
 	maxActiveSessions     = 128
 	loginFailureWindow    = time.Minute
 	maxLoginFailures      = 10
+	maxTrackedLoginIPs    = 1024
 )
 
 func generateSessionToken() (string, error) {
@@ -34,12 +38,29 @@ func generateSessionToken() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
+func (s *Server) signStatelessSessionPayload(payload string) string {
+	mac := hmac.New(sha256.New, []byte(s.adminToken))
+	_, _ = mac.Write([]byte("smshub-admin-session-v1:"))
+	_, _ = mac.Write([]byte(payload))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 func (s *Server) issueSessionToken() (string, error) {
+	now := time.Now()
+	if s.adminToken != "" {
+		var nonce [16]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return "", err
+		}
+		expUnix := now.Add(adminSessionTTL).Unix()
+		payload := "v1." + hex.EncodeToString(nonce[:]) + "." + strconv.FormatInt(expUnix, 16)
+		return payload + "." + s.signStatelessSessionPayload(payload), nil
+	}
+
 	tok, err := generateSessionToken()
 	if err != nil {
 		return "", err
 	}
-	now := time.Now()
 	s.sessionsMu.Lock()
 	defer s.sessionsMu.Unlock()
 	if s.sessions == nil {
@@ -67,32 +88,106 @@ func (s *Server) issueSessionToken() (string, error) {
 	return tok, nil
 }
 
+func (s *Server) parseAndVerifyStatelessToken(candidate string, now time.Time) (nonce string, expUnix int64, ok bool) {
+	if s.adminToken == "" || !strings.HasPrefix(candidate, "v1.") {
+		return "", 0, false
+	}
+	parts := strings.Split(candidate, ".")
+	if len(parts) != 4 || parts[1] == "" || parts[2] == "" || parts[3] == "" {
+		return "", 0, false
+	}
+	exp, err := strconv.ParseInt(parts[2], 16, 64)
+	if err != nil || now.Unix() >= exp {
+		return "", 0, false
+	}
+	payload := parts[0] + "." + parts[1] + "." + parts[2]
+	expectedSig := s.signStatelessSessionPayload(payload)
+	if subtle.ConstantTimeCompare([]byte(parts[3]), []byte(expectedSig)) != 1 {
+		return "", 0, false
+	}
+	return parts[1], exp, true
+}
+
 func (s *Server) isValidSessionToken(candidate string) bool {
 	if candidate == "" {
 		return false
 	}
 	now := time.Now()
 	s.sessionsMu.Lock()
-	defer s.sessionsMu.Unlock()
+	for k, exp := range s.revokedSessions {
+		if now.After(exp) {
+			delete(s.revokedSessions, k)
+		}
+	}
+	if _, revoked := s.revokedSessions[candidate]; revoked {
+		s.sessionsMu.Unlock()
+		return false
+	}
 	for tok, exp := range s.sessions {
 		if now.After(exp) {
 			delete(s.sessions, tok)
 			continue
 		}
 		if subtle.ConstantTimeCompare([]byte(candidate), []byte(tok)) == 1 {
+			s.sessionsMu.Unlock()
 			return true
 		}
 	}
-	return false
+	s.sessionsMu.Unlock()
+
+	nonce, _, ok := s.parseAndVerifyStatelessToken(candidate, now)
+	if !ok {
+		return false
+	}
+	if s.store != nil && s.store.IsAdminSessionNonceRevoked(nonce, now.Unix()) {
+		return false
+	}
+	return true
 }
 
 func (s *Server) revokeSessionToken(candidate string) {
 	if candidate == "" {
 		return
 	}
+	now := time.Now()
+	nonce, expUnix, validStateless := s.parseAndVerifyStatelessToken(candidate, now)
+
 	s.sessionsMu.Lock()
-	defer s.sessionsMu.Unlock()
+	_, hadInMemory := s.sessions[candidate]
 	delete(s.sessions, candidate)
+	if validStateless || hadInMemory {
+		if s.revokedSessions == nil {
+			s.revokedSessions = make(map[string]time.Time)
+		}
+		for k, exp := range s.revokedSessions {
+			if now.After(exp) {
+				delete(s.revokedSessions, k)
+			}
+		}
+		if len(s.revokedSessions) >= 1024 {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, exp := range s.revokedSessions {
+				if oldestKey == "" || exp.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = exp
+				}
+			}
+			if oldestKey != "" {
+				delete(s.revokedSessions, oldestKey)
+			}
+		}
+		expTime := now.Add(adminSessionTTL)
+		if validStateless {
+			expTime = time.Unix(expUnix, 0)
+		}
+		s.revokedSessions[candidate] = expTime
+	}
+	s.sessionsMu.Unlock()
+
+	if validStateless && s.store != nil {
+		s.store.RevokeAdminSessionNonce(nonce, expUnix)
+	}
 }
 
 func (s *Server) clientIP(r *http.Request) string {
@@ -138,6 +233,38 @@ func (s *Server) recordLoginFailure(ip string) {
 	if s.loginFailures == nil {
 		s.loginFailures = make(map[string][]time.Time)
 	}
+	if _, exists := s.loginFailures[ip]; !exists && len(s.loginFailures) >= maxTrackedLoginIPs {
+		for k, list := range s.loginFailures {
+			kept := list[:0]
+			for _, ts := range list {
+				if ts.After(cutoff) {
+					kept = append(kept, ts)
+				}
+			}
+			if len(kept) == 0 {
+				delete(s.loginFailures, k)
+			} else {
+				s.loginFailures[k] = kept
+			}
+		}
+		if len(s.loginFailures) >= maxTrackedLoginIPs {
+			var oldestIP string
+			var oldestTS time.Time
+			for k, list := range s.loginFailures {
+				if len(list) == 0 {
+					oldestIP = k
+					break
+				}
+				if oldestIP == "" || list[len(list)-1].Before(oldestTS) {
+					oldestIP = k
+					oldestTS = list[len(list)-1]
+				}
+			}
+			if oldestIP != "" {
+				delete(s.loginFailures, oldestIP)
+			}
+		}
+	}
 	recent := s.loginFailures[ip][:0]
 	for _, ts := range s.loginFailures[ip] {
 		if ts.After(cutoff) {
@@ -164,12 +291,10 @@ func (s *Server) isAuthenticated(r *http.Request) bool {
 	if s.adminToken == "" {
 		return false
 	}
-	if authHeader := strings.TrimSpace(r.Header.Get("Authorization")); authHeader != "" {
-		if after, ok := strings.CutPrefix(authHeader, "Bearer "); ok {
-			candidate := strings.TrimSpace(after)
-			if subtle.ConstantTimeCompare([]byte(candidate), []byte(s.adminToken)) == 1 {
-				return true
-			}
+	if authHeader := strings.TrimSpace(r.Header.Get("Authorization")); len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+		candidate := strings.TrimSpace(authHeader[7:])
+		if subtle.ConstantTimeCompare([]byte(candidate), []byte(s.adminToken)) == 1 {
+			return true
 		}
 	}
 	if c, err := r.Cookie(adminSessionCookie); err == nil && c.Value != "" {

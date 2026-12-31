@@ -407,7 +407,7 @@ func (s *slotAuthScheduler) dispatchNext() {
 			s.switchedAway = false
 			s.preBorrowICCID = curPhysicalICCID
 		}
-		needSwitch := curNorm != "" && w.normICCID != curNorm
+		needSwitch := curNorm == "" || w.normICCID != curNorm
 		if needSwitch && !w.manual && !s.allowAutoSwitchLocked(w.normICCID, time.Now()) {
 			s.syncBusyFlagLocked()
 			s.mu.Unlock()
@@ -418,26 +418,36 @@ func (s *slotAuthScheduler) dispatchNext() {
 		s.syncBusyFlagLocked()
 		s.mu.Unlock()
 
-		var switchErr error
-		if needSwitch || curNorm == "" {
-			if needSwitch {
-				s.mgr.markLineSwitchingCard(s.devRecID, w.targetICCID)
-			}
-			switchErr = s.mgr.ensureSlotOnProfileForAuth(w.ctx, s.devRecID, w.targetICCID)
+		var (
+			sess         *modem.SlotSession
+			holdAcquired bool
+			switchErr    error
+		)
+		if s.mgr != nil {
+			sess, holdAcquired, switchErr = s.mgr.acquireAndEnsureSlotForAuth(w.ctx, s.devRecID, w.targetICCID, needSwitch)
 		}
-		sess := s.mgr.findActiveSlotSession(s.devRecID)
-		if switchErr == nil && !s.mgr.hasCustomCardBackend() && (sess == nil || !sess.IsActive()) {
+		if switchErr == nil && s.mgr != nil && !s.mgr.hasCustomCardBackend() && (sess == nil || !sess.IsActive()) {
+			if holdAcquired && sess != nil {
+				sess.ReleaseAuthCardHold()
+				holdAcquired = false
+			}
 			switchErr = errors.New("目标模组插槽当前离线，无法访问 SIM 卡进行 EAP-AKA 鉴权")
+		}
+
+		postErrNorm := ""
+		if switchErr != nil && needSwitch && s.mgr != nil {
+			postErrNorm = normalizeVoWiFiICCID(s.mgr.currentSlotICCID(s.devRecID))
 		}
 
 		s.mu.Lock()
 		s.switching = false
 		if switchErr != nil {
-			if needSwitch && s.mgr != nil {
-				nowNorm := normalizeVoWiFiICCID(s.mgr.currentSlotICCID(s.devRecID))
-				if nowNorm != "" && nowNorm != normalizeVoWiFiICCID(s.preBorrowICCID) {
-					s.switchedAway = true
-				}
+			if holdAcquired && sess != nil {
+				sess.ReleaseAuthCardHold()
+				holdAcquired = false
+			}
+			if needSwitch && postErrNorm != "" && postErrNorm != normalizeVoWiFiICCID(s.preBorrowICCID) {
+				s.switchedAway = true
 			}
 			s.syncBusyFlagLocked()
 			s.mu.Unlock()
@@ -451,11 +461,15 @@ func (s *slotAuthScheduler) dispatchNext() {
 			}
 		}
 		if w.ctx.Err() != nil {
+			if holdAcquired && sess != nil {
+				sess.ReleaseAuthCardHold()
+				holdAcquired = false
+			}
 			s.syncBusyFlagLocked()
 			s.mu.Unlock()
 			continue
 		}
-		if sess != nil {
+		if sess != nil && !holdAcquired {
 			sess.AcquireAuthCardHold()
 		}
 		lease := &cardAuthLease{
