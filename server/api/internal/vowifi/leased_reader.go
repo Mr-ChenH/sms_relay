@@ -312,3 +312,12 @@ func (l *leasedUSIMReader) Close() error {
 	l.ReleaseCardNow()
 	return nil
 }
+
+// nonClosingUSIMReader delegates USIM APDU operations to the underlying Reader while
+// keeping Close() a no-op so Manager retains exclusive lifecycle ownership of leasedUSIMReader.
+type nonClosingUSIMReader struct {
+	usimcard.Reader
+}
+
+func (nonClosingUSIMReader) Close() error { return nil }
+

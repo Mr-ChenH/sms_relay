@@ -4,18 +4,30 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	ims "github.com/damonto/ims-go"
+	"github.com/damonto/ims-go/ims/registration"
+	"github.com/damonto/ims-go/ims/security"
+	imssession "github.com/damonto/ims-go/ims/session"
+	imssip "github.com/damonto/ims-go/ims/sip"
 	imsvoice "github.com/damonto/ims-go/ims/voice"
+	usim "github.com/damonto/wwan-go/sim"
+	usimcard "github.com/damonto/wwan-go/sim/card"
+	"github.com/damonto/wwan-go/sim/simfile"
 
 	"sms-forwarding/server/api/internal/model"
 )
@@ -82,6 +94,377 @@ func TestDefaultCarrierProfilesValid(t *testing.T) {
 	raw, err := profiles.MarshalJSON()
 	if err != nil || len(raw) < 10 {
 		t.Fatalf("expected valid carrier profile JSON, got len=%d err=%v", len(raw), err)
+	}
+
+	specs := buildBuiltinCarrierProfileSpecs()
+	if len(specs) < 40 {
+		t.Fatalf("expected expanded builtin carrier profile catalog, got %d entries", len(specs))
+	}
+	seenKeys := make(map[string]struct{}, len(specs))
+	foundTello240 := false
+	foundTello260 := false
+	foundO2Legacy := false
+	foundUnicomSHA1 := false
+
+	for i, spec := range specs {
+		key := strings.Join([]string{spec.MCC, spec.MNC, strings.ToUpper(spec.GID1), strings.ToUpper(spec.SPN)}, "|")
+		if _, dup := seenKeys[key]; dup {
+			t.Fatalf("duplicate carrier profile selector key[%d]: %s", i, key)
+		}
+		seenKeys[key] = struct{}{}
+
+		if !slices.Equal(spec.IMSIPSecModes, []string{"trans"}) {
+			t.Fatalf("profile %s modes = %v, want strictly [trans] (no UDP-enc-tun)", key, spec.IMSIPSecModes)
+		}
+		if slices.Contains(spec.IMSIPSecIntegrityAlgorithms, "hmac-sha2-256-128") {
+			t.Fatalf("profile %s integrity = %v, must not include non-baseline hmac-sha2-256-128", key, spec.IMSIPSecIntegrityAlgorithms)
+		}
+		for _, field := range [][]uint16{spec.IKEPRF, spec.IKEIntegrity, spec.ChildIntegrity} {
+			if slices.Contains(field, uint16(1)) {
+				t.Fatalf("profile %s contains prohibited IKE/ESP MD5 transform ID 1: %v", key, field)
+			}
+		}
+
+		if spec.MCC == "310" && spec.MNC == "240" && spec.GID1 == "6941" {
+			foundTello240 = true
+			if spec.EPDG != tmobileUSEPDG || spec.IMSUserAgent != telloUSIMSUserAgent {
+				t.Fatalf("unexpected Tello 310-240 profile: %+v", spec)
+			}
+		}
+		if spec.MCC == "310" && spec.MNC == "260" && spec.GID1 == "6941" {
+			foundTello260 = true
+			if spec.EPDG != tmobileUSEPDG || spec.IMSUserAgent != telloUSIMSUserAgent {
+				t.Fatalf("unexpected Tello 310-260 profile: %+v", spec)
+			}
+		}
+		if spec.MCC == "234" && spec.MNC == "10" && spec.GID1 == "" {
+			foundO2Legacy = slices.Equal(spec.IMSIPSecIntegrityAlgorithms, []string{"hmac-md5-96"}) &&
+				slices.Equal(spec.IMSIPSecEncryptionAlgorithms, []string{"null"})
+		}
+		if spec.MCC == "460" && spec.MNC == "01" && spec.GID1 == "" {
+			foundUnicomSHA1 = slices.Equal(spec.IMSIPSecIntegrityAlgorithms, []string{"hmac-sha-1-96"}) &&
+				slices.Equal(spec.IMSIPSecEncryptionAlgorithms, []string{"null", "aes-cbc"})
+		}
+	}
+
+	if !foundTello240 || !foundTello260 {
+		t.Fatalf("expected explicit Tello GID1=6941 profiles for 310-240 (%v) and 310-260 (%v)", foundTello240, foundTello260)
+	}
+	if !foundO2Legacy {
+		t.Fatal("expected O2 UK / giffgaff (234-10) legacy MD5+null profile")
+	}
+	if !foundUnicomSHA1 {
+		t.Fatal("expected China Unicom (460-01) SHA1 profile")
+	}
+
+	var roundTrip []map[string]any
+	if err := json.Unmarshal(raw, &roundTrip); err != nil || len(roundTrip) != len(specs) {
+		t.Fatalf("expected JSON round-trip count=%d, got %d err=%v", len(specs), len(roundTrip), err)
+	}
+}
+
+type mockRegCard struct {
+	imsi string
+	mcc  string
+	mnc  string
+}
+
+func (c mockRegCard) IMSI() string { return c.imsi }
+func (c mockRegCard) MCC() string  { return c.mcc }
+func (c mockRegCard) MNC() string  { return c.mnc }
+func (c mockRegCard) AKA(context.Context, []byte, []byte) (usim.AKAResult, error) {
+	return usim.AKAResult{
+		RES: []byte("01234567"),
+		CK:  bytes.Repeat([]byte{0x11}, 16),
+		IK:  bytes.Repeat([]byte{0x22}, 16),
+	}, nil
+}
+
+type mockSIPTransport struct {
+	local   net.Addr
+	remote  net.Addr
+	readCh  chan []byte
+	onWrite func([]byte)
+}
+
+func (t *mockSIPTransport) LocalAddr() net.Addr  { return t.local }
+func (t *mockSIPTransport) RemoteAddr() net.Addr { return t.remote }
+func (t *mockSIPTransport) Close() error         { return nil }
+
+func (t *mockSIPTransport) WritePacket(_ context.Context, data []byte) error {
+	if t.onWrite != nil {
+		t.onWrite(append([]byte(nil), data...))
+	}
+	return nil
+}
+
+func (t *mockSIPTransport) ReadPacket(ctx context.Context) ([]byte, net.Addr, error) {
+	select {
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	case pkt := <-t.readCh:
+		return pkt, t.remote, nil
+	}
+}
+
+func TestBuildIMSClientConfigDoesNotShadowCarrierIPSecAndEmitsCleanSecurityClient(t *testing.T) {
+	imei := resolveDeviceIMEI("353918115845943")
+
+	// 1. Default buildIMSClientConfig must NOT populate global IPsec algorithm slices,
+	//    otherwise ims-go's withIMSProfile skips per-carrier rules (like O2 UK 234-10 or China Unicom 460-01).
+	primaryCfg, err := buildIMSClientConfig(model.VoWiFiConfig{}, imei)
+	if err != nil {
+		t.Fatalf("buildIMSClientConfig error: %v", err)
+	}
+	if len(primaryCfg.IMS.IPSecIntegrityAlgorithms) != 0 ||
+		len(primaryCfg.IMS.IPSecEncryptionAlgorithms) != 0 ||
+		len(primaryCfg.IMS.IPSecModes) != 0 {
+		t.Fatalf("expected empty global IPsec slices so DefaultCarrierProfiles are not shadowed, got alg=%v ealg=%v mod=%v",
+			primaryCfg.IMS.IPSecIntegrityAlgorithms, primaryCfg.IMS.IPSecEncryptionAlgorithms, primaryCfg.IMS.IPSecModes)
+	}
+	if primaryCfg.Terminal.Type != "Smartphone" || primaryCfg.Terminal.HardwareSKU == "" {
+		t.Fatalf("expected complete TerminalInfo fields for User-Agent rendering, got %+v", primaryCfg.Terminal)
+	}
+
+	// 2. Fallback config (used only when an unlisted MCC-MNC is missing from DefaultCarrierProfiles)
+	//    must emit strictly TS 33.203 4-mechanism trans-mode Security-Client headers accepted by T-Mobile/Tello SBCs.
+	fallbackCfg, err := buildIMSClientConfigWithFallback(model.VoWiFiConfig{}, imei, true)
+	if err != nil {
+		t.Fatalf("buildIMSClientConfigWithFallback error: %v", err)
+	}
+	if !slices.Equal(fallbackCfg.IMS.IPSecIntegrityAlgorithms, []string{"hmac-md5-96", "hmac-sha-1-96"}) ||
+		!slices.Equal(fallbackCfg.IMS.IPSecEncryptionAlgorithms, []string{"null", "aes-cbc"}) ||
+		!slices.Equal(fallbackCfg.IMS.IPSecModes, []string{"trans"}) {
+		t.Fatalf("unexpected fallback IPsec config: alg=%v ealg=%v mod=%v",
+			fallbackCfg.IMS.IPSecIntegrityAlgorithms, fallbackCfg.IMS.IPSecEncryptionAlgorithms, fallbackCfg.IMS.IPSecModes)
+	}
+
+	// 3. Simulate a strict T-Mobile US / Tello P-CSCF that returns "400 Bad header field: security-client"
+	//    if Security-Client contains UDP-enc-tun, hmac-sha2-256-128, or more than 4 mechanisms,
+	//    and verify our initial REGISTER passes cleanly!
+	inspectedCh := make(chan string, 1)
+	tr := &mockSIPTransport{
+		local:  &net.TCPAddr{IP: net.IPv4(10, 20, 30, 2), Port: 41234},
+		remote: &net.TCPAddr{IP: net.IPv4(10, 20, 30, 1), Port: 5060},
+		readCh: make(chan []byte, 4),
+	}
+	tr.onWrite = func(raw []byte) {
+		req, parseReqErr := imssip.ParseMessage(raw)
+		if parseReqErr != nil {
+			return
+		}
+		secClient := req.Header("Security-Client")
+		select {
+		case inspectedCh <- secClient:
+		default:
+		}
+
+		var parsed security.Params
+		parseErr := parsed.UnmarshalText([]byte(secClient))
+		bad := parseErr != nil ||
+			len(parsed) != 4 ||
+			strings.Contains(secClient, "UDP-enc-tun") ||
+			strings.Contains(secClient, "hmac-sha2-256-128")
+
+		var resp imssip.Message
+		if bad {
+			resp = imssip.NewResponse(400, "Bad header field: security-client")
+		} else {
+			resp = imssip.NewResponse(403, "Forbidden - REG09 Missing E911")
+		}
+		resp.Headers.Set("Via", req.Header("Via"))
+		resp.Headers.Set("From", req.Header("From"))
+		resp.Headers.Set("To", req.Header("To")+";tag=srvtag1")
+		resp.Headers.Set("Call-ID", req.Header("Call-ID"))
+		resp.Headers.Set("CSeq", req.Header("CSeq"))
+		resp.Headers.Set("Content-Length", "0")
+		wire, err := resp.MarshalBinary()
+		if err == nil {
+			tr.readCh <- wire
+		}
+	}
+
+	testLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	stack, err := imssession.Open(imssession.Config{Transport: "tcp", Logger: testLogger}, tr)
+	if err != nil {
+		t.Fatalf("imssession.Open error: %v", err)
+	}
+	defer stack.Close()
+
+	reg, err := registration.New(registration.Config{
+		Logger:                    testLogger,
+		IMEI:                      imei,
+		UserAgent:                 "T-Mobile EPSFB-ePDG-IR94-RTT-ussd Samsung/SM-S911U1 UP1A.231005.007",
+		IPSecIntegrityAlgorithms:  fallbackCfg.IMS.IPSecIntegrityAlgorithms,
+		IPSecEncryptionAlgorithms: fallbackCfg.IMS.IPSecEncryptionAlgorithms,
+		IPSecModes:                fallbackCfg.IMS.IPSecModes,
+		GeolocationPIDFRegister:   []int{4, 2},
+		GeolocationCountry:        "US",
+	}, stack, mockRegCard{imsi: "310240123456789", mcc: "310", mnc: "240"})
+	if err != nil {
+		t.Fatalf("registration.New error: %v", err)
+	}
+	defer reg.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	regErr := reg.Establish(ctx)
+	if regErr == nil || strings.Contains(regErr.Error(), "400 Bad header field: security-client") {
+		t.Fatalf("strict P-CSCF rejected Security-Client with 400: err=%v", regErr)
+	}
+	if !strings.Contains(regErr.Error(), "403") {
+		t.Fatalf("expected P-CSCF to accept Security-Client and reach E911 403 check, got: %v", regErr)
+	}
+
+	select {
+	case hdr := <-inspectedCh:
+		if len(hdr) > 520 {
+			t.Fatalf("expected compact 4-entry Security-Client (<520 bytes), got %d bytes: %s", len(hdr), hdr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for captured Security-Client header")
+	}
+
+	// Verify US E911 403 translation gives actionable Tello/T-Mobile E911 guidance.
+	translated := translateVoWiFiError(regErr, "310-240")
+	if !strings.Contains(translated, "E911") || !strings.Contains(translated, "Tello") {
+		t.Fatalf("expected Tello E911 guidance for US 403/REG09 error, got: %s", translated)
+	}
+}
+
+func TestEPDGDisplayAndNorthAmericaPLMNMapping(t *testing.T) {
+	if got := mccMncFromIMSI("310240123456789"); got != "310-240" {
+		t.Fatalf("mccMncFromIMSI(310240...) = %q, want 310-240", got)
+	}
+	if got := mccMncFromIMSI("312250123456789"); got != "312-250" {
+		t.Fatalf("mccMncFromIMSI(312250...) = %q, want 312-250", got)
+	}
+	if got := defaultEPDGDisplay("310240123456789"); got != tmobileUSEPDG {
+		t.Fatalf("defaultEPDGDisplay(Tello 310-240) = %q, want %q", got, tmobileUSEPDG)
+	}
+	if got := defaultEPDGDisplay("312250123456789"); got != tmobileUSEPDG {
+		t.Fatalf("defaultEPDGDisplay(T-Mobile 312-250) = %q, want %q", got, tmobileUSEPDG)
+	}
+	if got := defaultEPDGDisplay("310410123456789"); got != attUSEPDG {
+		t.Fatalf("defaultEPDGDisplay(AT&T 310-410) = %q, want %q", got, attUSEPDG)
+	}
+	if got := defaultEPDGDisplay("311480123456789"); got != verizonUSEPDG {
+		t.Fatalf("defaultEPDGDisplay(Verizon 311-480) = %q, want %q", got, verizonUSEPDG)
+	}
+	if got := defaultEPDGDisplay("530240123456789"); got != "epdg.epc.mnc024.mcc530.pub.3gppnetwork.org" {
+		t.Fatalf("defaultEPDGDisplay(2degrees 530-24) = %q", got)
+	}
+	if got := defaultEPDGDisplay("655010123456789"); got != "epdg.epc.mnc001.mcc655.pub.3gppnetwork.org" {
+		t.Fatalf("defaultEPDGDisplay(unlisted 655-01) = %q", got)
+	}
+}
+
+type unlistedPLMNReader struct {
+	closed atomic.Bool
+}
+
+func (r *unlistedPLMNReader) ListApplications(context.Context) ([]usimcard.Application, error) {
+	if r.closed.Load() {
+		return nil, errors.New("reader already closed")
+	}
+	return []usimcard.Application{
+		{AID: []byte{0xA0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02}, Label: "USIM"},
+	}, nil
+}
+
+func (r *unlistedPLMNReader) FileAttributes(_ context.Context, file usimcard.FileRef) (usimcard.FileAttributes, error) {
+	if r.closed.Load() {
+		return usimcard.FileAttributes{}, errors.New("reader already closed")
+	}
+	switch strings.ToUpper(hex.EncodeToString(file.Path)) {
+	case "2FE2":
+		return usimcard.FileAttributes{FileStructure: simfile.StructureTransparent, FileType: simfile.FileTypeWorkingEF, FileSize: 10}, nil
+	case "6F07":
+		return usimcard.FileAttributes{FileStructure: simfile.StructureTransparent, FileType: simfile.FileTypeWorkingEF, FileSize: 9}, nil
+	case "6FAD":
+		return usimcard.FileAttributes{FileStructure: simfile.StructureTransparent, FileType: simfile.FileTypeWorkingEF, FileSize: 4}, nil
+	default:
+		return usimcard.FileAttributes{}, errors.New("file not found")
+	}
+}
+
+func (r *unlistedPLMNReader) ReadTransparent(_ context.Context, req usimcard.TransparentRead) ([]byte, error) {
+	if r.closed.Load() {
+		return nil, errors.New("reader already closed")
+	}
+	switch strings.ToUpper(hex.EncodeToString(req.File.Path)) {
+	case "2FE2":
+		return []byte{0x98, 0x68, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0}, nil
+	case "6F07":
+		// Unlisted test PLMN 001-01 (IMSI 001010123456789)
+		return []byte{0x08, 0x09, 0x10, 0x10, 0x10, 0x32, 0x54, 0x76, 0x98}, nil
+	case "6FAD":
+		return []byte{0x00, 0x00, 0x00, 0x02}, nil
+	default:
+		return nil, errors.New("file not found")
+	}
+}
+
+func (r *unlistedPLMNReader) ReadRecord(context.Context, usimcard.RecordRead) ([]byte, error) {
+	return nil, errors.New("not found")
+}
+
+func (r *unlistedPLMNReader) Authenticate3G(context.Context, usimcard.AuthenticateRequest) ([]byte, error) {
+	return nil, errors.New("unused in config probe")
+}
+
+func (r *unlistedPLMNReader) SMSPPDownload(context.Context, usimcard.SMSPPDownloadRequest) (usimcard.SMSPPDownloadResponse, error) {
+	return usimcard.SMSPPDownloadResponse{}, errors.New("unused")
+}
+
+func (r *unlistedPLMNReader) Close() error {
+	r.closed.Store(true)
+	return nil
+}
+
+func TestUnlistedCarrierFallbackPreservesSIMReaderAndAppliesTS33203IPSec(t *testing.T) {
+	imei := resolveDeviceIMEI("353918115845943")
+	rawReader := &unlistedPLMNReader{}
+
+	// Pass 1: primary config detects unlisted 001-01 PLMN without closing underlying SIM reader.
+	cfg1, err := buildIMSClientConfig(model.VoWiFiConfig{EPDG: "127.0.0.1:1"}, imei)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client1, err := ims.New(nonClosingUSIMReader{Reader: rawReader}, cfg1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel1()
+	err1 := client1.Connect(ctx1)
+	_ = client1.Close()
+	if !isMissingCarrierProfileIPSecError(err1) {
+		t.Fatalf("expected missing carrier profile IPsec trigger for unlisted 001-01, got: %v", err1)
+	}
+	if rawReader.closed.Load() {
+		t.Fatal("expected nonClosingUSIMReader to preserve underlying SIM reader across fallback rebuild")
+	}
+
+	// Pass 2: fallback config passes SIM setup & normalization cleanly on the preserved reader
+	// (only failing later when dialing unreachable 127.0.0.1:1 IKE UDP endpoint).
+	cfg2, err := buildIMSClientConfigWithFallback(model.VoWiFiConfig{EPDG: "invalid.epdg.invalid"}, imei, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client2, err := ims.New(nonClosingUSIMReader{Reader: rawReader}, cfg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	err2 := client2.Connect(ctx2)
+	_ = client2.Close()
+	if isMissingCarrierProfileIPSecError(err2) {
+		t.Fatalf("fallback config must not fail with missing IPsec algorithms: %v", err2)
+	}
+	if rawReader.closed.Load() {
+		t.Fatal("expected underlying SIM reader to remain open until Manager calls rawReader.Close()")
 	}
 }
 

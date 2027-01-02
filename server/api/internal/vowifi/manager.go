@@ -1545,7 +1545,7 @@ func (m *Manager) connectLineWithEpoch(attemptCtx context.Context, deviceID, icc
 			snap := m.updateRunnerError(r, "failed", cfgErr)
 			return snap, cfgErr
 		}
-		client, err = ims.New(simReader, imsCfg)
+		client, err = ims.New(nonClosingUSIMReader{Reader: simReader}, imsCfg)
 		if err != nil {
 			_ = simReader.Close()
 			m.recordRunnerFailure(r)
@@ -1582,7 +1582,8 @@ func (m *Manager) connectLineWithEpoch(attemptCtx context.Context, deviceID, icc
 	r.state.DetachedCard = false
 	r.state.Status = "connecting"
 	r.state.IMEI = imei
-	r.state.EPDG = firstNonEmpty(cfg.EPDG, defaultEPDGDisplay(sessionIMSI, dev.IMSI))
+	resolvedEPDG := firstNonEmpty(cfg.EPDG, defaultEPDGDisplay(sessionIMSI, dev.IMSI))
+	r.state.EPDG = resolvedEPDG
 	r.state.ActionURL = ""
 	r.state.ActionPostData = ""
 	if manual {
@@ -1597,9 +1598,9 @@ func (m *Manager) connectLineWithEpoch(attemptCtx context.Context, deviceID, icc
 	m.emitState(snap)
 	lineLabel := m.profileDisplayLabel(dev.ID, targetICCID)
 	m.logDevice(dev.DeviceID, "info", fmt.Sprintf("启动 Wi-Fi Calling 连接 [%s] (IMEI=%s, ePDG=%s, 常驻=%t)",
-		firstNonEmpty(lineLabel, targetICCID), maskMiddle(imei), firstNonEmpty(cfg.EPDG, "3GPP 自动解析"), cfg.Resident))
+		firstNonEmpty(lineLabel, targetICCID), maskMiddle(imei), firstNonEmpty(cfg.EPDG, resolvedEPDG, "3GPP 自动解析"), cfg.Resident))
 
-	go m.runDeviceClient(runCtx, r, dev, client, simReader)
+	go m.runDeviceClient(runCtx, r, dev, cfg, imei, client, simReader)
 	return snap, nil
 }
 
@@ -1819,12 +1820,13 @@ func (m *Manager) updateRunnerError(r *deviceRunner, status string, err error) m
 	return snap
 }
 
-func (m *Manager) runDeviceClient(ctx context.Context, r *deviceRunner, dev model.Device, client *ims.Client, simReader *leasedUSIMReader) {
+func (m *Manager) runDeviceClient(ctx context.Context, r *deviceRunner, dev model.Device, cfg model.VoWiFiConfig, imei string, client *ims.Client, simReader *leasedUSIMReader) {
+	activeClient := client
 	defer func() {
 		if simReader != nil {
 			_ = simReader.Close()
 		}
-		m.finishCallsForRunnerClient(r, client, "Wi-Fi Calling 连接已断开")
+		m.finishCallsForRunnerClient(r, activeClient, "Wi-Fi Calling 连接已断开")
 	}()
 
 	if m.connectClientHook != nil {
@@ -1867,72 +1869,128 @@ func (m *Manager) runDeviceClient(ctx context.Context, r *deviceRunner, dev mode
 		return
 	}
 
-	ev := client.Events()
-	smsEv := client.SMS().Events()
-	voiceEv := client.Voice().Events()
-	ussdEv := client.USSD().Events()
-	defer func() {
-		ev.Close()
-		smsEv.Close()
-		voiceEv.Close()
-		ussdEv.Close()
-	}()
+	attachWatchers := func(target *ims.Client) func() {
+		ev := target.Events()
+		smsEv := target.SMS().Events()
+		voiceEv := target.Voice().Events()
+		ussdEv := target.USSD().Events()
+		stopCh := make(chan struct{})
+		var stopOnce sync.Once
 
-	doneWatch := make(chan struct{})
-	defer close(doneWatch)
-
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-doneWatch:
-				return
-			case st, ok := <-ev.State:
-				if !ok {
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
 					return
-				}
-				m.applyClientState(r, dev, client, st)
-			case err, ok := <-ev.Errors:
-				if !ok {
+				case <-stopCh:
 					return
-				}
-				if err != nil {
+				case st, ok := <-ev.State:
+					if !ok {
+						return
+					}
+					if st.LastError != nil && isMissingCarrierProfileIPSecError(st.LastError) {
+						continue
+					}
+					m.applyClientState(r, dev, target, st)
+				case err, ok := <-ev.Errors:
+					if !ok {
+						return
+					}
+					if err == nil || isMissingCarrierProfileIPSecError(err) {
+						continue
+					}
 					r.mu.Lock()
+					isCurrent := r.client == target
+					wasConnected := r.connectedOnce
 					mccMnc := r.state.MCCMNC
 					r.mu.Unlock()
+					if !isCurrent {
+						continue
+					}
 					m.updateRunnerError(r, "", err)
-					m.logDevice(dev.DeviceID, "warn", "Wi-Fi Calling 事件异常: "+translateVoWiFiError(err, mccMnc))
+					// Initial Connect() returns the same terminal error synchronously and logs
+					// "Wi-Fi Calling 连接失败"; only emit async event warnings once connected.
+					if wasConnected {
+						m.logDevice(dev.DeviceID, "warn", "Wi-Fi Calling 事件异常: "+translateVoWiFiError(err, mccMnc))
+					}
+				case <-ev.RegistrationChanged:
+					m.refreshTunnelInfo(r, dev, target)
+				case <-ev.ConnectionProgressChanged:
+					m.refreshProgressInfo(r, dev, target)
+				case inSMS, ok := <-smsEv.Incoming:
+					if !ok {
+						return
+					}
+					m.handleIncomingIMSSMS(r, dev, inSMS)
+				case inCall, ok := <-voiceEv.Incoming:
+					if !ok {
+						return
+					}
+					m.handleIncomingIMSCall(r, dev, inCall)
+				case callEv, ok := <-voiceEv.Events:
+					if !ok {
+						return
+					}
+					m.handleIMSCallEvent(r, dev, callEv)
+				case inUSSD, ok := <-ussdEv.Incoming:
+					if !ok {
+						return
+					}
+					m.logDevice(dev.DeviceID, "info", "收到运营商推送 USSD: "+strings.TrimSpace(inUSSD.Message.Text))
 				}
-			case <-ev.RegistrationChanged:
-				m.refreshTunnelInfo(r, dev, client)
-			case <-ev.ConnectionProgressChanged:
-				m.refreshProgressInfo(r, dev, client)
-			case inSMS, ok := <-smsEv.Incoming:
-				if !ok {
-					return
-				}
-				m.handleIncomingIMSSMS(r, dev, inSMS)
-			case inCall, ok := <-voiceEv.Incoming:
-				if !ok {
-					return
-				}
-				m.handleIncomingIMSCall(r, dev, inCall)
-			case callEv, ok := <-voiceEv.Events:
-				if !ok {
-					return
-				}
-				m.handleIMSCallEvent(r, dev, callEv)
-			case inUSSD, ok := <-ussdEv.Incoming:
-				if !ok {
-					return
-				}
-				m.logDevice(dev.DeviceID, "info", "收到运营商推送 USSD: "+strings.TrimSpace(inUSSD.Message.Text))
 			}
+		}()
+
+		return func() {
+			stopOnce.Do(func() {
+				close(stopCh)
+				ev.Close()
+				smsEv.Close()
+				voiceEv.Close()
+				ussdEv.Close()
+			})
+		}
+	}
+
+	stopWatchers := attachWatchers(activeClient)
+	defer func() {
+		if stopWatchers != nil {
+			stopWatchers()
 		}
 	}()
 
-	err := client.Connect(ctx)
+	err := activeClient.Connect(ctx)
+	if isMissingCarrierProfileIPSecError(err) && ctx.Err() == nil {
+		// Unlisted MCC-MNC carrier not present in DefaultCarrierProfiles(): seamlessly
+		// rebuild the IMS client with explicit 3GPP TS 33.203 baseline IPsec algorithms
+		// while preserving our already-acquired SIM card lease.
+		stopWatchers()
+		stopWatchers = nil
+		_ = activeClient.Close()
+
+		fallbackCfg, fbCfgErr := buildIMSClientConfigWithFallback(cfg, imei, true)
+		if fbCfgErr != nil {
+			err = fbCfgErr
+		} else if fallbackClient, fbErr := ims.New(nonClosingUSIMReader{Reader: simReader}, fallbackCfg); fbErr != nil {
+			err = fbErr
+		} else {
+			r.mu.Lock()
+			stillCurrent := r.client == activeClient && ctx.Err() == nil
+			if stillCurrent {
+				r.client = fallbackClient
+				r.state.Status = "connecting"
+				r.state.LastError = ""
+			}
+			r.mu.Unlock()
+			if !stillCurrent {
+				_ = fallbackClient.Close()
+				return
+			}
+			activeClient = fallbackClient
+			stopWatchers = attachWatchers(activeClient)
+			err = activeClient.Connect(ctx)
+		}
+	}
 	if err != nil {
 		if simReader != nil {
 			simReader.ReleaseCardNow()
@@ -1942,14 +2000,14 @@ func (m *Manager) runDeviceClient(ctx context.Context, r *deviceRunner, dev mode
 		}
 		snap := m.updateRunnerError(r, "failed", err)
 		r.mu.Lock()
-		if r.client == client {
+		if r.client == activeClient {
 			r.running = false
 			r.failCount++
 			r.nextRetryAt = time.Now().Add(computeRetryBackoff(r.failCount))
 		}
 		r.mu.Unlock()
 		m.logDevice(dev.DeviceID, "warn", "Wi-Fi Calling 连接失败: "+snap.LastError)
-		_ = client.Close()
+		_ = activeClient.Close()
 		return
 	}
 
@@ -1959,9 +2017,9 @@ func (m *Manager) runDeviceClient(ctx context.Context, r *deviceRunner, dev mode
 		simReader.ReleaseCardNow()
 	}
 
-	regInfo := client.Registration()
+	regInfo := activeClient.Registration()
 	r.mu.Lock()
-	if r.client == client {
+	if r.client == activeClient {
 		r.connectedOnce = true
 		r.failCount = 0
 		r.nextRetryAt = time.Time{}
@@ -1971,7 +2029,7 @@ func (m *Manager) runDeviceClient(ctx context.Context, r *deviceRunner, dev mode
 	}
 	authICCID := r.authICCID
 	r.mu.Unlock()
-	m.refreshTunnelInfo(r, dev, client)
+	m.refreshTunnelInfo(r, dev, activeClient)
 	m.logDevice(dev.DeviceID, "info", fmt.Sprintf("Wi-Fi Calling (IMS) 注册成功 [%s]，已释放实体卡占用并进入后台常驻",
 		firstNonEmpty(m.profileDisplayLabel(dev.ID, authICCID), authICCID)))
 
@@ -4176,6 +4234,10 @@ func (m *Manager) logDevice(terminalDeviceID, level, msg string) {
 }
 
 func buildIMSClientConfig(cfg model.VoWiFiConfig, imei string) (*ims.Config, error) {
+	return buildIMSClientConfigWithFallback(cfg, imei, false)
+}
+
+func buildIMSClientConfigWithFallback(cfg model.VoWiFiConfig, imei string, includeFallbackIPSec bool) (*ims.Config, error) {
 	underlay, err := newVoWiFiUnderlay(cfg.ProxyURL)
 	if err != nil {
 		return nil, err
@@ -4200,6 +4262,31 @@ func buildIMSClientConfig(cfg model.VoWiFiConfig, imei string) (*ims.Config, err
 	if transport != "udp" && transport != "tcp" {
 		transport = ""
 	}
+	svcCfg := ims.ServiceConfig{
+		Transport:          transport,
+		HomeDomain:         strings.TrimSpace(cfg.HomeDomain),
+		PrivateIdentity:    strings.TrimSpace(cfg.PrivateIdentity),
+		PublicIdentity:     strings.TrimSpace(cfg.PublicIdentity),
+		UserAgent:          strings.TrimSpace(cfg.UserAgent),
+		GeolocationCountry: strings.ToUpper(strings.TrimSpace(cfg.GeolocationCountry)),
+		SIPServerPort:      cfg.SIPPort,
+		Voice: imsvoice.Config{
+			Codecs:          PureGoVoiceCodecs(),
+			RingingTimeout:  defaultIMSRingingTimeout,
+			RingbackTimeout: defaultIMSRingbackTimeout,
+		},
+	}
+	// Leave IPsec algorithm slices empty by default so matching DefaultCarrierProfiles() entries
+	// apply their exact per-carrier integrity/encryption/mode capabilities without being shadowed.
+	// Only populate explicit 3GPP TS 33.203 baseline algorithms when an unlisted PLMN requires fallback.
+	if includeFallbackIPSec {
+		svcCfg.IPSecIntegrityAlgorithms = append([]string(nil), defaultIMSIPSecIntegrityAlgorithms...)
+		svcCfg.IPSecEncryptionAlgorithms = append([]string(nil), defaultIMSIPSecEncryptionAlgorithms...)
+		svcCfg.IPSecModes = append([]string(nil), defaultIMSIPSecModes...)
+		if svcCfg.UserAgent == "" {
+			svcCfg.UserAgent = "Samsung_SM-S911U1*Android 14*UP1A.231005.007"
+		}
+	}
 	return &ims.Config{
 		Carriers: DefaultCarrierProfiles(),
 		Terminal: ims.TerminalInfo{
@@ -4208,30 +4295,23 @@ func buildIMSClientConfig(cfg model.VoWiFiConfig, imei string) (*ims.Config, err
 			Model:           "SM-S911U1",
 			SoftwareVersion: "14",
 			Build:           "UP1A.231005.007",
+			Type:            "Smartphone",
+			HardwareSKU:     "SM-S911U1",
 		},
 		Access: ims.VoWiFi(ims.VoWiFiConfig{
 			EPDG:     strings.TrimSpace(cfg.EPDG),
 			Tunnel:   tunCfg,
 			Underlay: underlay,
 		}),
-		IMS: ims.ServiceConfig{
-			Transport:                 transport,
-			HomeDomain:                strings.TrimSpace(cfg.HomeDomain),
-			PrivateIdentity:           strings.TrimSpace(cfg.PrivateIdentity),
-			PublicIdentity:            strings.TrimSpace(cfg.PublicIdentity),
-			UserAgent:                 strings.TrimSpace(cfg.UserAgent),
-			GeolocationCountry:        strings.ToUpper(strings.TrimSpace(cfg.GeolocationCountry)),
-			SIPServerPort:             cfg.SIPPort,
-			IPSecIntegrityAlgorithms:  []string{"hmac-sha-1-96", "hmac-sha2-256-128", "hmac-md5-96"},
-			IPSecEncryptionAlgorithms: []string{"aes-cbc", "aes-gcm", "null"},
-			IPSecModes:                []string{"trans", "UDP-enc-tun"},
-			Voice: imsvoice.Config{
-				Codecs:          PureGoVoiceCodecs(),
-				RingingTimeout:  defaultIMSRingingTimeout,
-				RingbackTimeout: defaultIMSRingbackTimeout,
-			},
-		},
+		IMS: svcCfg,
 	}, nil
+}
+
+func isMissingCarrierProfileIPSecError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "carrier profile not found; explicit IPsec integrity algorithms are required")
 }
 
 func resolveDeviceIMEI(candidates ...string) string {
@@ -4281,13 +4361,17 @@ func onlyDigits(raw string) string {
 	return b.String()
 }
 
+func isNorthAmericaThreeDigitMCC(mcc string) bool {
+	return mcc == "310" || mcc == "311" || mcc == "312" || mcc == "313" || mcc == "302" || mcc == "334"
+}
+
 func mccMncFromIMSI(imsi string) string {
 	d := onlyDigits(imsi)
 	if len(d) < 5 {
 		return ""
 	}
 	mcc := d[:3]
-	if strings.HasPrefix(mcc, "310") || strings.HasPrefix(mcc, "311") || strings.HasPrefix(mcc, "302") {
+	if isNorthAmericaThreeDigitMCC(mcc) {
 		if len(d) >= 6 {
 			return mcc + "-" + d[3:6]
 		}
@@ -4300,11 +4384,16 @@ func defaultEPDGDisplay(imsiCandidates ...string) string {
 		d := onlyDigits(imsi)
 		if len(d) >= 5 {
 			mcc := d[:3]
-			mnc := "0" + d[3:5]
-			if (mcc == "310" || mcc == "311" || mcc == "302") && len(d) >= 6 {
-				mnc = d[3:6]
+			rawMNC := d[3:5]
+			paddedMNC := "0" + rawMNC
+			if isNorthAmericaThreeDigitMCC(mcc) && len(d) >= 6 {
+				rawMNC = d[3:6]
+				paddedMNC = rawMNC
 			}
-			return fmt.Sprintf("epdg.epc.mnc%s.mcc%s.pub.3gppnetwork.org", mnc, mcc)
+			if epdg := builtinCarrierEPDG(mcc, rawMNC); epdg != "" {
+				return epdg
+			}
+			return fmt.Sprintf("epdg.epc.mnc%s.mcc%s.pub.3gppnetwork.org", paddedMNC, mcc)
 		}
 	}
 	return ""
@@ -4314,7 +4403,7 @@ func translateStage(stage string) string {
 	switch stage {
 	case "sim_setup":
 		return "正在通过串口读取 USIM/ISIM 鉴权文件..."
-	case "wfc_entitlement":
+	case "wfc_entitlement", "wfc_setup":
 		return "正在检查运营商 TS.43 Wi-Fi Calling 授权..."
 	case "epdg_resolve":
 		return "正在解析运营商 ePDG 网关 DNS..."
@@ -4322,10 +4411,16 @@ func translateStage(stage string) string {
 		return "正在协商 IKEv2 / EAP-AKA 安全隧道..."
 	case "ims_pdn":
 		return "正在建立 IMS PDN 虚拟网卡隧道..."
-	case "ims_transport":
+	case "ims_transport", "pcscf_connect":
 		return "正在连接运营商 P-CSCF SIP 服务器..."
-	case "ims_starting":
-		return "正在执行 IMS AKA 注册..."
+	case "ims_registration_slot", "ims_register_challenge":
+		return "正在向 P-CSCF 发起 SIP REGISTER 握手..."
+	case "ims_aka":
+		return "正在执行 SIM 卡 IMS AKA 鉴权响应..."
+	case "ims_ipsec":
+		return "正在建立 SIP IPsec 安全关联 (SA)..."
+	case "ims_register_final", "ims_starting":
+		return "正在完成 IMS 注册确认..."
 	case "retry_wait":
 		return "等待退避重试连接..."
 	default:
@@ -4358,6 +4453,12 @@ func translateVoWiFiError(err error, mccMnc string) string {
 		return fmt.Sprintf("运营商 ePDG 网关 (%s) IKEv2 UDP 500/4500 握手无响应。常见原因：① 运营商封锁了境外 IP（需切换至卡归属国出口节点）；② 当前网络或代理未开启 UDP 500/4500 转发（可在下方配置支持 UDP 的 socks5:// 代理，或切换至 UDP 4500 NAT-T 端口重试）。", firstNonEmpty(targets, raw))
 	case strings.Contains(lower, "authentication_failed") || strings.Contains(lower, "eap failure"):
 		return fmt.Sprintf("运营商拒绝 SIM 卡 VoWiFi 鉴权（请确认该号码已在运营商侧开通 Wi-Fi Calling，或尝试在高级参数中切换手机认证 IMEI）：%s", raw)
+	case strings.Contains(lower, "reg09") ||
+		(strings.Contains(lower, "registering ims") && strings.Contains(raw, "403") &&
+			(strings.HasPrefix(mccMnc, "310-") || strings.HasPrefix(mccMnc, "311-") || strings.HasPrefix(mccMnc, "312-"))):
+		return fmt.Sprintf("美国运营商 (%s, 如 Tello / T-Mobile) P-CSCF 拒绝 IMS 注册 (SIP 403)：请先登录运营商官网后台（如 Tello -> My Settings -> Wi-Fi Calling）保存有效的美国紧急联络地址 (E911 Address) 后再重试：%s", firstNonEmpty(mccMnc, "US"), raw)
+	case strings.Contains(lower, "bad header field: security-client") || strings.Contains(lower, "no compatible ipsec-3gpp security mechanism"):
+		return fmt.Sprintf("运营商 P-CSCF SIP 安全协商失败（Security-Client / Security-Server IPsec 参数不匹配）：%s", raw)
 	default:
 		return raw
 	}

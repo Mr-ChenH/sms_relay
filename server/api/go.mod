@@ -5,7 +5,7 @@ go 1.26.3
 toolchain go1.26.11
 
 require (
-	github.com/damonto/ims-go v0.1.4
+	github.com/damonto/ims-go v0.1.7
 	github.com/damonto/wwan-go v0.0.1
 	github.com/modelcontextprotocol/go-sdk v1.7.0
 	golang.org/x/sys v0.50.0
